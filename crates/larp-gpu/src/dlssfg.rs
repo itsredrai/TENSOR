@@ -1,14 +1,14 @@
-//! Frame generation between the title's presented frames, by one of two
+//! Frame generation between the title's presented frames, by one of three
 //! generators: NVIDIA's DLSS frame generation, through NVIDIA Streamline
-//! ([`crate::streamline`]), or AMD's FSR frame generation
-//! ([`crate::fsrfg`]). How many frames are generated to each of
+//! ([`crate::streamline`]), AMD's FSR frame generation
+//! ([`crate::fsrfg`]), or TENSOR's own ([`crate::lightfg`]). How many frames are generated to each of
 //! the title's (none, or one, two or three: 2x to 4x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to three, the others one); off until
 //! asked. Unless one is named, DLSS generates where Streamline is loaded
-//! and offers it, else FSR where AMD's runtime does. Either generator works
-//! with either of the layer's upscalers: both answer the title's upscaler
+//! and offers it, else FSR where AMD's runtime does; TENSOR's only where it
+//! is named. Each generator works with any of the layer's upscalers: all answer the title's upscaler
 //! dispatch, which gives frame generation its inputs.
 //!
 //! The two differ in who shows the frames. With DLSS, Streamline does: the
@@ -67,6 +67,12 @@
 //! - from one generator to the other: the one before goes off first, then
 //!   the other comes on as above; the generation starts anew.
 //!
+//! TENSOR's own needs neither the camera nor a vendor's runtime, and its
+//! pictures leave the layer by another way than FSR's: the window's buffers
+//! go to a queue of its own while it is on ([`crate::lightshow`]), and
+//! nothing of [`Presenting`] takes part. A present that is read back at once
+//! ([`present`]'s `plain`) takes it off for that present.
+//!
 //! FSR given up after failures ([`give_up`]) goes off at the next
 //! present and stays off: a count asked of it later is not taken, and
 //! [`offered`] says why. A context AMD's runtime refuses to make is not
@@ -119,6 +125,9 @@ const FAILURES_TO_GIVE_UP: u32 = 8;
 /// them (`frame-interpolation.md`).
 const FSR_MOST: u32 = 1;
 
+/// The most frames TENSOR's own generates to one of the title's (6x).
+const LIGHT_MOST: u32 = crate::lightshow::MOST;
+
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generator {
@@ -127,10 +136,12 @@ pub enum Generator {
     Dlss,
     /// AMD's, through its FidelityFX runtime ([`crate::fsrfg`]).
     Fsr,
+    /// TENSOR's own ([`crate::lightfg`], shown by [`crate::lightshow`]).
+    Light,
 }
 
 impl Generator {
-    const BOTH: [Generator; 2] = [Generator::Dlss, Generator::Fsr];
+    const ALL: [Generator; 3] = [Generator::Dlss, Generator::Fsr, Generator::Light];
 
     fn index(self) -> usize {
         self as usize
@@ -140,6 +151,7 @@ impl Generator {
         match self {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
+            Generator::Light => "TENSOR",
         }
     }
 }
@@ -148,12 +160,12 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 XeSS,
-/// 0 the default.
+/// 4 TENSOR's own, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, String>>; 2] = [OnceLock::new(), OnceLock::new()];
+static OFFERED: [OnceLock<Result<u32, String>>; 3] = [const { OnceLock::new() }; 3];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -161,7 +173,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+static GAVE_UP: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -214,11 +226,11 @@ fn most_now(generator: Generator, offered: u32) -> u32 {
 
 /// For DLSS the more of `offered` and `said` (what Streamline has said,
 /// 0 not yet), held to [`MOST_GENERATED`]: a later lower report never takes
-/// back an offered multiplier. For FSR `offered`.
+/// back an offered multiplier. For the others `offered`.
 fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
     match generator {
         Generator::Dlss => offered.max(said).min(MOST_GENERATED),
-        Generator::Fsr => offered,
+        Generator::Fsr | Generator::Light => offered,
     }
 }
 
@@ -228,13 +240,14 @@ fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
+        4 => Generator::Light,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 3, the others 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
@@ -254,31 +267,37 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    ASKED.store(count.min(MOST_GENERATED.max(LIGHT_MOST)), Relaxed);
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
-/// where it can generate, else FSR), from any thread at any time; taken at the
-/// title's next present (XeSS is picked up at startup by [`crate::xefg`]).
+/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS, 4 TENSOR's own; `None`: the
+/// default, DLSS where it can generate, else FSR), from any thread at any time;
+/// taken at the title's next present (XeSS is picked up at startup by [`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=3)) => n,
+            Some(n @ (1..=4)) => n,
             _ => 0,
         },
         Relaxed,
     );
 }
 
-/// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
-/// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
+/// Whether frames of TENSOR's own generator are asked for: then Streamline, which
+/// would have the window's swap chain for the whole run, is not set up at the start.
+pub(crate) fn light_named() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 4 && ASKED.load(Relaxed) != 0
+}
+
+/// Multiplier (`2..=4`; more asked for is 4) requested via `settings.ini` when `frame_generator = xess`
+/// (`3`) and `frame_generation` is non-zero, else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
     if ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
     }
     let generated = ASKED.load(Relaxed);
-    if (1..=3).contains(&generated) { generated + 1 } else { 0 }
+    if generated == 0 { 0 } else { generated.min(MOST_GENERATED) + 1 }
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -316,6 +335,7 @@ pub fn status() -> String {
         match generator {
             Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
             Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
+            Generator::Light => format!("TENSOR generates {count} to each frame ({}x).", count + 1),
         }
     };
     if asked > most {
@@ -369,7 +389,7 @@ pub fn generated_each() -> u32 {
 
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
-    Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
+    Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -403,11 +423,12 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
-    for generator in Generator::BOTH {
+    for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
             .get_or_init(|| match generator {
                 Generator::Dlss => available_dlss(),
                 Generator::Fsr => available_fsr(),
+                Generator::Light => available_light(),
             })
             .clone();
         let name = generator.name();
@@ -416,7 +437,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss => String::new(),
+                    Generator::Dlss | Generator::Light => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -467,6 +488,47 @@ fn available_fsr() -> Result<u32, String> {
     }
     let _ = FSR_VERSIONS.set(versions);
     Ok(FSR_MOST)
+}
+
+/// The most frames TENSOR's own generates to one of the title's, or why it is
+/// not there: it runs on any card, but only on a swap chain that is the
+/// system's, which it takes to a queue of its own.
+fn available_light() -> Result<u32, String> {
+    if let Some(output) = optiscaler_generates() {
+        return Err(format!("OptiScaler has the window for its own frame generation ({output}): set FG Output to No FG there, save, restart the game"));
+    }
+    if crate::xefg::on() {
+        return Err("Intel XeSS frame generation has the window in this run (chosen at startup)".to_owned());
+    }
+    if crate::streamline::active() {
+        return Err("NVIDIA Streamline has the window in this run: with frame_generator = tensor and frame_generation = 2x to 6x from the start it does not".to_owned());
+    }
+    Ok(LIGHT_MOST)
+}
+
+/// The frame generator OptiScaler was started with, if it is there (as `d3d12.dll` beside the program) and has one. It
+/// puts a swap chain of the generator's in the window's place even while its generation is off, and that one's buffers do
+/// not change their queue: Streamline's ended the device when asked to. Read once: OptiScaler takes it at its start, and
+/// its menu may write another one meanwhile.
+fn optiscaler_generates() -> Option<&'static str> {
+    static OUTPUT: OnceLock<Option<String>> = OnceLock::new();
+    let read = || {
+        let folder = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        if !folder.join("d3d12.dll").exists() {
+            return None;
+        }
+        fg_output(&String::from_utf8_lossy(&std::fs::read(folder.join("OptiScaler.ini")).ok()?))
+    };
+    OUTPUT.get_or_init(read).as_deref()
+}
+
+/// `FGOutput` of an OptiScaler.ini, where it names a generator.
+fn fg_output(ini: &str) -> Option<String> {
+    let value = ini.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        key.trim().eq_ignore_ascii_case("FGOutput").then(|| value.trim())
+    })?;
+    (!["", "auto", "nofg"].iter().any(|none| value.eq_ignore_ascii_case(none))).then(|| value.to_owned())
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -551,11 +613,13 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static BENCH_GENERATED: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn bench_generated() -> u64 { BENCH_GENERATED.swap(0, Relaxed) }
+static GENERATED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static FAILED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -640,6 +704,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    // TENSOR: what is recorded only every few frames is recorded whole after a camera cut.
+    if d.reset {
+        crate::cadence::cut();
+    }
     // AURA: the voxel grid of the ray tracing proxies is placed about the camera
     // (`crate::rtproxy`), read here on the thread that can read it.
     if crate::rt::proxy_wanted()
@@ -1351,6 +1419,102 @@ fn switch(
     wanted
 }
 
+/// TENSOR's own goes off: every picture handed over is shown, and the window's
+/// buffers are the graphics queue's again.
+fn light_off(host: &Host) {
+    crate::lightshow::leave(host);
+    forget_inputs();
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+}
+
+/// [`present`] with TENSOR's own generator, `each` frames to one of the title's; it goes on here where it is not.
+#[allow(clippy::too_many_arguments)]
+fn light_frame(
+    host: &Host,
+    swap_chain: &IDXGISwapChain3,
+    shown: &crate::resource::HostTexture,
+    over: &[Over],
+    size: [u32; 2],
+    window: [u32; 2],
+    format: DXGI_FORMAT,
+    each: u32,
+) -> bool {
+    let _zone = larp_tracy::zone!("frame generation: present");
+    match crate::lightfg::ready() {
+        // (Being compiled: some frames as they are.)
+        None => return false,
+        Some(Err(why)) => {
+            give_up(Generator::Light, format_args!("{why}"));
+            return false;
+        }
+        Some(Ok(())) => {}
+    }
+    if !crate::lightshow::on() {
+        if !crate::sharpen::usable(&host.device, format) {
+            give_up(Generator::Light, format_args!("compute programs do not write pictures of format {} on this card", format.0));
+            return false;
+        }
+        // Of frames before it was on.
+        forget_inputs();
+        if let Err(why) = crate::lightshow::enter(host, swap_chain, (window, format)) {
+            give_up(Generator::Light, format_args!("{why}"));
+            return false;
+        }
+        RUNNING.store(Generator::Light.index() as u32 + 1, Relaxed);
+    }
+    if GENERATED_EACH.swap(each, Relaxed) != each {
+        tracing::info!("TENSOR frame generation: on, {each} generated to each frame of the title ({}x)", each + 1);
+    }
+    TITLE_FRAMES.fetch_add(1, Relaxed);
+    let inputs = held(&SUBMITTED).take().map(|i| {
+        RESETS.fetch_add(u64::from(i.reset), Relaxed);
+        crate::lightshow::Inputs {
+            told: crate::lightfg::Told {
+                drawn: i.render,
+                shown: size,
+                vectors_size: i.vectors_size,
+                vectors_scale: i.vectors_scale,
+                jitter: i.jitter,
+                planes: i.planes,
+                inverted: i.depth_inverted,
+            },
+            depth: i.copies.depth.clone(),
+            vectors: i.copies.vectors.clone(),
+            keep: Box::new(i.copies),
+            reset: i.reset,
+        }
+    });
+    if inputs.is_none() {
+        NO_INPUTS.fetch_add(1, Relaxed);
+    }
+    match crate::lightshow::present(host, shown, over, size, window, format, inputs, each) {
+        Ok(()) => true,
+        Err(why) => {
+            FAILED[Generator::Light.index()].fetch_add(1, Relaxed);
+            light_off(host);
+            give_up(Generator::Light, format_args!("{why}"));
+            false
+        }
+    }
+}
+
+/// [`crate::lightshow`] presented a picture: a generated one, or the title's own, `ahead` of its time where the title's
+/// next frame was there already.
+pub(crate) fn light_shown(generated: bool, ahead: bool) {
+    PRESENTED.fetch_add(1, Relaxed);
+    LATE.fetch_add(u64::from(ahead), Relaxed);
+    if generated {
+        GENERATED[Generator::Light.index()].fetch_add(1, Relaxed);
+        BENCH_GENERATED.fetch_add(1, Relaxed);
+    }
+}
+
+/// [`crate::lightshow`] let `count` pictures go.
+pub(crate) fn light_dropped(count: u64) {
+    DROPPED.fetch_add(count, Relaxed);
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -1372,6 +1536,25 @@ pub(crate) fn present(
         return false;
     }
     let target = wanted();
+    // TENSOR's own goes off before anything else presents.
+    let light = target.0 == Generator::Light && target.1 != 0;
+    if crate::lightshow::on() && (!light || plain) {
+        light_off(host);
+    }
+    if light {
+        if plain {
+            STEPPED_ASIDE.fetch_add(1, Relaxed);
+            return false;
+        }
+        let mut presenting = held(&PRESENTING);
+        if running() == Some(Generator::Fsr) {
+            switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
+        } else {
+            drop_finished(&mut presenting);
+        }
+        drop(presenting);
+        return light_frame(host, swap_chain, shown, over, size, window, format, target.1);
+    }
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
         {
@@ -1594,6 +1777,7 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    BENCH_GENERATED.fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -1911,6 +2095,7 @@ fn streamline_frame(
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
+    BENCH_GENERATED.fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for
@@ -2083,13 +2268,13 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr] = [Generator::Dlss, Generator::Fsr].map(|g| g.index());
+    let [dlss, fsr, light] = Generator::ALL.map(|g| g.index());
     let (presented, title) = (take(&PRESENTED), take(&TITLE_FRAMES));
     tracing::debug!(
-        "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
+        "  frame generation {}: per second {:.1} frames generated by DLSS, {:.1} by FSR and {:.1} by TENSOR, {:.1} presented by \
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
-         for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
-         {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
+         for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS, \
+         {:.2} with FSR and {:.2} with TENSOR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
          start {} FSR contexts made, {} input copy pairs",
         match (running(), generated_each()) {
@@ -2098,6 +2283,7 @@ pub(crate) fn report(frames: f64) {
         },
         per_second(take(&GENERATED[dlss])),
         per_second(take(&GENERATED[fsr])),
+        per_second(take(&GENERATED[light])),
         per_second(presented),
         per_second(title),
         take(&COPIED) / frames,
@@ -2106,6 +2292,7 @@ pub(crate) fn report(frames: f64) {
         take(&STEPPED_ASIDE) / frames,
         take(&FAILED[dlss]) / frames,
         take(&FAILED[fsr]) / frames,
+        take(&FAILED[light]) / frames,
         take(&RESETS) / frames,
         take(&LATE) / frames,
         take(&DROPPED) / frames,
@@ -2115,9 +2302,46 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// The inputs of a frame that no list of the title's gave, for tests on the card: `depth` and `vectors` rest where a
+/// compute program reads them (the common state promotes to it), the vectors in parts of the picture.
+#[cfg(test)]
+pub(crate) fn submitted_for_test(depth: &ID3D12Resource, vectors: &ID3D12Resource, drawn: [u32; 2]) {
+    let made_for = [describe(depth).0, describe(vectors).0];
+    *held(&SUBMITTED) = Some(Inputs {
+        copies: Arc::new(InputCopies { depth: depth.clone(), vectors: vectors.clone(), made_for }),
+        render: drawn,
+        vectors_size: drawn,
+        vectors_scale: drawn.map(|side| side as f32),
+        jitter: [0.0; 2],
+        reset: false,
+        planes: [f32::MAX, 0.05],
+        fov: 1.0,
+        depth_inverted: true,
+        vectors_jittered: false,
+        vectors_at_output: false,
+        camera: None,
+        consumed: crate::framewarp::snapshot_consumed(),
+    });
+}
+
+/// Since the last question: generated and presented pictures, those shown ahead of their time, and those let go.
+#[cfg(test)]
+pub(crate) fn counted_for_test() -> [u64; 4] {
+    [&GENERATED[Generator::Light.index()], &PRESENTED, &LATE, &DROPPED].map(|count| count.swap(0, Relaxed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+
+    #[test]
+    fn optiscaler_s_generator_is_read_from_its_file() {
+        use crate::dlssfg::fg_output;
+        assert_eq!(fg_output("; FGOutput = fsrfg\r\n[FrameGen]\r\nEnabled = false\r\nFGOutput = DLSSG\r\n").as_deref(), Some("DLSSG"));
+        for none in ["FGOutput = nofg", "FGOutput=auto", "FGOutput = NoFG\r\n", "FGInput = upscaler", ""] {
+            assert_eq!(fg_output(none), None, "{none}");
+        }
+    }
 
     #[test]
     fn input_copy_pool_uses_only_idle_slots() {
