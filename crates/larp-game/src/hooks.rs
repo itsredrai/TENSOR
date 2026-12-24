@@ -1258,6 +1258,8 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// TENSOR: the title's own readers of the story's figures (`larp_hle::character`).
+    pub character: Option<Character>,
 }
 
 /// The title's own globals for the world LOD scale and the distance made of
@@ -2157,6 +2159,85 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    // TENSOR: compared and called, never detoured: the first twenty bytes of each.
+    character: Some(Character {
+        // sub rsp, 28h; mov rcx, [rip+stats]; test rcx, rcx; je +14h; mov rax, [rcx]; call.
+        ready: Function {
+            rva: 0x9B_1540,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x0D, 0x4D, 0x1A, 0xF7, 0x09, 0x48, 0x85, 0xC9,
+                0x74, 0x14, 0x48, 0x8B, 0x01, 0xFF,
+            ],
+            rip_relative: &[],
+        },
+        // sub rsp, 28h; call +47h; test rax, rax; je +37h; mov rcx, [rax]; lea r8, [rip+disp32].
+        kind: Function {
+            rva: 0x505_9F80,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x28, 0xE8, 0x47, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x37,
+                0x48, 0x8B, 0x08, 0x4C, 0x8D, 0x05,
+            ],
+            rip_relative: &[],
+        },
+        // sub rsp, 38h; mov r8d, [rdx+8]; lea rax, [rsp+28h]; mov rcx, [rip+stats].
+        whole: Function {
+            rva: 0x330_82E0,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x38, 0x44, 0x8B, 0x42, 0x08, 0x48, 0x8D, 0x44, 0x24, 0x28, 0x48,
+                0x8B, 0x0D, 0xA4, 0xAC, 0x61, 0x07,
+            ],
+            rip_relative: &[],
+        },
+        // The same instructions, at another distance from `stats`.
+        real: Function {
+            rva: 0xAF_F9E0,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x38, 0x44, 0x8B, 0x42, 0x08, 0x48, 0x8D, 0x44, 0x24, 0x28, 0x48,
+                0x8B, 0x0D, 0xA4, 0x35, 0xE2, 0x09,
+            ],
+            rip_relative: &[],
+        },
+        // sub rsp, 28h; mov rax, [rip+player]; test rax, rax; je +17h; mov ecx, [rax+9Ch].
+        cash: Function {
+            rva: 0xB7_C9E0,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x4D, 0xA4, 0xFD, 0x09, 0x48, 0x85, 0xC0,
+                0x74, 0x17, 0x8B, 0x88, 0x9C, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // The same instructions, at another distance from `player`.
+        bank: Function {
+            rva: 0xB7_C910,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x1D, 0xA5, 0xFD, 0x09, 0x48, 0x85, 0xC0,
+                0x74, 0x17, 0x8B, 0x88, 0x9C, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // The same instructions, at another distance from `player`.
+        stash: Function {
+            rva: 0xB7_C990,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x9D, 0xA4, 0xFD, 0x09, 0x48, 0x85, 0xC0,
+                0x74, 0x17, 0x8B, 0x88, 0x9C, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // The same instructions, at another distance from `player`.
+        all_money: Function {
+            rva: 0xB7_CA30,
+            entry: &[
+                0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0xFD, 0xA3, 0xFD, 0x09, 0x48, 0x85, 0xC0,
+                0x74, 0x17, 0x8B, 0x88, 0x9C, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        stats: 0xA92_2F98,
+        player: 0xAB5_6E38,
+        relationship: 0xA94_B7A8,
+        percents: [0x856_C700, 0x856_C70C, 0x856_C718, 0x856_C724],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2299,6 +2380,43 @@ pub struct Population {
     pub vehicle_parked_density: Function,
 }
 
+/// TENSOR: the title's own readers of the story's figures (`larp_hle::character`): its statistics,
+/// the money and how its two characters get on. The layer calls them and moves nothing, so `entry`
+/// is only compared, whether it ends with an instruction or not: twenty bytes, as the two readers of
+/// statistics start with the same sixteen. A statistic's name is three hashes of words: what, which
+/// of its kind and whose.
+#[derive(Debug, Clone, Copy)]
+pub struct Character {
+    /// `() -> bool`: whether the manager of the statistics has them ready.
+    pub ready: Function,
+    /// `(table, &[u32; 3]) -> u8`: the type of the statistic of this name in the manager's table,
+    /// which is at +0x08 in it: 1 s32, 2 f32, 5 to 8 u8 to u64, 9 s64; 0 for none; no other is a
+    /// number.
+    pub kind: Function,
+    /// `(_, &[u32; 3]) -> i64`: the value of a whole one, 0 for none.
+    pub whole: Function,
+    /// `(_, &[u32; 3]) -> f32`: the value of a real one, 0 for none.
+    pub real: Function,
+    /// `() -> u64`: the cash of the character played. This one and the next three take a lock of the
+    /// title's and wait for it (title+0x4FA9AD0). What is whose is told by the title's own record of
+    /// its sums (title+0x2ECAD00), which names them `CashBal`, `AccBal` and `StashBal`.
+    pub cash: Function,
+    /// `() -> u64`: the character's money in the bank, as the title sums it for its screen.
+    pub bank: Function,
+    /// `() -> u64`: the character's money in the stash.
+    pub stash: Function,
+    /// `() -> u64`: all the money of the character played.
+    pub all_money: Function,
+    /// The title's pointers to the manager of the statistics, to the player's data and to the object
+    /// of the two characters' relationship, each 0 until there is one.
+    pub stats: usize,
+    pub player: usize,
+    pub relationship: usize,
+    /// The percentages the title works out itself, f32: the story, what was studied, what was
+    /// collected, the challenges. Only the probe (`LARP_CHARACTER_PROBE`) reads them.
+    pub percents: [usize; 4],
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2355,6 +2473,37 @@ mod tests {
         rvas.dedup();
         assert_eq!(rvas.len(), named, "two hook sites share one offset");
         assert_eq!(named, 11, "the table names eleven sites");
+    }
+
+    /// Twenty bytes of each reader, and those that load a global load the one the table names.
+    #[test]
+    fn character_table_is_consistent() {
+        let c = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.character)
+            .expect("the build's character entry");
+        let readers = [
+            ("ready", c.ready, Some((7, c.stats))),
+            ("kind", c.kind, None),
+            ("whole", c.whole, Some((16, c.stats))),
+            ("real", c.real, Some((16, c.stats))),
+            ("cash", c.cash, Some((7, c.player))),
+            ("bank", c.bank, Some((7, c.player))),
+            ("stash", c.stash, Some((7, c.player))),
+            ("all_money", c.all_money, Some((7, c.player))),
+        ];
+        let mut rvas = Vec::new();
+        for (name, f, global) in readers {
+            assert_eq!(f.entry.len(), 20, "{name}");
+            assert!(f.rip_relative.is_empty(), "{name}: nothing of it is moved");
+            if let Some((at, global)) = global {
+                let disp = i32::from_le_bytes(f.entry[at..at + 4].try_into().unwrap()) as isize;
+                assert_eq!((f.rva + at + 4).wrapping_add_signed(disp), global, "{name}");
+            }
+            rvas.push(f.rva);
+        }
+        rvas.sort_unstable();
+        rvas.dedup();
+        assert_eq!(rvas.len(), readers.len(), "two readers share one offset");
     }
 
     /// Each aim vignette guard ends in the short `jne` that becomes a `jmp`.

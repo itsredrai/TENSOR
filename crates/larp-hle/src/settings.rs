@@ -22,8 +22,11 @@
 //! at the launch by its environment variable and is in neither the file nor
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
+mod en;
 mod file;
+mod lang;
 mod menu;
+mod ru;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -34,7 +37,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Tar
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
-    input_with_keys,
+    input_with_keys, lever,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -77,7 +80,7 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
-                When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
+                When::Start("no upscaler is there, or no hook of the title's frame reset")
             }
             w => w,
         }
@@ -187,6 +190,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" if s.target == Target::Upscaler => Some(3.0),
+            "4" if s.target == Target::Upscaler => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -1002,6 +1006,11 @@ pub unsafe fn applying(block: *mut u8) {
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
+                // In this apply the title still asks for the interval of the cap before
+                // it: a saved cap of 120 ran as 60 until it was changed in the menu.
+                if o.def.key == "frame_rate" {
+                    larp_gpu::frame::apply_live_fps(Some(v.round() as u32));
+                }
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
@@ -1138,6 +1147,34 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
+/// TENSOR: the size of the title's UI plane this run (`LARP_UI_PLANE`): a size such as `1920x1080`
+/// (its own two back buffers, menus, HUD and the pause map at that size), `off` (the interface is
+/// drawn into the output's back buffers, as at a 4K output) as `Some((0, 0))`; `None` where it is
+/// not set or says `4k`: 3840x2160, whose two buffers alone take 64 MB of the card. Read once: the
+/// back buffers' budget (`apps/larp` hooks' `backbuffer_budget`) and [`ui_layout`] must agree.
+pub fn ui_plane_asked() -> Option<(u32, u32)> {
+    static ASKED: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let text = std::env::var("LARP_UI_PLANE").ok()?;
+        let asked = ui_plane_of(&text);
+        if asked.is_none() && !matches!(text.trim().to_ascii_lowercase().as_str(), "" | "4k" | "3840x2160") {
+            tracing::warn!(value = %text, "LARP_UI_PLANE: expected a 16:9 size from 1280x720 to 2560x1440, off or 4k; 4k");
+        }
+        asked
+    })
+}
+
+/// [`ui_plane_asked`]'s reading of the variable.
+fn ui_plane_of(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim().to_ascii_lowercase();
+    if matches!(text.as_str(), "0" | "off" | "none") {
+        return Some((0, 0));
+    }
+    let (w, h) = text.split_once('x')?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    ((1280..=2560).contains(&w) && w * 9 == h * 16).then_some((w, h))
+}
+
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
@@ -1181,10 +1218,12 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         match *run {
             (0, _) | (_, 0) => {}
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            _ if ui_plane_asked() == Some((0, 0)) => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
+                let (width, height) = ui_plane_asked().unwrap_or((3840, 2160));
                 write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
+                write(block, 0x63C, Kind::U32, f64::from(width));
+                write(block, 0x640, Kind::U32, f64::from(height));
             }
         }
     }
@@ -1425,6 +1464,8 @@ mod tests {
     #[test]
     fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
         let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
+        let upscaler = SETTINGS.iter().find(|setting| setting.target == Target::Upscaler).unwrap();
+        let dlss = parse(upscaler, "dlss").unwrap();
         let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
         let contents = "[picture]\nray_reconstruction = off\n";
         let off = parse(def, "off").unwrap();
@@ -1432,7 +1473,10 @@ mod tests {
         *state() = Some(State {
             path: path.clone(),
             file: file::File::parse(contents),
-            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
+            opts: vec![
+                Opt { def, wanted: off, running: off, queued: None, title: None, env: None },
+                Opt { def: upscaler, wanted: dlss, running: dlss, queued: None, title: None, env: None },
+            ],
             menu: menu::Menu::default(),
             manager: None,
             live: false,
@@ -1445,16 +1489,16 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(CONFIRM);
+        press(DOWN); // To the row under the upscaler's.
         press(RIGHT);
-        press(CONFIRM);
+        press(UP); // Leaving the row gives what still waits.
         assert!(larp_gpu::rr::asked());
         assert_eq!(state().as_ref().unwrap().opts[0].running, on);
         assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = on"));
 
-        press(CONFIRM);
+        press(DOWN);
         press(LEFT);
-        press(CONFIRM);
+        press(UP);
         assert!(!larp_gpu::rr::asked());
         assert_eq!(state().as_ref().unwrap().opts[0].running, off);
         assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = off"));
