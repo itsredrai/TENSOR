@@ -1,6 +1,6 @@
-//! What the layer draws over the frame it presents: the settings menu (`larp_hle::settings`) over
-//! all of the picture, the performance panel ([`perf`]) in the top left
-//! corner, and the shaders' progress (`crate::pipeline`) along the foot, each shown and hidden on its own.
+//! What the layer draws over the frame it presents: the settings menu (`larp_hle::settings`) at
+//! the foot of the picture, the performance panel ([`perf`]) in the top left
+//! corner, and the shaders' progress (`crate::pipeline`) where the menu stands, each shown and hidden on its own.
 //! Their look is `larp_overlay`'s; this is what brings it into the picture.
 //!
 //! A panel darkens the frame under it or lies on glass ([`glass`]). It is drawn into pixels on the processor once per change of its
@@ -57,21 +57,18 @@ const NOTICE_MOST: f32 = 600.0;
 /// The panel's size in design units, where it does not follow the picture's.
 fn size(panel: &Panel) -> Size {
     match panel {
-        Panel::Settings(_) => Size::default(),
+        Panel::Settings(_) => Size::new(settings::WIDTH, settings::HEIGHT),
         Panel::Perf(view) => view.size(),
-        Panel::Notice(Notice::Progress { .. }) => Size::new(0.0, Notice::PROGRESS),
         Panel::Notice(notice) => notice.size(NOTICE_MOST),
     }
 }
 
 /// `panel` at `scale`, for an output of `width` x `height` pixels.
-fn draw(panel: &Panel, scale: f32, [width, height]: [u32; 2]) -> Picture {
-    let [width, height] = [width, height].map(|side| side as f32 / scale);
+fn draw(panel: &Panel, scale: f32, [_, height]: [u32; 2]) -> Picture {
     let theme = &Theme::GLASS;
     match panel {
-        Panel::Settings(view) => view.draw(theme, scale, Size::new(width, height)),
+        Panel::Settings(view) => view.draw(theme, scale, height as f32 / scale),
         Panel::Perf(view) => view.draw(theme, scale),
-        Panel::Notice(notice @ Notice::Progress { .. }) => notice.draw(theme, scale, width),
         Panel::Notice(notice) => notice.draw(theme, scale, NOTICE_MOST),
     }
 }
@@ -149,8 +146,8 @@ pub fn vram() -> Option<Vram> {
     Some(Vram { used, target: crate::cardmem::figures().map(|f| f.target()), budget, pools })
 }
 
-/// A place a panel is drawn at, each with a panel of its own: all of
-/// the output (the menu's, [`show`]), its top left corner
+/// A place a panel is drawn at, each with a panel of its own: the
+/// foot of the output (the menu's, [`show`]), its top left corner
 /// ([`show_in_corner`]) and a notice's ([`show_at_top`]): the middle of
 /// the top, or the foot for the progress of work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,7 +374,7 @@ mod copy {
         buffer: ID3D12Resource,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
-        /// Along the picture's foot.
+        /// In the middle of the picture's foot, `inset` over its edge.
         foot: bool,
         way: Way,
     }
@@ -409,10 +406,11 @@ mod copy {
         parts
     }
 
-    /// Between the corner's panel and the output's edges, before scaling.
-    const CORNER_INSET: f32 = 14.0;
+    /// Between the counter in the corner or a notice and the output's edges, before scaling.
+    const CORNER_INSET: f32 = 32.0;
+    const TOP_INSET: f32 = 14.0;
 
-    /// The scale the corner's panel is drawn at: the monitor's scale for
+    /// The scale a notice is drawn at: the monitor's scale for
     /// text (its DPI over 96) times how much the picture is stretched into
     /// the window, so that the panel is as large on the screen as the
     /// system's setting asks of text. In eighths, so
@@ -436,19 +434,28 @@ mod copy {
         })
     }
 
-    /// The scale of a panel other than the menu. One that is seen through is as large in the picture as in one 1080
-    /// high, and the window of the counter no smaller than the system's setting asks.
-    fn corner_fit(panel: &Panel, width: u32, height: u32) -> Option<f32> {
+    /// The scale of a panel other than the menu. The counter and the progress are as large in the picture as in one
+    /// 1080 high, the progress no smaller than its words can be read at.
+    pub(super) fn corner_fit(panel: &Panel, width: u32, height: u32) -> Option<f32> {
         let share = (height as f32 / 1080.0).clamp(0.5, 4.0);
         match panel {
-            Panel::Perf(view) if view.full.is_some() => fit(panel, share.max(corner_scale(height)), 0.0, width, height),
-            Panel::Perf(_) | Panel::Notice(Notice::Progress { .. }) => fit(panel, share, 0.0, width, height),
-            _ => fit(panel, corner_scale(height), CORNER_INSET, width, height),
+            Panel::Perf(view) => {
+                let [across, down] = [view.size().width, view.size().height].map(|side| side + 2.0 * CORNER_INSET);
+                let most = (width as f32 / across).min(height as f32 / down);
+                (most >= 0.5).then_some(share.min(most))
+            }
+            Panel::Notice(Notice::Progress { .. }) => fit(panel, share.max(0.875), Notice::FOOT, width, height),
+            _ => fit(panel, corner_scale(height), TOP_INSET, width, height),
         }
     }
 
-    fn inset(scale: f32) -> u32 {
-        (CORNER_INSET * scale).round() as u32
+    pub(super) fn inset(place: Place, scale: f32) -> u32 {
+        let inset = match place {
+            Place::Foot => settings::FOOT,
+            Place::Corner => CORNER_INSET,
+            Place::Top => TOP_INSET,
+        };
+        (inset * scale).round() as u32
     }
 
     fn prepare(
@@ -491,7 +498,7 @@ mod copy {
     pub(super) fn prepare_corner(panel: &Panel, (width, height, format): CornerOutput) -> Option<Prepared> {
         let host = crate::host::host()?;
         let scale = corner_fit(panel, width, height)?;
-        prepare(host, draw(panel, scale, [width, height]), format, texel(format)?, inset(scale), scale)
+        prepare(host, draw(panel, scale, [width, height]), format, texel(format)?, inset(Place::Corner, scale), scale)
     }
 
     /// Records into `list` the panels shown over `back` (in and left in the
@@ -511,7 +518,7 @@ mod copy {
         let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
-            // The menu covers everything: a notice would lie across its words.
+            // The menu stands where the progress lies: a notice would lie across its words.
             .filter(|&&place| shown(place) && !(place == Place::Top && shown(Place::Foot)))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .flatten()
@@ -541,13 +548,19 @@ mod copy {
             *drawn = None;
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, panel: None, number: 0 });
-        let scale_of = |panel: &Panel| match place {
-            Place::Foot => settings::scale(width, height),
-            Place::Corner | Place::Top => corner_fit(panel, width, height),
+        let mut foot = (place == Place::Foot).then_some(settings::FOOT);
+        let scale_of = |panel: &Panel| {
+            if matches!(panel, Panel::Notice(Notice::Progress { .. })) {
+                foot = Some(Notice::FOOT);
+            }
+            match place {
+                Place::Foot => settings::scale(width, height),
+                Place::Corner | Place::Top => corner_fit(panel, width, height),
+            }
         };
         if let Some((number, picture, scale)) = picture(place, d.number, [width, height], scale_of) {
-            let foot = place == Place::Top && picture.sheer;
-            d.panel = Some(Prepared { foot, ..prepare(host, picture, format, texel, inset(scale), scale)? });
+            let inset = foot.map_or_else(|| inset(place, scale), |foot| (foot * scale).round() as u32);
+            d.panel = Some(Prepared { foot: foot.is_some(), ..prepare(host, picture, format, texel, inset, scale)? });
             d.number = number;
         }
         record_prepared(host, list, back, format, [width, height], place, d.panel.as_ref()?)
@@ -569,10 +582,9 @@ mod copy {
             return None;
         }
         let (x, y) = match place {
-            Place::Foot => (0, 0),
-            _ if *foot => (0, height - f.Height),
+            _ if *foot => ((width - f.Width) / 2, height - f.Height - inset),
             Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Foot | Place::Top => ((width - f.Width) / 2, inset),
         };
         let parts = match way {
             Way::Copy(parts) => parts,
@@ -622,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_cover_the_picture_and_the_progress_its_foot() {
+    fn the_settings_leave_the_picture_around_them_and_the_progress_is_no_wider_than_their_dock() {
         let view = SettingsView {
             sections: vec!["Main".into()],
             icons: vec!["image"],
@@ -635,14 +647,52 @@ mod tests {
             sheet_keys: Vec::new(),
         };
         let panel = Panel::from(view);
-        let progress = Panel::from(Notice::Progress { headline: "x".into(), detail: None, done: None, warning: None });
+        let progress = Panel::from(Notice::Progress { part: 0.5, headline: "x".into(), detail: None, held: false });
         for (width, height) in [(1280, 720), (1920, 1080), (1920, 1200), (1680, 1050), (1366, 768), (2560, 1080), (3840, 2400), (800, 600)] {
             let scale = settings::scale(width, height).unwrap();
             let picture = draw(&panel, scale, [width, height]);
-            assert_eq!((picture.width, picture.height, picture.sheer), (width, height, true));
-            assert_eq!(copy::parts(&picture), [(0, 0, width, height)]);
-            let picture = draw(&progress, height as f32 / 1080.0, [width, height]);
-            assert!(picture.width == width && picture.height * 4 <= height + 4, "{width}x{height}");
+            let foot = (settings::FOOT * scale).round() as u32;
+            assert!(picture.width + 16 <= width && picture.height + foot + 7 <= height, "{width}x{height}");
+            // On glass, which is read under the panes alone.
+            assert_eq!((picture.panes.len(), picture.sheer), (2, false));
+            assert_eq!(copy::parts(&picture).last().unwrap().3, picture.height);
+            let scale = copy::corner_fit(&progress, width, height).unwrap();
+            assert!((0.875..=(height as f32 / 1080.0).max(0.875)).contains(&scale), "{width}x{height}: {scale}");
+            let picture = draw(&progress, scale, [width, height]);
+            assert_eq!((picture.panes.len(), picture.sheer), (1, false));
+            assert!(picture.width * 2 <= width && picture.height * 6 <= height, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn the_counter_stands_whole_in_its_corner() {
+        use larp_overlay::perf::{Cpu, FrameGeneration, Full, Lows, Pipelines};
+        // With all there is to say.
+        let large = PerfView {
+            fps: Some(24.0),
+            frame_generation: Some(FrameGeneration { backend: "TENSOR".into(), ratio: 6.0, fps: 144.0 }),
+            render: Some(([1120, 624], [1920, 1080])),
+            lows: Some(Lows { one_percent_ms: 52.6, tenth_percent_ms: 71.4, longest_ms: 88.0 }),
+            full: Some(Box::new(Full {
+                gpu_percent: Some(97.0),
+                cpu: Some(Cpu { own: 46.0, pc: 62.0, busiest_thread: None }),
+                ram: 9 << 30,
+                ram_total: 16 << 30,
+                vram: Some(Vram { used: 4 << 30, budget: 3 << 30, ..Vram::default() }),
+                pipelines: Pipelines { ready: 0, making: 1, queued: 0 },
+                ..Full::default()
+            })),
+            ..PerfView::default()
+        };
+        for (width, height) in [(1280, 720), (1366, 768), (1920, 1080), (1680, 1050), (2560, 1080), (3840, 2400), (800, 600)] {
+            for view in [PerfView { full: None, ..large.clone() }, large.clone()] {
+                let panel = Panel::from(view);
+                let scale = copy::corner_fit(&panel, width, height).unwrap();
+                assert_eq!(scale, height as f32 / 1080.0);
+                let (picture, inset) = (draw(&panel, scale, [width, height]), copy::inset(Place::Corner, scale));
+                assert!(picture.width + 2 * inset <= width && picture.height + 2 * inset <= height, "{width}x{height}");
+                assert!(!picture.sheer && copy::parts(&picture).last().unwrap().3 == picture.height);
+            }
         }
     }
 

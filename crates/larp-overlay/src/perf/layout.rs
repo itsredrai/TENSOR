@@ -1,25 +1,32 @@
-//! What stands where: the small figures in the corner, and the window with everything. Lengths are in pixels of a
+//! What stands where: the card with the rate, and of the large one the window under it. Lengths are in pixels of a
 //! picture 1080 high.
 
 use super::{Full, PerfView};
 use crate::text::{self, Face, TextStyle, baseline, measure};
 use crate::{Point, Rect, Size};
 
-/// The small one: how far its shade reaches, and where its figures begin.
-const SMALL: Size = Size { width: 620.0, height: 260.0 };
-const SMALL_AT: Point = Point { x: 44.0, y: 32.0 };
+pub(super) const CARD: Rect = Rect { x: 0.0, y: 0.0, width: 336.0, height: 134.0 };
+/// Of the card, from here to its foot and from side to side: the line of the frames' times.
+pub(super) const TRACE: f32 = 84.0;
+pub(super) const CORNER: f32 = 26.0;
+/// Between the card and the window.
+const GAP: f32 = 12.0;
+/// The room at the sides of both.
+const PAD: f32 = 24.0;
+const RIGHT: f32 = CARD.width - PAD;
 
-/// The window: from the picture's corner, its width, and the room inside it.
-const INSET: f32 = 32.0;
-const WIDTH: f32 = 356.0;
-const PAD: f32 = 22.0;
-pub(super) const CORNER: f32 = 14.0;
-const LABEL: TextStyle = TextStyle::new(Face::Regular, 15.0);
-const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 15.0);
+const FIGURE: TextStyle = TextStyle::new(Face::Figure, 58.0);
+const SIDE: TextStyle = TextStyle::new(Face::Regular, 17.0);
+const SIDE_STRONG: TextStyle = TextStyle::new(Face::SemiBold, 17.0);
+const HEAD: TextStyle = TextStyle::new(Face::SemiBold, 18.0);
+const LABEL: TextStyle = TextStyle::new(Face::Regular, 15.5);
+const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 15.5);
+
 const ROW: f32 = 28.0;
-/// In a row with a bar: where the bar stands, and the room for the value after it.
-const BAR_X: f32 = 116.0;
-const VALUES: f32 = 102.0;
+/// A row with a bar, and the bar: its distance from the middle of the row's words, and its height.
+const LOAD: f32 = 41.0;
+const BAR: f32 = 15.0;
+const BAR_HEIGHT: f32 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Tone {
@@ -32,13 +39,26 @@ pub(super) enum Tone {
 pub(super) enum Item {
     Text { at: Point, text: String, style: TextStyle, tone: Tone },
     Bar { rect: Rect, fraction: f32, tone: Tone },
-    Graph(Rect),
-    Rule(Rect),
+}
+
+/// A row of the window: what is counted and how much of it there is.
+struct Row {
+    label: &'static str,
+    value: String,
+    /// How much of the bar under it is filled, where it has one.
+    bar: Option<f32>,
+    tone: Tone,
+}
+
+impl Row {
+    fn new(label: &'static str, value: String) -> Self {
+        Self { label, value, bar: None, tone: Tone::Plain }
+    }
 }
 
 pub(super) struct Layout {
     pub size: Size,
-    /// The window's box; none for the small one, which has a shade.
+    /// The large one's box under the card.
     pub window: Option<Rect>,
     pub items: Vec<Item>,
 }
@@ -57,14 +77,13 @@ fn rate(fps: f32) -> String {
     format!("{:.0}", fps.clamp(0.0, 9999.0))
 }
 
-/// The rate of frames that take `ms`.
-fn low(ms: f32) -> String {
-    if ms.is_finite() && ms > 0.0 { rate(1000.0 / ms) } else { "-".to_owned() }
+fn milliseconds(ms: f32, places: usize, ru: bool) -> String {
+    let ms = f64::from(ms.clamp(0.0, 9999.0));
+    format!("{} {}", number(ms, places, ru), if ru { "мс" } else { "ms" })
 }
 
-fn milliseconds(ms: f32, ru: bool) -> String {
-    let ms = f64::from(ms.clamp(0.0, 9999.0));
-    format!("{} {}", number(ms, usize::from(ms < 99.95), ru), if ru { "мс" } else { "ms" })
+fn percent(value: f32, ru: bool) -> String {
+    format!("{:.0}{}", value.clamp(0.0, 100.0), if ru { " %" } else { "%" })
 }
 
 /// "3,4 из 4 ГБ".
@@ -74,188 +93,181 @@ fn of_memory(used: u64, total: u64, ru: bool) -> String {
     if total > 0 { format!("{used} {among} {:.0} {unit}", gb(total).min(9999.0)) } else { format!("{used} {unit}") }
 }
 
-/// What stands beside the large figure: how many pictures the screen shows, where some are generated.
-fn beside(view: &PerfView) -> String {
-    match &view.frame_generation {
-        Some(fg) => format!("{} {}", rate(fg.fps), if view.russian { "на экране" } else { "on screen" }),
-        None => "FPS".to_owned(),
-    }
-}
-
 impl Layout {
     pub fn new(view: &PerfView) -> Self {
-        match view.full.as_deref() {
-            Some(full) => Self::window(view, full),
-            None => Self::small(view),
-        }
-    }
-
-    fn text(&mut self, x: f32, base: f32, text: String, style: TextStyle, tone: Tone) -> f32 {
-        let width = measure(&text, style);
-        self.items.push(Item::Text { at: Point::new(x, base), text, style, tone });
-        x + width
-    }
-
-    /// `text`, cut to end at `right` at the latest, with its middle at `middle`.
-    fn fitted(&mut self, x: f32, right: f32, middle: f32, text: &str, style: TextStyle, tone: Tone) -> f32 {
-        let text = text::fit(text, style, (right - x).max(0.0));
-        self.text(x, baseline(middle, style), text, style, tone)
-    }
-
-    /// `text` ending at `right`, no wider than `most`; where it begins.
-    fn ending(&mut self, right: f32, most: f32, middle: f32, text: &str, style: TextStyle, tone: Tone) -> f32 {
-        let text = text::fit(text, style, most.max(0.0));
-        let x = right - measure(&text, style);
-        self.text(x, baseline(middle, style), text, style, tone);
-        x
-    }
-
-    fn small(view: &PerfView) -> Self {
-        const FIGURE: TextStyle = TextStyle::new(Face::Figure, 72.0);
-        const SIDE: TextStyle = TextStyle::new(Face::Regular, 30.0);
-        const LINE: TextStyle = TextStyle::new(Face::Regular, 21.0);
-        const STRONG: TextStyle = TextStyle::new(Face::SemiBold, 21.0);
-        let ru = view.russian;
-        let mut layout = Self { size: SMALL, window: None, items: Vec::new() };
-        let Point { x, y } = SMALL_AT;
-        if let Some(fps) = view.fps {
-            let base = baseline(y + 36.0, FIGURE);
-            let end = layout.text(x, base, rate(fps), FIGURE, Tone::Plain);
-            layout.text(end + 18.0, base, beside(view), SIDE, Tone::Plain);
-        }
-        let time = view.frame_ms.filter(|ms| ms.is_finite()).map(|ms| milliseconds(ms, ru));
-        let memory = view.memory.map(|(used, total)| {
-            format!("{} {}", if ru { "память" } else { "memory" }, of_memory(used, total, ru))
-        });
-        let line = time.into_iter().chain(memory).collect::<Vec<_>>().join(", ");
-        let mut middle = y + 72.0 + 24.0;
-        layout.fitted(x, SMALL.width, middle, &line, LINE, Tone::Plain);
-        if let Some(limit) = &view.limiter {
-            let right = SMALL.width - x;
-            let tone = if limit.urgent { Tone::Warning } else { Tone::Plain };
-            let head = match &limit.figure {
-                Some(figure) => format!("{}, {figure}", limit.headline),
-                None => limit.headline.clone(),
-            };
-            middle += 36.0;
-            layout.fitted(x, right, middle, &head, STRONG, tone);
-            for line in text::wrap(limit.tip.as_deref().unwrap_or(""), LINE, right - x, 2) {
-                middle += 28.0;
-                layout.fitted(x, right, middle, &line, LINE, Tone::Plain);
-            }
-            // The shade is soft towards its end: there is no text there.
-            layout.size.height = SMALL.height.max(middle * 1.6);
+        let mut layout = Self { size: Size::new(CARD.width, CARD.height), window: None, items: Vec::new() };
+        layout.card(view);
+        if let Some(full) = view.full.as_deref() {
+            layout.window(view, full);
         }
         layout
     }
 
-    fn window(view: &PerfView, full: &Full) -> Self {
-        const FIGURE: TextStyle = TextStyle::new(Face::Figure, 46.0);
-        const SIDE: TextStyle = TextStyle::new(Face::Regular, 19.0);
-        let ru = view.russian;
-        let say = |english: &'static str, russian: &'static str| if ru { russian } else { english };
-        let mut l = Self { size: Size::default(), window: None, items: Vec::new() };
-        let (left, right) = (INSET + PAD, INSET + WIDTH - PAD);
-        let mut y = INSET + PAD;
-
-        if let Some(fps) = view.fps {
-            let base = baseline(y + 18.0, FIGURE);
-            let end = l.text(left, base, rate(fps), FIGURE, Tone::Plain);
-            let end = l.text(end + 12.0, base, beside(view), SIDE, Tone::Plain);
-            if let Some(ms) = view.frame_ms.filter(|ms| ms.is_finite()) {
-                let ms = milliseconds(ms, ru);
-                if end + 12.0 + measure(&ms, SIDE) <= right {
-                    l.text(right - measure(&ms, SIDE), base, ms, SIDE, Tone::Muted);
-                }
-            }
-            y += 36.0;
-        }
-        if view.render.is_some() || view.frame_generation.is_some() {
-            y += 12.0;
-            let middle = y + 10.0;
-            let mut end = right;
-            if let Some(([w, h], [ow, oh])) = view.render {
-                let sizes = format!("{w}×{h} {} {ow}×{oh}", say("to", "в"));
-                end = l.ending(right, (right - left) * 0.68, middle, &sizes, LABEL, Tone::Muted) - 10.0;
-            }
-            if let Some(fg) = &view.frame_generation {
-                let near = (fg.ratio - fg.ratio.round()).abs() < 0.15;
-                let ratio = number(f64::from(fg.ratio), usize::from(!near), ru);
-                l.fitted(left, end, middle, format!("{} {ratio}×", fg.backend).trim_start(), VALUE, Tone::Plain);
-            }
-            y += 20.0;
-        }
-        if !view.frames_ms.is_empty() {
-            y += 14.0;
-            l.items.push(Item::Graph(Rect::new(left, y, right - left, 56.0)));
-            y += 56.0;
-        }
-        if let Some(lows) = view.lows {
-            y += 14.0;
-            let third = (right - left) / 3.0;
-            for (i, (label, value)) in [
-                (say("1% low", "1 % худших"), low(lows.one_percent_ms)),
-                (say("0.1% low", "0,1 %"), low(lows.tenth_percent_ms)),
-                (say("Longest", "Дольше всех"), milliseconds(if lows.longest_ms.is_finite() { lows.longest_ms } else { 0.0 }, ru)),
-            ].into_iter().enumerate() {
-                let x = left + i as f32 * third;
-                l.fitted(x, x + third - 6.0, y + 9.0, label, TextStyle::new(Face::Regular, 13.5), Tone::Muted);
-                l.fitted(x, x + third - 6.0, y + 31.0, &value, TextStyle::new(Face::SemiBold, 18.0), Tone::Plain);
-            }
-            y += 42.0;
-        }
-        y += 14.0;
-        l.items.push(Item::Rule(Rect::new(left, y, right - left, 1.0)));
-        y += 9.0;
-
-        let share = |used: u64, total: u64| (total > 0).then(|| (used as f64 / total as f64) as f32);
-        let percent = |v: f32| format!("{:.0} %", v.clamp(0.0, 100.0));
-        let mut meters: Vec<(&str, String, Option<f32>, bool)> = Vec::with_capacity(4);
-        if let Some(gpu) = full.gpu_percent {
-            meters.push((say("Card", "Видеокарта"), percent(gpu), Some(gpu / 100.0), false));
-        }
-        if let Some(cpu) = full.cpu {
-            meters.push((say("Processor", "Процессор"), percent(cpu.pc), Some(cpu.pc / 100.0), cpu.pc >= 90.0));
-        }
-        if let Some(vram) = &full.vram {
-            let total = view.memory.map_or(vram.budget, |(_, total)| total);
-            let over = vram.budget > 0 && vram.used > vram.budget;
-            meters.push((say("Card memory", "Видеопамять"), of_memory(vram.used, total, ru), share(vram.used, total), over));
-        }
-        meters.push((say("Memory", "Память"), of_memory(full.ram, full.ram_total, ru), share(full.ram, full.ram_total), false));
-        for (label, value, fraction, warn) in meters {
-            let middle = y + ROW / 2.0;
-            l.fitted(left, left + BAR_X - 8.0, middle, label, LABEL, Tone::Muted);
-            let tone = if warn { Tone::Warning } else { Tone::Plain };
-            l.ending(right, VALUES, middle, &value, VALUE, tone);
-            if let Some(fraction) = fraction.filter(|f| f.is_finite()) {
-                let bar = Rect::new(left + BAR_X, middle - 2.5, right - VALUES - 10.0 - left - BAR_X, 5.0);
-                l.items.push(Item::Bar { rect: bar, fraction: fraction.clamp(0.0, 1.0), tone });
-            }
-            y += ROW;
-        }
-        let waiting = full.pipelines.making + full.pipelines.queued;
-        if waiting > 0 {
-            let middle = y + ROW / 2.0;
-            let end = l.fitted(left, right, middle, say("Shaders still to make", "Осталось собрать шейдеров"), LABEL, Tone::Muted);
-            l.ending(right, right - end - 10.0, middle, &waiting.to_string(), VALUE, Tone::Plain);
-            y += ROW;
-        }
-        y += 9.0;
-        l.items.push(Item::Rule(Rect::new(left, y, right - left, 1.0)));
-        y += 12.0;
-        let (verdict, tone) = match &view.limiter {
-            Some(limit) => (limit.headline.as_str(), if limit.urgent { Tone::Warning } else { Tone::Plain }),
-            None if full.gpu_percent.is_some_and(|v| v >= 90.0) => (say("The card is the limit", "Упирается в видеокарту"), Tone::Plain),
-            None if full.cpu.is_some_and(|cpu| cpu.pc >= 90.0 || cpu.busiest_thread.is_some_and(|v| v >= 90.0)) => {
-                (say("The processor is the limit", "Упирается в процессор"), Tone::Plain)
-            }
-            None => (say("There is room to spare", "Есть запас"), Tone::Plain),
-        };
-        l.fitted(left, right, y + 10.0, verdict, VALUE, tone);
-        y += 20.0 + 18.0;
-        l.window = Some(Rect::new(INSET, INSET, WIDTH, y - INSET));
-        l.size = Size::new(INSET + WIDTH, y);
-        l
+    /// `text` with its middle at `middle`, cut to end at `right` at the latest; where it ends.
+    fn text(&mut self, x: f32, right: f32, middle: f32, text: &str, style: TextStyle, tone: Tone) -> f32 {
+        let text = text::fit(text, style, (right - x).max(0.0));
+        let end = x + measure(&text, style);
+        self.items.push(Item::Text { at: Point::new(x, baseline(middle, style)), text, style, tone });
+        end
     }
+
+    fn card(&mut self, view: &PerfView) {
+        const TOP: f32 = 30.5;
+        const UNDER: f32 = 61.5;
+        // More than two digits take: with three and more they are smaller, and the words beside them stay whole.
+        const ROOM: f32 = 134.0;
+        let ru = view.russian;
+        let known = |v: &f32| v.is_finite();
+        let Some(fps) = view.fps.filter(known).map(rate) else { return };
+        let figure = TextStyle { size: FIGURE.size * (ROOM / measure(&fps, FIGURE)).min(1.0), ..FIGURE };
+        // Drawn as closely as they are, its digits have the room of the widest: what stands beside them stays.
+        self.text(PAD, RIGHT, 46.0, &fps, figure.still(), Tone::Plain);
+        let x = PAD + measure(&fps, figure) + 18.0;
+        match &view.frame_generation {
+            Some(fg) => {
+                let end = self.text(x, RIGHT, TOP, &rate(fg.fps), SIDE_STRONG, Tone::Plain);
+                self.text(end + 5.0, RIGHT, TOP, if ru { "на экране" } else { "on screen" }, SIDE, Tone::Muted);
+            }
+            None => {
+                self.text(x, RIGHT, TOP, "FPS", SIDE_STRONG, Tone::Plain);
+            }
+        }
+        if let Some(ms) = view.frame_ms.filter(known) {
+            self.text(x, RIGHT, UNDER, &milliseconds(ms, usize::from(ms < 99.95), ru), SIDE, Tone::Muted);
+        }
+    }
+
+    fn window(&mut self, view: &PerfView, full: &Full) {
+        const AFTER_VERDICT: f32 = 12.0;
+        let top = CARD.bottom() + GAP;
+        let before = self.items.len();
+        // The top of the next row.
+        let mut y = top + 20.0;
+        if let Some((verdict, tone)) = verdict(view, full) {
+            self.text(PAD, RIGHT, y + ROW / 2.0, verdict, HEAD, tone);
+            y += ROW + AFTER_VERDICT;
+        }
+        let groups = [(0.0, loads(view, full)), (5.0, slowest(view)), (8.0, picture(view)), (8.0, troubles(view, full))];
+        for (gap, rows) in groups.into_iter().filter(|(_, rows)| !rows.is_empty()) {
+            y += gap;
+            for Row { label, value, bar, tone } in rows {
+                let middle = y + ROW / 2.0;
+                let named = if tone == Tone::Warning && bar.is_none() { tone } else { Tone::Muted };
+                let end = self.text(PAD, RIGHT, middle, label, LABEL, named);
+                let value = text::fit(&value, VALUE, (RIGHT - end - 12.0).max(0.0));
+                self.text(RIGHT - measure(&value, VALUE), RIGHT + 1.0, middle, &value, VALUE, tone);
+                if let Some(fraction) = bar {
+                    let rect = Rect::new(PAD, middle + BAR, RIGHT - PAD, BAR_HEIGHT);
+                    self.items.push(Item::Bar { rect, fraction, tone });
+                }
+                y += if bar.is_some() { LOAD } else { ROW };
+            }
+        }
+        if self.items.len() > before {
+            let window = Rect::new(CARD.x, top, CARD.width, y + 19.0 - top);
+            self.window = Some(window);
+            self.size.height = window.bottom();
+        }
+    }
+}
+
+/// What holds the rate back; nothing while the card's load is not known.
+fn verdict<'a>(view: &'a PerfView, full: &Full) -> Option<(&'a str, Tone)> {
+    if let Some(limit) = &view.limiter {
+        return Some((limit.headline.as_str(), if limit.urgent { Tone::Warning } else { Tone::Plain }));
+    }
+    let busy = full.cpu.is_some_and(|cpu| cpu.pc >= 90.0 || cpu.busiest_thread.is_some_and(|v| v >= 90.0));
+    let (english, russian) = match full.gpu_percent.filter(|v| v.is_finite()) {
+        Some(card) if card >= 90.0 => ("The card is the limit", "Упирается в видеокарту"),
+        _ if busy => ("The processor is the limit", "Упирается в процессор"),
+        Some(_) => ("There is room to spare", "Есть запас"),
+        None => return None,
+    };
+    Some((if view.russian { russian } else { english }, Tone::Plain))
+}
+
+/// How much of the card's memory is wanted beyond what the system leaves the game, from a megabyte on.
+fn short(full: &Full) -> Option<u64> {
+    let vram = full.vram.as_ref().filter(|vram| vram.budget > 0)?;
+    vram.used.checked_sub(vram.budget).filter(|&over| over >= 1 << 20)
+}
+
+/// What is in use, each with a bar.
+fn loads(view: &PerfView, full: &Full) -> Vec<Row> {
+    let ru = view.russian;
+    let say = |english, russian| if ru { russian } else { english };
+    let load = |label, value, fraction, warns: bool| {
+        let tone = if warns { Tone::Warning } else { Tone::Plain };
+        Row { bar: Some(fraction), tone, ..Row::new(label, value) }
+    };
+    let memory = |label, used: u64, total: u64, warns| {
+        let row = load(label, of_memory(used, total, ru), (used as f64 / total as f64) as f32, warns);
+        if total > 0 { row } else { Row { bar: None, ..row } }
+    };
+    let mut rows = Vec::with_capacity(4);
+    if let Some(card) = full.gpu_percent.filter(|v| v.is_finite()) {
+        rows.push(load(say("Card", "Видеокарта"), percent(card, ru), card / 100.0, false));
+    }
+    if let Some(cpu) = full.cpu.filter(|cpu| cpu.pc.is_finite()) {
+        rows.push(load(say("Processor", "Процессор"), percent(cpu.pc, ru), cpu.pc / 100.0, cpu.pc >= 90.0));
+    }
+    if let Some(vram) = full.vram.as_ref().filter(|vram| vram.used > 0) {
+        let total = view.memory.map_or(vram.budget, |(_, total)| total);
+        rows.push(memory(say("Card memory", "Видеопамять"), vram.used, total, short(full).is_some()));
+    }
+    if full.ram > 0 {
+        rows.push(memory(say("Memory", "Память"), full.ram, full.ram_total, false));
+    }
+    rows
+}
+
+/// The last minute's slowest frames.
+fn slowest(view: &PerfView) -> Vec<Row> {
+    let ru = view.russian;
+    let say = |english, russian| if ru { russian } else { english };
+    let Some(lows) = view.lows else { return Vec::new() };
+    [
+        (say("1% low", "1 % худших"), lows.one_percent_ms, true),
+        (say("0.1% low", "0,1 % худших"), lows.tenth_percent_ms, true),
+        (say("Longest", "Дольше всех"), lows.longest_ms, false),
+    ]
+    .into_iter()
+    .filter(|(_, ms, _)| ms.is_finite() && *ms > 0.0)
+    .map(|(label, ms, as_rate)| Row::new(label, if as_rate { rate(1000.0 / ms) } else { milliseconds(ms, 0, ru) }))
+    .collect()
+}
+
+/// What generates frames, and what the picture is made from.
+fn picture(view: &PerfView) -> Vec<Row> {
+    let ru = view.russian;
+    let say = |english, russian| if ru { russian } else { english };
+    let generator = view.frame_generation.as_ref().map(|fg| {
+        let near = (fg.ratio - fg.ratio.round()).abs() < 0.15;
+        let ratio = number(f64::from(fg.ratio), usize::from(!near), ru);
+        Row::new(say("Frame generation", "Дорисовывает"), format!("{} {ratio}×", fg.backend).trim_start().to_owned())
+    });
+    let sizes = view.render.map(|(from, to)| {
+        let [from, to] = [from, to].map(|[width, height]| format!("{width}×{height}"));
+        let sizes = if from == to { to } else { format!("{from} {} {to}", say("to", "в")) };
+        Row::new(say("Picture", "Картинка"), sizes)
+    });
+    generator.into_iter().chain(sizes).collect()
+}
+
+/// What there is to say only at times.
+fn troubles(view: &PerfView, full: &Full) -> Vec<Row> {
+    let ru = view.russian;
+    let say = |english, russian| if ru { russian } else { english };
+    let short = short(full).map(|bytes| {
+        let short = if bytes < 1 << 30 {
+            format!("{} {}", bytes >> 20, say("MB", "МБ"))
+        } else {
+            of_memory(bytes, 0, ru)
+        };
+        Row { tone: Tone::Warning, ..Row::new(say("Card memory is short by", "Не хватает видеопамяти"), short) }
+    });
+    let waiting = full.pipelines.making.saturating_add(full.pipelines.queued);
+    let shaders = (waiting > 0)
+        .then(|| Row::new(say("Shaders still to make", "Осталось собрать шейдеров"), waiting.to_string()));
+    short.into_iter().chain(shaders).collect()
 }

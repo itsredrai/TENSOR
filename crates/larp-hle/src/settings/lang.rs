@@ -16,7 +16,17 @@ pub(super) enum Trouble {
     NoNative,
     NoReflex,
     ReflexPaused,
+    /// No generator starts with this card and driver.
     NoFrameGeneration,
+    /// DLSS makes frames on RTX 40 and 50, where it was there from the start of the game.
+    NoDlssFrames,
+    OldDriver,
+    NoGpuScheduling,
+    /// Another generator has the window until the game ends.
+    FromTheStart,
+    OptiScalerGenerates,
+    /// It failed too often in this run.
+    GeneratorStopped,
     NeedsUpscaler,
     /// The filter failed.
     NoSharpening,
@@ -28,9 +38,11 @@ pub(super) enum Trouble {
 
 impl Trouble {
     #[cfg(test)]
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 16] = [
         Self::NoUpscaler, Self::NoNative, Self::NoReflex, Self::ReflexPaused, Self::NoFrameGeneration,
-        Self::NeedsUpscaler, Self::NoSharpening, Self::NoRayReconstruction, Self::HdrOff, Self::ThisBuild,
+        Self::NoDlssFrames, Self::OldDriver, Self::NoGpuScheduling, Self::FromTheStart, Self::OptiScalerGenerates,
+        Self::GeneratorStopped, Self::NeedsUpscaler, Self::NoSharpening, Self::NoRayReconstruction, Self::HdrOff,
+        Self::ThisBuild,
     ];
 }
 
@@ -227,7 +239,7 @@ mod tests {
             for trouble in Trouble::ALL {
                 fits("trouble", "", w.broken, (w.trouble)(trouble));
             }
-            let file = ["larp-settings-export.ini", "GTA VI"];
+            let file = ["tensor-settings-export.ini", "GTA VI"];
             fits("exported", "", &(w.exported)(18, 43), &fill(w.exported_to, &file));
             fits("imported", "", &(w.imported)(118, 43), &fill(w.skipped, &["12"]));
             let taken = [w.keys_not_imported[1], &(w.imported)(118, 0), &fill(w.skipped, &["12"])].join(" ");

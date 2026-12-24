@@ -75,7 +75,9 @@ const LITTLE_MEMORY: std::ops::RangeInclusive<u64> = 2..=4;
 
 /// AURA: the controls' section ends with two actions: export the menu's
 /// settings and the controls to [`SHARE_FILE`] beside `settings.ini`, and import them from it.
-const SHARE_FILE: &str = "larp-settings-export.ini";
+const SHARE_FILE: &str = "tensor-settings-export.ini";
+/// Its name before; one of that name is imported where there is none of the new.
+const OLD_SHARE_FILE: &str = "larp-settings-export.ini";
 
 fn share_path(s: &State) -> std::path::PathBuf {
     s.path.with_file_name(SHARE_FILE)
@@ -154,7 +156,8 @@ fn export(s: &State, w: &Words) -> Said {
 
 /// Reads [`SHARE_FILE`]: each setting through the menu's own change, the controls in one write.
 fn import(s: &mut State, w: &Words) -> Said {
-    let Ok(text) = std::fs::read_to_string(share_path(s)) else {
+    let read = |name| std::fs::read_to_string(s.path.with_file_name(name)).ok().map(|text| (name, text));
+    let Some((file, text)) = [SHARE_FILE, OLD_SHARE_FILE].into_iter().find_map(read) else {
         return Said::failed(w, w.no_file, with_file(s, w.no_file_about));
     };
     let (mut section, mut settings, mut skipped) = (String::new(), 0, 0);
@@ -198,7 +201,7 @@ fn import(s: &mut State, w: &Words) -> Said {
         0
     } else {
         mnk::import_bindings(&controls).unwrap_or_else(|e| {
-            tracing::warn!("settings menu: the controls of {SHARE_FILE} not taken ({e})");
+            tracing::warn!("settings menu: the controls of {file} not taken ({e})");
             refused = true;
             0
         })
@@ -1000,7 +1003,7 @@ fn trouble(s: &State, o: usize) -> Option<Trouble> {
         Target::Reflex if says("Paused") => Some(Trouble::ReflexPaused),
         Target::Reflex if says("Not there:") || says("refused") => Some(Trouble::NoReflex),
         Target::FrameGeneration if says("Needs the layer's upscaler") => Some(Trouble::NeedsUpscaler),
-        Target::FrameGeneration | Target::FrameGenerator if says("Not there:") => Some(Trouble::NoFrameGeneration),
+        Target::FrameGeneration | Target::FrameGenerator if says("Not there:") => Some(no_frames(&status)),
         Target::Sharpening if says("failed:") => Some(Trouble::NoSharpening),
         Target::RayReconstruction if says("Unavailable") || says("Fell back") => Some(Trouble::NoRayReconstruction),
         Target::Hdr if says("Windows HDR is off") => Some(Trouble::HdrOff),
@@ -1008,6 +1011,26 @@ fn trouble(s: &State, o: usize) -> Option<Trouble> {
         Target::CrowdDensity | Target::TrafficDensity if says("unavailable") => Some(Trouble::ThisBuild),
         _ => None,
     }
+}
+
+/// What the report of [`larp_gpu::dlssfg::status`] says where no frames are generated, and what that means for the
+/// player; the first that is there counts.
+const NO_FRAMES: [(&str, Trouble); 9] = [
+    ("given up for the rest of the run", Trouble::GeneratorStopped),
+    ("OptiScaler has the window", Trouble::OptiScalerGenerates),
+    ("has the window in this run", Trouble::FromTheStart),
+    ("does not answer the title's upscaler", Trouble::NeedsUpscaler),
+    ("no hook for this build", Trouble::ThisBuild),
+    // Streamline's (`sl_result.h`).
+    ("slIsFeatureSupported result 2 ", Trouble::OldDriver),
+    ("slIsFeatureSupported result 4 ", Trouble::NoGpuScheduling),
+    // Nothing was named, and neither DLSS nor FSR is there.
+    ("; FSR: ", Trouble::NoFrameGeneration),
+    ("DLSS: ", Trouble::NoDlssFrames),
+];
+
+fn no_frames(status: &str) -> Trouble {
+    NO_FRAMES.iter().find(|(words, _)| status.contains(words)).map_or(Trouble::NoFrameGeneration, |&(_, trouble)| trouble)
 }
 
 /// The size the title draws at and the output's, with the upscaler's mode as it stands.
@@ -1357,6 +1380,35 @@ mod tests {
         s.opts.iter().position(|o| o.def.key == key).unwrap()
     }
 
+    #[test]
+    fn why_no_frames_are_generated() {
+        let streamline = |result: u32| {
+            format!(
+                "Not there: DLSS: DLSS frame generation is not supported here: slIsFeatureSupported result {result} \
+                 (sl_result.h: 2 the driver is too old, 4 hardware-accelerated GPU scheduling is off)"
+            )
+        };
+        for (status, trouble) in [
+            (streamline(31) + ".", Trouble::NoDlssFrames),
+            (streamline(2) + ".", Trouble::OldDriver),
+            (streamline(4) + ".", Trouble::NoGpuScheduling),
+            (streamline(31) + "; FSR: no runtime.", Trouble::NoFrameGeneration),
+            ("Not there: DLSS: Streamline is not set up.".to_owned(), Trouble::NoDlssFrames),
+            ("Not there: FSR: AMD's FidelityFX runtime offers no frame generation on this card.".to_owned(), Trouble::NoFrameGeneration),
+            ("Not there: TENSOR: NVIDIA Streamline has the window in this run: ...".to_owned(), Trouble::FromTheStart),
+            ("Not there: TENSOR: OptiScaler has the window for its own frame generation (dlssg)".to_owned(), Trouble::OptiScalerGenerates),
+            ("Not there: TENSOR: given up for the rest of the run: ...".to_owned(), Trouble::GeneratorStopped),
+        ] {
+            assert_eq!(no_frames(&status), trouble, "{status}");
+        }
+        // What is looked for is what the layer says; the number is filled in there.
+        let said = concat!(include_str!("../../../larp-gpu/src/dlssfg.rs"), include_str!("../../../larp-gpu/src/streamline.rs"));
+        for (words, _) in NO_FRAMES {
+            let words = words.replace("result 2", "result {result}").replace("result 4", "result {result}").replace("DLSS: ", "{}: {why}");
+            assert!(said.contains(&words), "{words}");
+        }
+    }
+
     /// Chooses `text` for the option `key` as the file or the bench does.
     fn set(s: &mut State, key: &str, text: &str) {
         let o = option(s, key);
@@ -1501,7 +1553,7 @@ mod tests {
             let list = items(&s, page);
             let at = 4.min(list.len() - 1);
             s.menu.cursor[page] = Cursor { item: Some(list[at]), at };
-            let picture = view(&s, &ru::WORDS).draw(&larp_overlay::Theme::GLASS, 1.5, larp_overlay::Size::new(1280.0, 720.0));
+            let picture = view(&s, &ru::WORDS).draw(&larp_overlay::Theme::GLASS, 1.5, 720.0);
             let bytes: Vec<u8> = picture.pixels.iter().zip(&picture.alpha).flat_map(|(&[r, g, b], &a)| [r, g, b, a]).collect();
             std::fs::write(format!("{to}/menu{page}-{}x{}.rgba", picture.width, picture.height), bytes).unwrap();
         }
@@ -1651,6 +1703,13 @@ mod tests {
         assert!(!s.menu.asked);
         let o = option(&s, "frame_rate");
         assert_eq!(s.opts[o].text(s.opts[o].wanted), "30");
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].text(s.opts[o].wanted), "60");
+        // One with the file's name from before is taken as well.
+        std::fs::rename(dir.join(SHARE_FILE), dir.join(OLD_SHARE_FILE)).unwrap();
+        set(&mut s, "frame_rate", "30");
+        go_to(&mut s, "Import");
         act_on(&mut s, CONFIRM);
         act_on(&mut s, CONFIRM);
         assert_eq!(s.opts[o].text(s.opts[o].wanted), "60");

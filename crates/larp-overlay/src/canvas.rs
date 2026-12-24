@@ -358,8 +358,19 @@ impl Canvas {
                 middle.fill(colour.0);
                 alphas[a as usize..z as usize].fill(alpha);
             } else if outer > inner {
-                for (pixel, a) in middle.iter_mut().zip(&mut alphas[a as usize..z as usize]) {
-                    paint(pixel, a, colour, alpha, (outer - inner) * ink);
+                let (cover, under) = ((outer - inner) * ink, &mut alphas[a as usize..z as usize]);
+                // Over what is alike from end to end, as bare glass is, one pixel stands for all.
+                if let (Some(&(mut pixel)), Some(&(mut a))) = (middle.first(), under.first())
+                    && middle.iter().all(|p| *p == pixel)
+                    && under.iter().all(|v| *v == a)
+                {
+                    paint(&mut pixel, &mut a, colour, alpha, cover);
+                    middle.fill(pixel);
+                    under.fill(a);
+                } else {
+                    for (pixel, a) in middle.iter_mut().zip(under) {
+                        paint(pixel, a, colour, alpha, cover);
+                    }
                 }
             }
             for x in (start..a).chain(z..end) {
@@ -461,6 +472,24 @@ impl Canvas {
         });
     }
 
+    /// An arc about `center`, `width` thick, with round ends. `turns` are counted clockwise from the top.
+    pub fn arc(&mut self, center: Point, radius: f32, turns: Range<f32>, width: f32, colour: Rgb) {
+        let length = turns.end - turns.start;
+        if !length.is_finite() || length < 0.0 {
+            return;
+        }
+        // Chords of three degrees leave the circle by less than a tenth of a pixel.
+        let chords = (length * 120.0).ceil().clamp(1.0, 120.0) as u32;
+        let points: Vec<_> = (0..=chords)
+            .map(|i| {
+                let turn = turns.start + length * i as f32 / chords as f32;
+                let (across, up) = (turn * std::f32::consts::TAU).sin_cos();
+                Point::new(center.x + radius * across, center.y - radius * up)
+            })
+            .collect();
+        self.line(&points, width, colour);
+    }
+
     // Accumulate a whole path before blending. A single row of coverage
     // keeps the working set small even on a large panel.
     fn path(&mut self, points: &[Point], pad: f32, colour: Rgb, mut raster: impl FnMut(&[Point], f32, &mut [f32])) {
@@ -516,8 +545,14 @@ impl Canvas {
         }
     }
 
-    pub fn finish(mut self, corner: f32) -> Picture {
-        let corner = self.corner(corner);
+    /// Cuts what is drawn so far by the round corners of the pane laid last, for what reaches the pane's edges.
+    pub fn cut(&mut self) {
+        if let Some(&pane) = self.panes.last() {
+            self.round(pane);
+        }
+    }
+
+    fn round(&mut self, Pane { x: left, y: top, width, height, radius: corner }: Pane) {
         for y in 0..corner {
             for x in 0..corner {
                 let dx = (corner - x) as f32 - 0.5;
@@ -526,8 +561,8 @@ impl Canvas {
                 if cover >= 1.0 {
                     break;
                 }
-                for row in [y, self.height - 1 - y] {
-                    for col in [x, self.width - 1 - x] {
+                for row in [top + y, top + height - 1 - y] {
+                    for col in [left + x, left + width - 1 - x] {
                         let i = (row * self.width + col) as usize;
                         let mask = |v| (f32::from(v) * cover.max(0.0)).round() as u8;
                         self.pixels[i] = self.pixels[i].map(mask);
@@ -536,6 +571,11 @@ impl Canvas {
                 }
             }
         }
+    }
+
+    pub fn finish(mut self, corner: f32) -> Picture {
+        let corner = self.corner(corner);
+        self.round(Pane { x: 0, y: 0, width: self.width, height: self.height, radius: corner });
         Picture {
             panes: self.panes,
             sheer: self.sheer,
@@ -582,6 +622,52 @@ mod tests {
         let solid = p.solid(Rgb::hex(0x202020));
         assert!(solid.alpha.iter().all(|&a| a == 255));
         assert_eq!(solid.pixels[40 * 40 + 20], [0x20; 3]);
+    }
+
+    #[test]
+    fn an_arc_covers_its_own_part_of_the_circle() {
+        for scale in [0.75, 1.0, 2.0] {
+            let ring = |turns| {
+                let mut c = canvas(scale);
+                c.arc(Point::new(32.0, 24.0), 16.0, turns, 4.0, WHITE);
+                let p = c.finish(0.0);
+                move |turn: f32, radius: f32| {
+                    let (across, up) = (turn * 2.0 * PI).sin_cos();
+                    let (x, y) = ((32.0 + radius * across) * scale, (24.0 - radius * up) * scale);
+                    p.pixels[y as usize * p.width as usize + x as usize][0]
+                }
+            };
+            let quarter = ring(0.0..0.25);
+            assert!([0.02, 0.12, 0.23].iter().all(|&turn| quarter(turn, 16.0) == 255));
+            assert!([0.35, 0.5, 0.75, 0.9].iter().all(|&turn| quarter(turn, 16.0) == 0));
+            assert_eq!((quarter(0.12, 10.0), quarter(0.12, 21.0)), (0, 0));
+            let whole = ring(0.0..1.0);
+            assert!((0..60).all(|i| whole(i as f32 / 60.0, 16.0) == 255));
+            let nothing = ring(0.3..0.2);
+            assert!((0..60).all(|i| nothing(i as f32 / 60.0, 16.0) == 0));
+        }
+    }
+
+    #[test]
+    fn a_cut_leaves_nothing_outside_the_round_corners_of_the_last_pane() {
+        let box_of = |y| Rect::new(0.0, y, 40.0, 20.0);
+        let drawn = |radius, cut: bool| {
+            let mut c = Canvas::glass(Size::new(40.0, 44.0), 1.5);
+            for y in [0.0, 24.0] {
+                c.pane(box_of(y), 8.0);
+                c.wash(box_of(y), radius, WHITE, 0.5);
+            }
+            if cut {
+                c.cut();
+            }
+            c.finish(0.0)
+        };
+        let (square, round, cut) = (drawn(0.0, false), drawn(8.0, false), drawn(0.0, true));
+        let below = 60 * 36;
+        assert_eq!(cut.alpha[..below], square.alpha[..below]);
+        assert_eq!(cut.alpha[below], 0);
+        assert!(cut.alpha[below..].iter().zip(&round.alpha[below..]).all(|(a, b)| a.abs_diff(*b) <= 1));
+        assert!(cut.pixels.iter().zip(&cut.alpha).all(|(p, a)| p[0].abs_diff(*a) <= 1));
     }
 
     #[test]

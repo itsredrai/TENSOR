@@ -1,27 +1,18 @@
-use super::layout::{CORNER, Item, Layout, Tone};
+use super::layout::{CARD, CORNER, Item, Layout, TRACE, Tone};
 use super::{PerfView, graph};
-use crate::{Canvas, Picture, Rgb, Theme, widgets};
-
-/// How much of the frame the window covers, and the shade where it is darkest.
-const WINDOW: f32 = 0.92;
-const SHADE: f32 = 0.85;
+use crate::settings::DARK;
+use crate::{Canvas, Picture, Rect, Rgb, Theme, widgets};
 
 pub(super) fn draw(view: &PerfView, t: &Theme, scale: f32) -> Picture {
     let layout = Layout::new(view);
-    let mut canvas = Canvas::sheer(layout.size, scale);
+    let mut canvas = Canvas::glass(layout.size, scale);
     let c = &mut canvas;
-    match layout.window {
-        Some(window) => {
-            c.pane(window, CORNER);
-            c.wash(window, CORNER, Rgb::hex(0), WINDOW);
-            c.faded(0.2, |c| c.outline(window, CORNER, 1.0, t.fg));
-        }
-        None => {
-            // Darkest in the corner, and gone before the picture ends.
-            let reach = std::f32::consts::SQRT_2 * 0.7;
-            let (across, down) = (1.0 / (layout.size.width * reach), 1.0 / (layout.size.height * reach));
-            c.shade(|x, y| SHADE * (1.0 - (x * across).hypot(y * down)));
-        }
+    // The line reaches the edges of the card, whose corners are cut after it.
+    let card = pane(c, CARD, 0.0);
+    graph::draw(c, t, Rect { y: TRACE, height: card.bottom() - TRACE, ..card }, view);
+    c.cut();
+    if let Some(window) = layout.window {
+        pane(c, window, CORNER);
     }
     let colour = |tone| match tone {
         Tone::Plain => t.fg,
@@ -33,10 +24,20 @@ pub(super) fn draw(view: &PerfView, t: &Theme, scale: f32) -> Picture {
             Item::Text { at, text, style, tone } => {
                 c.text(at, &text, style, colour(tone));
             }
-            Item::Bar { rect, fraction, tone } => widgets::meter(c, &Theme { fg: colour(tone), ..*t }, rect, fraction, false),
-            Item::Graph(rect) => graph::draw(c, t, rect, view),
-            Item::Rule(rect) => c.wash(rect, 0.0, t.fg, 0.18),
+            Item::Bar { rect, fraction, tone } => {
+                let (y, height) = (c.snap(rect.y), c.snap(rect.height));
+                widgets::meter(c, &Theme { fg: colour(tone), ..*t }, Rect { y, height, ..rect }, fraction, false);
+            }
         }
     }
     canvas.finish(0.0)
+}
+
+/// Glass as the menu's, on whole pixels, its darkness drawn with corners of `radius`; where it lies.
+fn pane(c: &mut Canvas, rect: Rect, radius: f32) -> Rect {
+    let (x, y) = (c.snap(rect.x), c.snap(rect.y));
+    let rect = Rect::new(x, y, c.snap(rect.right()) - x, c.snap(rect.bottom()) - y);
+    c.pane(rect, CORNER);
+    c.wash(rect, radius, Rgb::hex(0), DARK);
+    rect
 }

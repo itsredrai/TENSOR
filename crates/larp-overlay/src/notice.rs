@@ -1,4 +1,4 @@
-//! What shows at the top of the picture, a warning and the limiter bar, and along its foot: the shaders' progress.
+//! What shows at the top of the picture, a warning and the limiter bar, and at its foot: the shaders' progress.
 
 use crate::canvas::{Canvas, Picture, SLANT};
 use crate::geometry::{Point, Rect, Size};
@@ -12,14 +12,15 @@ pub enum Notice {
     Warning { headline: String, detail: String, keys: Vec<KeyHint> },
     /// What limits the frame rate, on one line.
     Limiter(Limiter),
-    /// Work before or during play, with a bar while its length is known: from side to side of the picture, in pixels
-    /// of one 1080 high.
-    Progress { headline: String, detail: Option<String>, done: Option<(u64, u64)>, warning: Option<String> },
+    /// Work before or during play, as a gauge in the middle of the picture's foot: how far all of it is (0 to 1), its
+    /// step in words and, under it, a count or (`held`) what slows it down. In pixels of a picture 1080 high.
+    Progress { part: f32, headline: String, detail: Option<String>, held: bool },
 }
 
 impl Notice {
-    /// The height of the progress with its shade.
-    pub const PROGRESS: f32 = 260.0;
+    /// The size of the progress, and how far it stands over the picture's lower edge: as far as the menu.
+    pub const PROGRESS: Size = Size::new(408.0, 104.0);
+    pub const FOOT: f32 = 45.0;
 
     /// The size with room for a panel at most `most` wide. A warning that
     /// does not fit on its usual width wraps.
@@ -28,8 +29,8 @@ impl Notice {
     }
 
     pub fn draw(&self, theme: &Theme, scale: f32, most: f32) -> Picture {
-        if let Self::Progress { headline, detail, done, warning } = self {
-            return progress(theme, scale, most, headline, [detail.as_deref(), warning.as_deref()], *done);
+        if let Self::Progress { part, headline, detail, held } = self {
+            return progress(theme, scale, *part, headline, detail.as_deref(), *held);
         }
         let layout = self.layout(most);
         let Size { width, height } = layout.size;
@@ -57,9 +58,14 @@ impl Notice {
         match self {
             Self::Warning { headline, detail, keys } => warning(headline, detail, keys, most),
             Self::Limiter(limit) => limiter(limit, most),
-            Self::Progress { .. } => Layout { size: Size::new(most, Notice::PROGRESS), ..Layout::default() },
+            Self::Progress { .. } => Layout { size: Notice::PROGRESS, ..Layout::default() },
         }
     }
+}
+
+/// Whether a progress has room for its step and for what is under it.
+pub fn progress_fits(headline: &str, detail: &str) -> bool {
+    text::measure(headline, STEP) <= STEP_ROOM && text::measure(detail, COUNT) <= STEP_ROOM
 }
 
 #[derive(Clone, Copy)]
@@ -174,30 +180,57 @@ fn limiter(limit: &Limiter, most: f32) -> Layout<'_> {
     layout
 }
 
-fn progress(theme: &Theme, scale: f32, width: f32, headline: &str, more: [Option<&str>; 2], done: Option<(u64, u64)>) -> Picture {
-    const SIDE: f32 = 60.0;
-    const TITLE: TextStyle = TextStyle::new(Face::SemiBold, 27.0);
-    const PERCENT: TextStyle = TextStyle::new(Face::Regular, 27.0);
-    const SMALL: TextStyle = TextStyle::new(Face::Regular, 21.0);
-    let mut canvas = Canvas::sheer(Size::new(width, Notice::PROGRESS), scale);
+/// The progress: the middle of its ring, across and down, how large and how thick it is, and where its three arcs
+/// end: the check, what the cache has, what is compiled.
+const RING: f32 = 52.0;
+const RADIUS: f32 = 34.0;
+const STROKE: f32 = 6.5;
+const ARCS: [f32; 3] = [0.1, 0.45, 1.0];
+/// Between two arcs, in turns, their round ends included.
+const BREAK: f32 = 0.042;
+/// How much of an arc's empty part is seen.
+const TRACK: f32 = 0.2;
+/// Beside the ring.
+const STEP_LEFT: f32 = 106.0;
+const STEP_ROOM: f32 = Notice::PROGRESS.width - STEP_LEFT - 24.0;
+const STEP: TextStyle = TextStyle::new(Face::SemiBold, 16.0).still();
+const COUNT: TextStyle = TextStyle::new(Face::Regular, 14.0);
+
+fn progress(theme: &Theme, scale: f32, part: f32, headline: &str, detail: Option<&str>, held: bool) -> Picture {
+    let Size { width, height } = Notice::PROGRESS;
+    let mut canvas = Canvas::glass(Notice::PROGRESS, scale);
     let c = &mut canvas;
-    c.shade(|_, y| 0.92 * y / Notice::PROGRESS);
-    let bar = Rect::new(SIDE, Notice::PROGRESS - 58.0, (width - 2.0 * SIDE).max(1.0), 6.0);
-    let mut middle = bar.y - 33.0;
-    let mut right = bar.right();
-    if let Some((ready, total)) = done.filter(|&(_, total)| total > 0) {
-        let ready = ready.min(total);
-        let percent = format!("{} %", u128::from(ready) * 100 / u128::from(total));
-        right -= text::measure(&percent, PERCENT);
-        c.text(Point::new(right, text::baseline(middle, PERCENT)), &percent, PERCENT, theme.fg);
-        widgets::meter(c, theme, bar, ready as f32 / total as f32, true);
+    c.pane(Rect::new(0.0, 0.0, width, height), 24.0);
+
+    let part = part.max(0.0).min(1.0);
+    let ring = Point::new(RING, height / 2.0);
+    // Closed once all is done.
+    let half = if part < 1.0 { BREAK / 2.0 } else { 0.0 };
+    let mut from = 0.0;
+    for to in ARCS {
+        let (start, end) = (from + half, to - half);
+        c.faded(TRACK, |c| c.arc(ring, RADIUS, start..end, STROKE, theme.fg));
+        let filled = ((part - from) / (to - from)).min(1.0);
+        if filled > 0.0 {
+            c.arc(ring, RADIUS, start..start + (end - start) * filled, STROKE, theme.fg);
+        }
+        from = to;
     }
-    let title = text::fit(headline, TITLE, (right - SIDE - 20.0).max(0.0));
-    c.text(Point::new(SIDE, text::baseline(middle, TITLE)), &title, TITLE, theme.fg);
-    for (line, colour) in more.into_iter().zip([theme.muted, theme.warn]) {
-        let Some(line) = line else { continue };
-        middle -= 34.0;
-        c.text(Point::new(SIDE, text::baseline(middle, SMALL)), &text::fit(line, SMALL, bar.width), SMALL, colour);
+    let figure = TextStyle::new(Face::Figure, if part < 1.0 { 20.0 } else { 17.0 });
+    let percent = ((part * 100.0) as u32).to_string();
+    let left = ring.x - text::measure(&percent, figure) / 2.0;
+    c.text(Point::new(left, text::baseline(ring.y, figure)), &percent, figure, theme.fg);
+
+    let mut line = |middle: f32, words: &str, style, colour| {
+        let at = Point::new(STEP_LEFT, text::baseline(middle, style));
+        c.text(at, &text::fit(words, style, STEP_ROOM), style, colour);
+    };
+    match detail {
+        Some(detail) => {
+            line(ring.y - 11.5, headline, STEP, theme.fg);
+            line(ring.y + 12.5, detail, COUNT, if held { theme.warn } else { theme.muted });
+        }
+        None => line(ring.y, headline, STEP, theme.fg),
     }
     canvas.finish(0.0)
 }
@@ -258,39 +291,84 @@ mod tests {
         check_picture(&notice, 300.0);
     }
 
+    fn gauge(part: f32, detail: Option<&str>, held: bool) -> Notice {
+        Notice::Progress { part, headline: "Собираем недостающие шейдеры".into(), detail: detail.map(Into::into), held }
+    }
+
     #[test]
-    fn progress_handles_unknown_and_large_totals() {
-        let notice = |done| Notice::Progress {
-            headline: "Собираем шейдеры".into(),
-            detail: Some("Недостающие".into()),
-            done,
-            warning: Some("Мало памяти".into()),
+    fn the_progress_fills_its_ring_and_closes_it_at_the_end() {
+        const SCALE: f32 = 2.0;
+        let lit = |part: f32| {
+            let picture = gauge(part, None, false).draw(&Theme::GLASS, SCALE, 1280.0);
+            assert_eq!((picture.panes.len(), picture.sheer), (1, false));
+            // Along the middle of the ring, a degree at a time.
+            let on = |turn: usize| {
+                let (across, up) = (turn as f32).to_radians().sin_cos();
+                let (x, y) = ((RING + RADIUS * across) * SCALE, (52.0 - RADIUS * up) * SCALE);
+                picture.alpha[y as usize * picture.width as usize + x as usize]
+            };
+            let count = |least: u8| (0..360).filter(|&turn| on(turn) >= least).count();
+            [count(250), count(40)]
         };
-        let bar = |done| {
-            let picture = notice(done).draw(&Theme::GLASS, 1.0, 1280.0);
-            assert!(picture.sheer && (picture.width, picture.height) == (1280, 260));
-            // It begins softly.
-            assert!(picture.alpha[0] == 0 && *picture.alpha.last().unwrap() > 230);
-            let row = (Notice::PROGRESS as usize - 55) * 1280;
-            picture.pixels[row..row + 1280].iter().filter(|p| p[0] == 255).count()
+        let [none, track] = lit(0.0);
+        // Three breaks in what is empty.
+        assert!(none == 0 && (320..355).contains(&track), "{none} {track}");
+        let mut before = 0;
+        for percent in 1..100usize {
+            let [full, all] = lit(percent as f32 / 100.0);
+            // (Its round ends are ahead of it, and the breaks behind.)
+            let (least, most) = ((percent * 36 / 10).saturating_sub(36), percent * 36 / 10 + 14);
+            assert!(full >= before && (least..most).contains(&full), "{percent}: {full} after {before}");
+            // (The breaks stay, round ends in full white reach into them a little further.)
+            assert!((track..354).contains(&all), "{percent}: {all} after {track}");
+            before = full;
+        }
+        for part in [1.0, 1.5] {
+            assert_eq!(lit(part), [360, 360]);
+        }
+        assert_eq!(lit(f32::NAN), [0, track]);
+        for notice in [gauge(0.4, Some("7 880 из 112 143"), false), gauge(1.0, None, false)] {
+            check_picture(&notice, 320.0);
+        }
+    }
+
+    #[test]
+    fn what_slows_the_progress_stands_out_and_long_words_are_cut() {
+        let count = |notice: Notice, colour: [u8; 3]| {
+            let picture = notice.draw(&Theme::GLASS, 1.0, 1280.0);
+            // What stands right of its room stays bare glass.
+            let right = (STEP_LEFT + STEP_ROOM) as usize + 1;
+            assert!(picture.alpha.chunks(picture.width as usize).all(|row| row[right..].iter().all(|&a| a == 0)));
+            picture.pixels.iter().filter(|&&p| p == colour).count()
         };
-        for done in [None, Some((0, 0)), Some((10, 0)), Some((0, 10))] {
-            assert_eq!(bar(done), 0);
-        }
-        assert!(bar(Some((5_607, 18_204))).abs_diff(1160 * 30 / 100) < 12);
-        for done in [(u64::MAX - 1, u64::MAX), (u64::MAX, 1)] {
-            assert!(bar(Some(done)).abs_diff(1160) < 4);
-        }
-        check_picture(&notice(Some((1, 2))), 320.0);
-        check_picture(&notice(None), 40.0);
+        let warn = Theme::GLASS.warn.0;
+        assert_eq!(count(gauge(0.5, Some("7 880 из 112 143"), false), warn), 0);
+        assert!(count(gauge(0.5, Some("Мало памяти"), true), warn) > 20);
+        let long = "Мало памяти ".repeat(20);
+        assert!(!progress_fits(&long, "") && !progress_fits("", &long) && progress_fits("Собираем недостающие шейдеры", "7 880 из 112 143"));
+        count(Notice::Progress { part: 0.5, headline: long.clone(), detail: Some(long), held: true }, warn);
     }
 
     /// For the eye: `LARP_TEST_OUT`, a folder.
     #[test]
-    #[ignore = "writes a picture"]
+    #[ignore = "writes pictures"]
     fn picture() {
         let to = std::env::var("LARP_TEST_OUT").unwrap();
-        let notice = Notice::Progress { headline: "Собираем шейдеры".into(), detail: None, done: Some((1240, 3100)), warning: None };
-        crate::canvas::write(&notice.draw(&Theme::GLASS, 1.0, 1920.0), &format!("{to}/progress.rgba"));
+        let view = |part: f32, headline: &str, detail: &str, held| Notice::Progress {
+            part, headline: headline.into(), detail: (!detail.is_empty()).then(|| detail.into()), held,
+        };
+        for (name, notice) in [
+            ("check", view(0.064, "Проверяем кеш шейдеров", "62 710 из 97 901", false)),
+            ("cache", view(0.31, "Загружаем шейдеры из кеша", "26 063 из 111 668", false)),
+            ("compile", view(0.72, "Собираем недостающие шейдеры", "76 926 из 111 668", false)),
+            ("memory", view(0.58, "Собираем недостающие шейдеры", "Мало памяти, собираем в 2 потока", true)),
+            ("ready", view(1.0, "Шейдеры готовы", "", false)),
+            ("english", view(0.31, "Loading shaders from the cache", "26,063 of 111,668", false)),
+            ("english-memory", view(0.72, "Compiling missing shaders", "Low memory, compiling on 2 threads", true)),
+        ] {
+            for scale in [1.0, 0.875] {
+                crate::canvas::write(&notice.draw(&Theme::GLASS, scale, 1920.0), &format!("{to}/load-{name}-{scale}.rgba"));
+            }
+        }
     }
 }

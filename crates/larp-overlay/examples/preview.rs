@@ -38,27 +38,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     save("warning", warning.draw(&theme, scale, 1280.0))?;
     save("warning-narrow", warning.draw(&theme, scale, 400.0))?;
     save("limiter", Notice::Limiter(limiter()).draw(&theme, scale, 1280.0))?;
-    let progress = Notice::Progress {
-        headline: "Preparing shaders".into(),
-        detail: None,
-        done: Some((5_607, 18_204)),
-        warning: None,
+    let progress = |part, headline: &str, detail: Option<&str>, held| {
+        let view = Notice::Progress { part, headline: headline.into(), detail: detail.map(Into::into), held };
+        view.draw(&theme, scale, 1280.0)
     };
-    save("progress", progress.draw(&theme, scale, 1280.0))?;
-    let checking = Notice::Progress {
-        headline: "Checking the shader cache".into(),
-        detail: None,
-        done: None,
-        warning: None,
-    };
-    save("progress-checking", checking.draw(&theme, scale, 1280.0))?;
-    let compiling = Notice::Progress {
-        headline: "Loading shaders from the cache".into(),
-        detail: Some("Compiling missing shaders".into()),
-        done: Some((17_992, 18_204)),
-        warning: Some("Low on virtual memory, up to 2 workers".into()),
-    };
-    save("progress-warning", compiling.draw(&theme, scale, 1280.0))?;
+    save("progress", progress(0.31, "Loading shaders from the cache", Some("5,607 of 18,204"), false))?;
+    save("progress-checking", progress(0.0, "Checking the shader cache", None, false))?;
+    save("progress-warning", progress(0.72, "Compiling missing shaders", Some("Low memory, compiling on 2 threads"), true))?;
+    save("progress-ready", progress(1.0, "Shaders are ready", None, false))?;
 
     let mut perf = PerfView {
         russian: true,

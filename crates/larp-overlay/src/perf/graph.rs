@@ -105,7 +105,8 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, plot: Rect, view: &PerfView) {
         c.line(&points, 2.0, t.accent);
 
         let color = spike_color(t);
-        let base = y(threshold);
+        // (On a pixel's edge: the line changes its colour there.)
+        let base = c.snap(y(threshold));
         for spike in peaks(&samples, threshold) {
             let mut path = cap(&points, &spike, base);
             let n = path.len();

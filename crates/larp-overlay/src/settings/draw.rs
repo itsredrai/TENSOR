@@ -1,36 +1,35 @@
-//! The launcher's look over the darkened game: the section's name, its rows with their values at the right, and the dock
-//! with the sections below. The section chosen is white, and the selected row has letters of another colour.
+//! White on darkened glass. The section chosen is a white button in the dock. The selected row differs by the colour of
+//! its letters alone, and has the arrows.
 
 use super::layout::*;
 use super::{Control, Row, Setting, SettingsView, Tone};
 use crate::text::{TextStyle, baseline, measure};
 use crate::{Canvas, Picture, Point, Rect, Rgb, Size, Theme, icons};
 
-/// How much of the game the menu covers.
-const DARK: f32 = 0.8;
+/// How much darker than the glass itself the panes are: on that alone the selected row is lost before a bright sky.
+pub(crate) const DARK: f32 = 0.42;
 /// The selected row: the pink of the launcher's sunset, like neither a warning nor a failure.
 pub(super) const CHOSEN: Rgb = Rgb::hex(0xff86c8);
-/// How much the line under a row lightens the picture.
-const HAIR: f32 = 0.11;
-/// The dock's.
-const DOCK: f32 = 0.12;
 
-pub(super) fn screen(view: &SettingsView, theme: &Theme, scale: f32, size: Size) -> Picture {
-    let Size { width, height } = size;
-    let mut canvas = Canvas::sheer(size, scale);
+pub(super) fn window(view: &SettingsView, theme: &Theme, scale: f32, size: Size) -> Picture {
+    let mut canvas = Canvas::glass(size, scale);
     let c = &mut canvas;
-    c.dim(DARK);
-    let list = List::new(view, width, height);
+    let sheet = sheet(size.height);
+    for pane in [sheet, dock(view, size.height)] {
+        // (On whole pixels, as the glass is: no lighter line is left along its edge.)
+        let (x, y) = (c.snap(pane.x), c.snap(pane.y));
+        let pane = Rect::new(x, y, c.snap(pane.right()) - x, c.snap(pane.bottom()) - y);
+        c.pane(pane, CORNER);
+        c.wash(pane, CORNER, Rgb::hex(0), DARK);
+    }
+    let list = List::new(view, sheet.height);
     let chosen = match view.rows.get(view.selected) {
         Some(Row::Setting(setting)) => Some(setting),
         _ => None,
     };
     // While a key is awaited nothing else answers, and nothing else is bright.
     let listening = chosen.is_some_and(|s| matches!(s.control, Control::Key { listening: true, .. }));
-    if !view.sections.is_empty() {
-        c.wash(dock(view, width, height), DOCK_CORNER, theme.fg, DOCK);
-    }
-    for (i, (frame, name)) in sections(view, width, height).into_iter().enumerate() {
+    for (i, (frame, name)) in sections(view, size.height).into_iter().enumerate() {
         let shown = i == view.section && !listening;
         if shown {
             c.rounded(frame, SECTION_CORNER, theme.accent);
@@ -41,11 +40,7 @@ pub(super) fn screen(view: &SettingsView, theme: &Theme, scale: f32, size: Size)
         icons::draw(c, view.icons.get(i).copied().unwrap_or(""), Point::new(middle, frame.y + 21.0), 21.0, colour);
         text(c, middle - measure(&name, style) / 2.0, frame.y + 45.0, &name, style, colour);
     }
-    if let Some(name) = view.sections.get(view.section) {
-        text(c, SIDE, HEAD, &fit_words(name, TITLE, brand(width) - 40.0 - SIDE), TITLE, theme.fg);
-    }
-    text(c, brand(width), HEAD, "TENSOR", BRAND, theme.fg);
-    rows(c, theme, view, &list, listening, width);
+    rows(c, theme, view, &list, listening);
     if let Some(bar) = list.bar() {
         c.wash(bar, bar.width / 2.0, theme.fg, 0.4);
     }
@@ -55,15 +50,12 @@ pub(super) fn screen(view: &SettingsView, theme: &Theme, scale: f32, size: Size)
             Tone::Failure => theme.danger,
             Tone::Plain => theme.fg,
         };
-        let about = about(view, width);
-        lines(c, SIDE, &about, |line| about_line(height, line, about.len()), strong, theme.muted);
+        lines(c, LEFT, &about(view), TEXT, |line| about_line(sheet.height, line), strong, theme.muted);
     }
     // Then the two keys of the help are the only way out.
     let colour = if listening { theme.fg } else { theme.subtle };
-    for (cap, key, x, words) in help(view, width, height) {
-        c.faded(0.5, |c| c.outline(cap, 6.0, 1.2, theme.fg));
-        text(c, cap.center().x - measure(&key, CAP) / 2.0, foot(height), &key, CAP, theme.fg);
-        text(c, x, foot(height), &words, SMALL, colour);
+    for (x, hint) in help(view) {
+        text(c, x, foot(sheet.height), &hint, SMALL, colour);
     }
     canvas.finish(0.0)
 }
@@ -76,30 +68,32 @@ fn text(c: &mut Canvas, x: f32, middle: f32, s: &str, style: TextStyle, colour: 
     c.text(Point::new(x, baseline(middle, style)), s, style, colour);
 }
 
-fn lines(c: &mut Canvas, x: f32, lines: &[Line], middle: impl Fn(usize) -> f32, strong: Rgb, rest: Rgb) {
+fn lines(c: &mut Canvas, x: f32, lines: &[Line], styles: Pair, middle: impl Fn(usize) -> f32, strong: Rgb, rest: Rgb) {
     for (i, line) in lines.iter().enumerate() {
-        text(c, x, middle(i), &line.strong, TEXT.0, strong);
-        text(c, x + line.rest_x(TEXT), middle(i), &line.rest, TEXT.1, rest);
+        text(c, x, middle(i), &line.strong, styles.0, strong);
+        text(c, x + line.rest_x(styles), middle(i), &line.rest, styles.1, rest);
     }
 }
 
-fn rows(c: &mut Canvas, t: &Theme, view: &SettingsView, list: &List, listening: bool, width: f32) {
+fn rows(c: &mut Canvas, t: &Theme, view: &SettingsView, list: &List, listening: bool) {
     c.clipped(list.frame, |c| {
         for (i, rect) in list.visible() {
             match &view.rows[i] {
                 Row::Note(s) => {
-                    let note = note(s, width);
+                    let note = note(s);
                     let top = rect.center().y - note.len() as f32 * LINE / 2.0;
-                    lines(c, SIDE, &note, |line| top + (line as f32 + 0.5) * LINE, t.fg, t.subtle);
+                    lines(c, LEFT, &note, NOTE, |line| top + (line as f32 + 0.5) * LINE, t.fg, t.muted);
                 }
-                Row::Setting(setting) => row(c, t, rect, setting, i == view.selected, listening, tone(view), width),
+                Row::Setting(setting) => {
+                    let frame = Rect::new(rect.x, rect.y, rect.width, rect.height - ROW_GAP);
+                    row(c, t, frame, setting, i == view.selected, listening, tone(view));
+                }
             }
         }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn row(c: &mut Canvas, t: &Theme, rect: Rect, setting: &Setting, chosen: bool, listening: bool, tone: Tone, width: f32) {
+fn row(c: &mut Canvas, t: &Theme, rect: Rect, setting: &Setting, chosen: bool, listening: bool, tone: Tone) {
     let fixed = matches!(setting.control, Control::Fixed(_));
     let (label, value) = match () {
         // What was asked for did not happen.
@@ -108,23 +102,23 @@ fn row(c: &mut Canvas, t: &Theme, rect: Rect, setting: &Setting, chosen: bool, l
         _ if listening || fixed => (t.subtle, t.subtle),
         _ => (t.fg, t.fg),
     };
-    c.wash(Rect::new(SIDE, rect.bottom() - 1.0, width - 2.0 * SIDE, 1.0), 0.0, t.fg, HAIR);
-    let middle = rect.center().y - 0.5;
-    let entry = entry(setting, chosen, width);
+    let middle = rect.center().y;
+    icons::draw(c, setting.icon, Point::new(ICONS, middle), 18.0, label);
+    let entry = entry(setting, chosen);
     let style = if chosen { NAME } else { LABEL };
-    text(c, SIDE, middle, &entry.label, style, label);
+    text(c, NAMES, middle, &entry.label, style, label);
     text(c, entry.value_x, middle, &entry.value, style, value);
     if let Some((x, note)) = entry.note {
         c.text(Point::new(x, baseline(middle, LABEL)), &note, SMALL, t.subtle);
     }
     // An arrow is clear only where a press finds another value: they say where the choices end.
     if let Control::Choice { less, more, .. } = setting.control
-        && !entry.value.is_empty()
+        && chosen
     {
         for (x, way, open) in [(entry.less, -1.0, less), (entry.more, 1.0, more)] {
-            c.faded(if open && !listening { 1.0 } else { 0.25 }, |c| {
+            c.faded(if open { 1.0 } else { 0.25 }, |c| {
                 let at = |along: f32, up: f32| Point::new(x + way * along, middle + up);
-                c.line(&[at(-2.5, -5.5), at(3.0, 0.0), at(-2.5, 5.5)], 1.8, value);
+                c.line(&[at(-2.2, -5.0), at(2.7, 0.0), at(-2.2, 5.0)], 1.7, value);
             });
         }
     }

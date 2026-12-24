@@ -1,6 +1,7 @@
-//! The F10 settings, over the whole darkened picture, laid out as the launcher: the rows of the section chosen from
-//! side to side, under them what the selected setting does and what the keys do, and the sections in a dock at the
-//! foot. What a setting means and does is the owner's, and so are all the words.
+//! The F10 settings: two panes of darkened glass at the foot of the picture. The
+//! lower is a dock with the sections and their icons, the upper holds the rows of
+//! the one chosen, and under them what the selected setting does and what the keys
+//! do. What a setting means and does is the owner's, and so are all the words.
 //!
 //! The view knows neither the picture's size nor how far the list is
 //! scrolled: both follow from the picture it is drawn for and the row
@@ -14,14 +15,22 @@ use crate::theme::Theme;
 
 mod draw;
 mod layout;
+
+pub(crate) use draw::DARK;
 #[cfg(test)]
 mod tests;
 
-/// The picture the lengths are thought for, and the least it is drawn in: five rows.
-const USUAL: Size = Size { width: 1280.0, height: 720.0 };
-const LEAST: Size = Size { width: 900.0, height: layout::height_of(5) };
-/// The rows a page key moves by: one less than the usual picture shows.
-pub const JUMP: usize = layout::rows_in(USUAL.height) - 1;
+/// The width and height of both panes together. They do not follow the section's
+/// length: nothing jumps from one section to the next.
+pub const WIDTH: f32 = 700.0;
+pub const HEIGHT: f32 = layout::height_of(layout::ROWS);
+/// The least height it is drawn at: five rows.
+const LEAST_HEIGHT: f32 = layout::height_of(5);
+/// Under the dock, and around it all at least.
+pub const FOOT: f32 = 30.0;
+const MARGIN: f32 = 16.0;
+/// The rows a page key moves by: one less than the window shows.
+pub const JUMP: usize = layout::ROWS - 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsView {
@@ -103,30 +112,31 @@ impl Control {
 }
 
 impl SettingsView {
-    /// All of it over a picture `size` large, in design units.
-    pub fn draw(&self, theme: &Theme, scale: f32, size: Size) -> Picture {
-        draw::screen(self, theme, scale, size)
+    /// Both panes for a picture `height` design units high.
+    pub fn draw(&self, theme: &Theme, scale: f32, height: f32) -> Picture {
+        draw::window(self, theme, scale, Size::new(WIDTH, layout::height(height)))
     }
 }
 
-/// The scale in a picture of `width` x `height` pixels: one of 1280 x 720 grown until a side fits. In a small
-/// picture the letters stay legible and fewer rows are seen; none where not even five fit.
+/// The scale of both in a picture of `width` x `height` pixels: one of
+/// 1280 x 720 grown until a side fits. In a small picture the letters stay
+/// legible and the window takes more of it; none where it does not fit at all.
 pub fn scale(width: u32, height: u32) -> Option<f32> {
     let (width, height) = (width as f32, height as f32);
-    let wanted = (width / USUAL.width).min(height / USUAL.height).max(0.75);
-    let scale = wanted.min(width / LEAST.width).min(height / LEAST.height);
+    let wanted = (width / 1280.0).min(height / 720.0).max(0.75);
+    let scale = wanted.min(width / (WIDTH + 2.0 * MARGIN)).min(height / (LEAST_HEIGHT + MARGIN + FOOT));
     (scale >= 0.5).then_some(scale)
 }
 
 /// Whether `name` stands whole in a row that has no value.
 pub fn name_fits(name: &str) -> bool {
-    crate::text::measure(name, layout::NAME) <= USUAL.width * 0.5
+    crate::text::measure(name, layout::NAME) <= layout::VALUES - layout::NAMES
 }
 
 /// Whether `name` stands whole in the selected row beside `value`.
 pub fn row_fits(name: &str, value: &str) -> bool {
     let control = Control::Choice { text: value.into(), less: true, more: true };
-    layout::entry(&Setting { label: name.into(), control, note: None, quiet: false, icon: "" }, true, USUAL.width).label == name
+    layout::entry(&Setting { label: name.into(), control, note: None, quiet: false, icon: "" }, true).label == name
 }
 
 /// Whether `value` stands whole in its row.
@@ -136,12 +146,12 @@ pub fn value_fits(value: &str) -> bool {
 
 /// The lines `lead` and `about` take where each sentence has its own.
 pub fn lines(lead: &str, about: &str) -> usize {
-    layout::paragraph(lead, about, layout::about_width(USUAL.width), usize::MAX, layout::TEXT).len()
+    layout::paragraph(lead, about, layout::INNER, usize::MAX, layout::TEXT).len()
 }
 
 /// Whether `lead` and `about` stand whole under the list.
 pub fn about_fits(lead: &str, about: &str) -> bool {
-    layout::paragraph(lead, about, layout::about_width(USUAL.width), layout::TEXT_LINES, layout::TEXT)
+    layout::paragraph(lead, about, layout::INNER, layout::TEXT_LINES, layout::TEXT)
         .iter()
         .all(|line| !line.strong.ends_with('…') && !line.rest.ends_with('…'))
 }

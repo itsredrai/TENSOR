@@ -1,78 +1,84 @@
 //! Where everything stands, in design units, measured from the texts. The
-//! list takes the whole rows that fit between the sections and the text.
+//! list takes the whole rows that fit between the top and the text.
 
-use super::{Control, Row, Setting, SettingsView};
-use crate::Rect;
+use super::{Control, FOOT, HEIGHT, MARGIN, Row, Setting, SettingsView, WIDTH};
 use crate::text::{Face, TextStyle, fit, measure};
+use crate::{KeyHint, Rect};
 
-/// All texts stand between two lines so far from the sides.
-pub(super) const SIDE: f32 = 66.0;
-/// The list, and the bar beside it, reach further out.
-pub(super) const OUT: f32 = 24.0;
+/// The boxes of the rows.
+pub(super) const EDGE: f32 = 12.0;
+pub(super) const BOX_RIGHT: f32 = WIDTH - EDGE;
+/// The texts under the list stand between these two lines.
+pub(super) const LEFT: f32 = EDGE + 15.0;
+pub(super) const RIGHT: f32 = WIDTH - LEFT;
+pub(super) const INNER: f32 = RIGHT - LEFT;
+/// In a row: the middle of its icon, and where its name begins.
+pub(super) const ICONS: f32 = EDGE + 25.0;
+pub(super) const NAMES: f32 = EDGE + 48.0;
+/// The values end here, and so far from the selected one stand the middles of the arrows beside it.
+pub(super) const VALUES: f32 = RIGHT - 18.0;
+const ARROW: f32 = 15.0;
+/// The panes' round corners.
+pub(super) const CORNER: f32 = 26.0;
 
-/// The names and values of the list. No figure here ticks.
-pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 17.0).still();
-/// Those of the selected row.
-pub(super) const NAME: TextStyle = TextStyle::new(Face::SemiBold, 17.0).still();
-/// The text at the foot, and what matters most of it.
-pub(super) const BODY: TextStyle = TextStyle::new(Face::Regular, 16.0).still();
-pub(super) const LEAD: TextStyle = TextStyle::new(Face::SemiBold, 16.0).still();
-/// Beside a name, and the help.
-pub(super) const SMALL: TextStyle = TextStyle::new(Face::Regular, 14.0).still();
-pub(super) const CAP: TextStyle = TextStyle::new(Face::SemiBold, 13.0).still();
-
-/// The name of the section shown, over its rows, and its middle.
-pub(super) const TITLE: TextStyle = TextStyle::new(Face::SemiBold, 28.0).still();
-pub(super) const HEAD: f32 = 50.0;
-/// The launcher's dock: its height, how far from the lower edge, a section's box in it, and between two of them.
+/// The names and values of the list, and the text under it. No figure here ticks.
+pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 15.0).still();
+/// What matters most of that text, and the selected row.
+pub(super) const NAME: TextStyle = TextStyle::new(Face::SemiBold, 15.0).still();
+/// The section's note and the help.
+pub(super) const SMALL: TextStyle = TextStyle::new(Face::Regular, 13.0).still();
+pub(super) const STRONG: TextStyle = TextStyle::new(Face::SemiBold, 13.0).still();
+/// The dock: under the rows by so much, its height, a section's box in it, and between two of them.
+const GAP: f32 = 12.0;
 const DOCK: f32 = 76.0;
-const DOCK_FOOT: f32 = 20.0;
 const DOCK_PAD: f32 = 8.0;
-pub(super) const DOCK_CORNER: f32 = 26.0;
 const SECTION: f32 = 98.0;
 const SECTION_GAP: f32 = 5.0;
-pub(super) const SECTION_CORNER: f32 = 18.0;
 pub(super) const SECTION_NAME: TextStyle = TextStyle::new(Face::Regular, 12.5).still();
 pub(super) const SECTION_CHOSEN: TextStyle = TextStyle::new(Face::SemiBold, 12.5).still();
-/// The launcher's name at the right.
-pub(super) const BRAND: TextStyle = TextStyle::new(Face::Figure, 17.0);
+pub(super) const SECTION_CORNER: f32 = 18.0;
 
-const LIST_TOP: f32 = 84.0;
-pub(super) const ROW: f32 = 48.0;
-/// Under the list: the text on the selected setting, the help line and the dock.
-const BOTTOM: f32 = 192.0;
-/// The middle of the help line and of the text's last line, from the picture's lower edge.
-const FOOT: f32 = 122.0;
+const LIST_TOP: f32 = 12.0;
+/// Of which the last is a gap.
+pub(super) const ROW: f32 = 40.0;
+pub(super) const ROW_GAP: f32 = 2.0;
+/// Of them where the picture has room.
+pub(super) const ROWS: usize = 8;
+/// Under the list: the text on the selected setting and the help line.
+const BOTTOM: f32 = 108.0;
+/// From the list to the text.
+const TEXT_TOP: f32 = 9.0;
 pub(super) const TEXT_LINES: usize = 3;
-pub(super) const LINE: f32 = 23.0;
-/// What the help keeps of the foot's width.
-const HELP: f32 = 480.0;
-const ABOUT_MOST: f32 = 720.0;
+pub(super) const LINE: f32 = 20.0;
+/// The middle of the help line, from the pane's lower edge.
+const HELP: f32 = 23.0;
 
-const HINT_GAP: f32 = 22.0;
-const CAP_PAD: f32 = 7.0;
-const CAP_GAP: f32 = 7.0;
-pub(super) const CAP_HEIGHT: f32 = 24.0;
-const NOTE_GAP: f32 = 12.0;
-/// From a value to the middle of the arrow beside it.
-const ARROW: f32 = 15.0;
+const HINT_GAP: f32 = 20.0;
+const NOTE_GAP: f32 = 8.0;
 /// Between a label and what stands after it.
-const VALUE_GAP: f32 = 24.0;
+const VALUE_GAP: f32 = 12.0;
 
-/// The height of a picture with so many rows.
+/// The height of both panes with so many rows.
 pub(super) const fn height_of(rows: usize) -> f32 {
-    LIST_TOP + rows as f32 * ROW + BOTTOM
+    LIST_TOP + rows as f32 * ROW + BOTTOM + GAP + DOCK
 }
 
-/// The whole rows seen in a picture `height` high, one at least.
-pub(super) const fn rows_in(height: f32) -> usize {
-    let rows = ((height - height_of(0) + 0.01) / ROW) as usize;
-    if rows > 1 { rows } else { 1 }
+/// Their height in a picture `picture` high: whole rows, one at least.
+pub(super) fn height(picture: f32) -> f32 {
+    let rows = ((picture - MARGIN - FOOT - height_of(0) + 0.01) / ROW).floor().max(1.0);
+    height_of(rows as usize).min(HEIGHT)
 }
 
-/// The width of the text at the foot of a picture `width` wide.
-pub(super) fn about_width(width: f32) -> f32 {
-    (width - 2.0 * SIDE - HELP).clamp(200.0, ABOUT_MOST)
+/// The upper pane, of all that is `height` high.
+pub(super) fn sheet(height: f32) -> Rect {
+    Rect::new(0.0, 0.0, WIDTH, height - GAP - DOCK)
+}
+
+/// The dock, in the middle under it.
+pub(super) fn dock(view: &SettingsView, height: f32) -> Rect {
+    let count = view.sections.len().max(1) as f32;
+    let width = (count * (SECTION + SECTION_GAP) - SECTION_GAP + 2.0 * DOCK_PAD).min(WIDTH);
+    Rect::new((WIDTH - width) / 2.0, height - DOCK, width, DOCK)
 }
 
 /// `text`, cut after a whole word to fit `width`.
@@ -87,8 +93,10 @@ pub(super) fn fit_words(text: &str, style: TextStyle, width: f32) -> String {
 
 /// The styles of a text's strong part and of the rest.
 pub(super) type Pair = (TextStyle, TextStyle);
-/// The text at the foot.
-pub(super) const TEXT: Pair = (LEAD, BODY);
+/// The text under the list.
+pub(super) const TEXT: Pair = (NAME, LABEL);
+/// A section's note.
+pub(super) const NOTE: Pair = (STRONG, SMALL);
 
 /// One line of the text under the list: the strong part, then the rest.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -196,26 +204,19 @@ fn breaks(words: &[Word], width: f32, space: f32, cost: impl Fn(usize, usize, f3
     std::iter::successors(Some(0), |&at| (at < count).then(|| best[at].1)).skip(1).collect()
 }
 
-/// The text at the foot.
-pub(super) fn about(view: &SettingsView, width: f32) -> Vec<Line> {
-    paragraph(view.lead.as_ref().map_or("", |lead| &lead.text), &view.about, about_width(width), TEXT_LINES, TEXT)
+/// The text under the list.
+pub(super) fn about(view: &SettingsView) -> Vec<Line> {
+    paragraph(view.lead.as_ref().map_or("", |lead| &lead.text), &view.about, INNER, TEXT_LINES, TEXT)
 }
 
-/// The middle of line `index` of `count` of that text in a picture `height` high: the last stands beside the help.
-pub(super) fn about_line(height: f32, index: usize, count: usize) -> f32 {
-    height - FOOT - (count - 1 - index) as f32 * LINE
-}
-
-/// The dock, in the middle of the lower edge.
-pub(super) fn dock(view: &SettingsView, width: f32, height: f32) -> Rect {
-    let count = view.sections.len().max(1) as f32;
-    let wide = count * (SECTION + SECTION_GAP) - SECTION_GAP + 2.0 * DOCK_PAD;
-    Rect::new((width - wide) / 2.0, height - DOCK_FOOT - DOCK, wide, DOCK)
+/// The middle of line `index` of that text in a sheet `height` high.
+pub(super) fn about_line(height: f32, index: usize) -> f32 {
+    height - BOTTOM + TEXT_TOP + (index as f32 + 0.5) * LINE
 }
 
 /// The sections in their dock: their boxes and names.
-pub(super) fn sections(view: &SettingsView, width: f32, height: f32) -> Vec<(Rect, String)> {
-    let dock = dock(view, width, height);
+pub(super) fn sections(view: &SettingsView, height: f32) -> Vec<(Rect, String)> {
+    let dock = dock(view, height);
     let place = |(i, name): (usize, &String)| {
         let x = dock.x + DOCK_PAD + i as f32 * (SECTION + SECTION_GAP);
         (Rect::new(x, dock.y + DOCK_PAD, SECTION, DOCK - 2.0 * DOCK_PAD), fit(name, SECTION_CHOSEN, SECTION - 10.0))
@@ -223,38 +224,32 @@ pub(super) fn sections(view: &SettingsView, width: f32, height: f32) -> Vec<(Rec
     view.sections.iter().enumerate().map(place).collect()
 }
 
-/// Where the launcher's name begins.
-pub(super) fn brand(width: f32) -> f32 {
-    width - SIDE - measure("TENSOR", BRAND)
-}
-
-/// A key and what it does: the box of its cap, the key, where the words begin, and they.
-pub(super) type Hint = (Rect, String, f32, String);
-
-/// The help line, from the right: what the keys do with the menu is always in the same place, whatever the
-/// row's keys before it are. What finds no room beside the text is left out.
-pub(super) fn help(view: &SettingsView, width: f32, height: f32) -> Vec<Hint> {
+/// The texts of the help line and where they begin. What the keys do with the
+/// sheet stands at the right, always in the same place, whatever the row's
+/// keys at the left are.
+pub(super) fn help(view: &SettingsView) -> Vec<(f32, String)> {
+    let text = |hint: &KeyHint| format!("{} {}", hint.keys.concat(), hint.action);
     let mut out = Vec::new();
-    let mut right = width - SIDE;
-    let least = right - HELP + 10.0;
-    for hint in view.row_keys.iter().chain(&view.sheet_keys).rev() {
-        let key = hint.keys.concat();
-        let cap = (measure(&key, CAP) + 2.0 * CAP_PAD).max(CAP_HEIGHT);
-        let words = right - measure(&hint.action, SMALL);
-        let left = words - CAP_GAP - cap;
-        if left < least {
-            break;
-        }
-        let frame = Rect::new(left, height - FOOT - CAP_HEIGHT / 2.0, cap, CAP_HEIGHT);
-        out.push((frame, key, words, hint.action.clone()));
-        right = left - HINT_GAP;
+    let mut right = RIGHT;
+    for hint in view.sheet_keys.iter().rev() {
+        let text = fit(&text(hint), SMALL, right - LEFT);
+        right -= measure(&text, SMALL);
+        out.push((right, text));
+        right -= HINT_GAP;
+    }
+    let mut x = LEFT;
+    for hint in &view.row_keys {
+        let text = fit(&text(hint), SMALL, right - x);
+        let at = x;
+        x += measure(&text, SMALL) + HINT_GAP;
+        out.push((at, text));
     }
     out
 }
 
-/// The middle of the help line of a picture `height` high.
+/// The middle of the help line of a sheet `height` high.
 pub(super) fn foot(height: f32) -> f32 {
-    height - FOOT
+    height - HELP
 }
 
 pub(super) struct List {
@@ -268,18 +263,18 @@ pub(super) struct List {
 }
 
 impl List {
-    /// The list in a picture so large. One that fits stands still and the
+    /// The list of a sheet `height` high. One that fits stands still and the
     /// selection moves in it. A longer one keeps the selected row in the
     /// middle and whole rows move past it, but for its two ends.
-    pub fn new(view: &SettingsView, width: f32, height: f32) -> Self {
-        let room = rows_in(height) as f32 * ROW;
+    pub fn new(view: &SettingsView, height: f32) -> Self {
+        let room = ((height - LIST_TOP - BOTTOM + 0.01) / ROW).floor().max(1.0) * ROW;
         let mut top = 0.0;
         let mut rows = Vec::with_capacity(view.rows.len());
         for row in &view.rows {
             let height = match row {
                 Row::Setting(_) => ROW,
                 // Whole rows, so that the list always scrolls by whole rows.
-                Row::Note(text) => ((note(text, width).len() as f32 * LINE + 8.0) / ROW).ceil() * ROW,
+                Row::Note(text) => ((note(text).len() as f32 * LINE + 8.0) / ROW).ceil() * ROW,
             };
             rows.push((top, height));
             top += height;
@@ -295,33 +290,33 @@ impl List {
                 scroll = 0.0;
             }
         }
-        Self { frame: Rect::new(SIDE - OUT, LIST_TOP, width - 2.0 * (SIDE - OUT), room), rows, most, scroll }
+        Self { frame: Rect::new(EDGE, LIST_TOP, BOX_RIGHT - EDGE, room), rows, most, scroll }
     }
 
     /// The bar that says which part of a longer list is seen.
     pub fn bar(&self) -> Option<Rect> {
         let whole = self.frame.height + self.most;
         let part = |v: f32| v / whole * self.frame.height;
-        (self.most > 0.0).then(|| Rect::new(self.frame.right() + 12.0, self.frame.y + part(self.scroll), 3.0, part(self.frame.height)))
+        (self.most > 0.0).then(|| Rect::new(WIDTH - 7.5, self.frame.y + part(self.scroll), 3.0, part(self.frame.height)))
     }
 
     /// The rows that are seen, and where.
     pub fn visible(&self) -> impl Iterator<Item = (usize, Rect)> {
         let place = |(i, &(top, height)): (usize, &(f32, f32))| {
-            (i, Rect::new(self.frame.x, self.frame.y + top - self.scroll, self.frame.width, height))
+            (i, Rect::new(EDGE, self.frame.y + top - self.scroll, BOX_RIGHT - EDGE, height))
         };
         self.rows.iter().enumerate().map(place)
             .filter(|(_, rect)| rect.bottom() > self.frame.y + 0.01 && rect.y < self.frame.bottom() - 0.01)
     }
 }
 
-pub(super) fn note(text: &str, width: f32) -> Vec<Line> {
-    text.split('\n').flat_map(|text| paragraph("", text, (width - 2.0 * SIDE).min(900.0), 8, TEXT)).collect()
+pub(super) fn note(text: &str) -> Vec<Line> {
+    text.split('\n').flat_map(|text| paragraph("", text, INNER, 8, NOTE)).collect()
 }
 
 /// A value as its row has it.
 pub(super) fn fit_value(value: &str) -> String {
-    fit_words(value, NAME, 420.0)
+    fit_words(value, NAME, 300.0)
 }
 
 /// A row's texts, cut where they do not fit. The label gives way to the value.
@@ -336,22 +331,18 @@ pub(super) struct Entry {
     pub more: f32,
 }
 
-pub(super) fn entry(setting: &Setting, chosen: bool, width: f32) -> Entry {
+pub(super) fn entry(setting: &Setting, chosen: bool) -> Entry {
     let silent = !chosen && (setting.quiet || matches!(setting.control, Control::Action(_)));
     let value = fit_value(if silent { "" } else { setting.control.text() });
     let style = if chosen { NAME } else { LABEL };
-    let arrows = matches!(setting.control, Control::Choice { .. });
-    // The texts and arrows end where the line under the row does.
-    let beside = if arrows { ARROW } else { 0.0 };
-    let right = width - SIDE - beside;
-    let value_x = right - measure(&value, style);
-    let (less, more) = (value_x - ARROW, right + ARROW);
-    // (The room is that of the selected row's stronger letters, so that selecting cuts nothing.)
-    let end = if value.is_empty() { width - SIDE } else { right - measure(&value, NAME) - 2.0 * beside };
-    let room = end - VALUE_GAP - SIDE;
+    let value_x = VALUES - measure(&value, style);
+    let (less, more) = (value_x - ARROW, VALUES + ARROW);
+    // (The value's room is that of the selected row's stronger letters and its arrow.)
+    let beside = if matches!(setting.control, Control::Choice { .. }) { ARROW + 8.0 } else { 0.0 };
+    let room = VALUES - measure(&value, NAME) - beside - VALUE_GAP - NAMES;
     // What the selected row waits for stands in the text.
     let note = setting.note.as_deref().filter(|_| !chosen);
     let label = fit_words(&setting.label, style, room - note.map_or(0.0, |note| measure(note, SMALL) + NOTE_GAP));
-    let note = note.map(|note| (SIDE + measure(&label, LABEL) + NOTE_GAP, note.to_owned()));
+    let note = note.map(|note| (NAMES + measure(&label, LABEL) + NOTE_GAP, note.to_owned()));
     Entry { label, note, value, value_x, less, more }
 }

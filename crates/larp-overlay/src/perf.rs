@@ -1,4 +1,5 @@
-//! The F9 performance panel: the rate in the corner over a soft shade, or a window with everything.
+//! The F9 performance panel: a card with the rate and the last frames' times, and of the large one a window with
+//! everything else under it.
 
 use crate::canvas::Picture;
 use crate::geometry::Size;
@@ -15,7 +16,7 @@ use layout::Layout;
 pub struct PerfView {
     /// In Russian, else in English.
     pub russian: bool,
-    /// The version of the `vodka.exe` that runs.
+    /// The version of the `tensor.exe` that runs.
     pub version: String,
     /// The title's own frames a second, over the last second.
     pub fps: Option<f32>,
@@ -29,9 +30,9 @@ pub struct PerfView {
     pub lows: Option<Lows>,
     /// The card's memory in use, and all of it.
     pub memory: Option<(u64, u64)>,
-    /// In the compact panel only memory problems are handed over.
+    /// What holds the rate back, where it is not what the figures say.
     pub limiter: Option<Limiter>,
-    /// Everything else; `None` draws the compact panel.
+    /// Everything else; `None` draws the card alone.
     pub full: Option<Box<Full>>,
 }
 
@@ -102,7 +103,7 @@ impl PerfView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::layout::Item;
+    use super::layout::{CARD, Item, Tone};
     use crate::{Pool, Rect};
 
     fn check_size(view: &PerfView, scale: f32) -> Picture {
@@ -111,7 +112,9 @@ mod tests {
         assert_eq!(picture.width, (size.width * scale).round() as u32);
         assert_eq!(picture.height, (size.height * scale).round() as u32);
         assert_eq!(picture.pixels.len(), (picture.width * picture.height) as usize);
-        assert!(picture.sheer);
+        // On glass, each pane on rows of its own.
+        assert!(!picture.sheer && (1..=2).contains(&picture.panes.len()));
+        assert!(picture.panes.windows(2).all(|two| two[0].y + two[0].height < two[1].y));
         // Premultiplied: no colour brighter than its cover.
         assert!(picture.pixels.iter().zip(&picture.alpha).all(|(rgb, &a)| rgb.iter().all(|&v| v <= a.saturating_add(1))));
         picture
@@ -124,14 +127,42 @@ mod tests {
         }).collect()
     }
 
+    /// Where each text begins and ends, for those that are not `but`.
+    fn places(view: &PerfView, but: &[&str]) -> Vec<(f32, f32)> {
+        Layout::new(view).items.into_iter().filter_map(|item| match item {
+            Item::Text { at, text, style, .. } if !but.contains(&text.as_str()) => {
+                Some((at.x, at.x + crate::text::measure(&text, style)))
+            }
+            _ => None,
+        }).collect()
+    }
+
+    /// Nothing is cut short, and all of it stays inside its pane.
+    fn check_inside(view: &PerfView) {
+        let layout = Layout::new(view);
+        for item in &layout.items {
+            let rect = match item {
+                Item::Text { at, text, style, .. } => {
+                    assert!(!text.ends_with('…'), "{text}");
+                    let height = style.size * 0.75;
+                    Rect::new(at.x, at.y - height, crate::text::measure(text, *style), height)
+                }
+                Item::Bar { rect, .. } => *rect,
+            };
+            let pane = if rect.y < CARD.bottom() { CARD } else { layout.window.unwrap() };
+            assert!(rect.x >= pane.x + 23.9 && rect.right() <= pane.right() - 23.9, "{item:?}");
+            assert!(rect.y >= pane.y + 20.0 && rect.bottom() <= pane.bottom() - 20.0, "{item:?}");
+        }
+    }
+
     fn whole() -> PerfView {
         PerfView {
             russian: true,
             fps: Some(24.0),
             frame_ms: Some(41.6),
             frames_ms: (0..240).map(|i| if i % 90 == 50 { 88.0 } else { 40.0 + (i % 7) as f32 }).collect(),
-            frame_generation: Some(FrameGeneration { backend: "TENSOR".into(), ratio: 3.0, fps: 72.0 }),
-            render: Some(([1120, 630], [1920, 1080])),
+            frame_generation: Some(FrameGeneration { backend: "TENSOR".into(), ratio: 6.0, fps: 144.0 }),
+            render: Some(([1120, 624], [1920, 1080])),
             lows: Some(Lows { one_percent_ms: 52.6, tenth_percent_ms: 71.4, longest_ms: 88.0 }),
             memory: Some((3_650_000_000, 4 << 30)),
             limiter: None,
@@ -148,52 +179,120 @@ mod tests {
     }
 
     #[test]
-    fn the_small_one_says_the_title_s_rate_and_what_the_screen_shows() {
+    fn the_card_says_the_title_s_rate_and_what_the_screen_shows() {
         let mut v = PerfView { full: None, ..whole() };
-        assert_eq!(texts(&v), ["24", "72 на экране", "41,6 мс, память 3,4 из 4 ГБ"]);
-        let size = v.size();
-        let picture = check_size(&v, 1.125);
-        // Dark in its corner, and gone at its far edges: no box is seen.
-        assert!(picture.alpha[0] > 200 && *picture.alpha.last().unwrap() == 0);
-        assert!(picture.alpha[picture.width as usize - 1] == 0);
+        assert_eq!(texts(&v), ["24", "144", "на экране", "41,6 мс"]);
+        assert_eq!(v.size(), Size::new(336.0, 134.0));
+        check_inside(&v);
+        let picture = check_size(&v, 1.5);
+        let alpha = |x: u32, y: u32| picture.alpha[(y * picture.width + x) as usize];
+        // The line of the times goes from edge to edge, but for the round corners.
+        let (right, foot) = (picture.width - 1, picture.height - 1);
+        assert_eq!([alpha(0, 0), alpha(right, 0), alpha(0, foot), alpha(right, foot)], [0; 4]);
+        assert!(alpha(60, foot) > alpha(60, 0));
+        assert!([1, right - 1].iter().all(|&x| (0..foot).any(|y| alpha(x, y) == 255)));
         v.frame_generation = None;
-        assert_eq!(texts(&v)[1], "FPS");
-        assert_eq!(v.size(), size);
-        v.russian = false;
-        assert_eq!(texts(&v)[2], "41.6 ms, memory 3.4 of 4 GB");
-        v.limiter = Some(Limiter { headline: "VRAM nearly full".into(), figure: None, tip: Some("Lower texture quality".into()), urgent: true });
-        check_size(&v, 0.875);
-        assert_eq!(texts(&v)[3..], ["VRAM nearly full", "Lower texture quality"]);
+        assert_eq!(texts(&v), ["24", "FPS", "41,6 мс"]);
+        v = PerfView { russian: false, frame_generation: whole().frame_generation, ..v };
+        assert_eq!(texts(&v), ["24", "144", "on screen", "41.6 ms"]);
     }
 
     #[test]
-    fn the_window_holds_everything_and_stays_small() {
-        let mut v = whole();
+    fn the_window_lies_under_the_same_card_and_holds_everything() {
+        let v = whole();
+        let (card, layout) = (Layout::new(&PerfView { full: None, ..v.clone() }), Layout::new(&v));
+        assert_eq!(layout.items[..card.items.len()], card.items);
+        assert_eq!(layout.window, Some(Rect::new(0.0, 146.0, 336.0, 396.0)));
+        assert_eq!(texts(&v)[card.items.len()..], [
+            "Упирается в видеокарту", "Видеокарта", "97 %", "Процессор", "62 %", "Видеопамять", "3,4 из 4 ГБ",
+            "Память", "9,0 из 32 ГБ", "1 % худших", "19", "0,1 % худших", "14", "Дольше всех", "88 мс",
+            "Дорисовывает", "TENSOR 6×", "Картинка", "1120×624 в 1920×1080",
+        ]);
+        check_inside(&v);
+        assert_eq!(check_size(&v, 1.0).panes.len(), 2);
+    }
+
+    #[test]
+    fn what_is_not_known_has_no_row() {
+        let verdict = |card, thread| {
+            let mut v = whole();
+            let full = v.full.as_mut().unwrap();
+            full.gpu_percent = card;
+            full.cpu.as_mut().unwrap().busiest_thread = thread;
+            texts(&v)[4].clone()
+        };
+        assert_eq!(verdict(Some(40.0), None), "Есть запас");
+        assert_eq!(verdict(Some(40.0), Some(95.0)), "Упирается в процессор");
+        assert_eq!(verdict(None, Some(95.0)), "Упирается в процессор");
+        assert_eq!(verdict(None, None), "Процессор");
+        let v = PerfView { full: Some(Box::default()), ..PerfView::default() };
         let layout = Layout::new(&v);
-        let window = layout.window.unwrap();
-        assert!(layout.size.height < 480.0 && layout.size.width < 400.0, "{:?}", layout.size);
-        for item in &layout.items {
-            let rect = match item {
-                Item::Text { at, text, style, .. } => {
-                    Rect::new(at.x, at.y - style.size * 0.75, crate::text::measure(text, *style), style.size * 0.75)
-                }
-                Item::Bar { rect, .. } | Item::Graph(rect) | Item::Rule(rect) => *rect,
-            };
-            assert!(rect.x >= window.x + 20.0 && rect.right() <= window.right() - 20.0, "{item:?}");
-            assert!(rect.y >= window.y + 10.0 && rect.bottom() <= window.bottom() - 10.0, "{item:?}");
-        }
-        for text in ["1120×630 в 1920×1080", "TENSOR 3×", "97 %", "62 %", "3,4 из 4 ГБ", "9,0 из 32 ГБ", "Упирается в видеокарту", "88,0 мс"] {
-            assert!(texts(&v).iter().any(|t| t == text), "{text}: {:?}", texts(&v));
-        }
-        let picture = check_size(&v, 1.0);
-        assert_eq!(picture.panes.len(), 1);
-        assert_eq!(picture.alpha[0], 0);
-        let full = v.full.as_mut().unwrap();
-        full.gpu_percent = Some(40.0);
-        assert!(texts(&v).contains(&"Есть запас".to_owned()));
-        let before = v.size().height;
+        assert!(layout.items.is_empty() && layout.window.is_none());
+        check_size(&v, 1.0);
+    }
+
+    #[test]
+    fn a_trouble_has_a_line_at_the_foot_while_it_lasts() {
+        let mut v = whole();
+        let (rows, height) = (texts(&v).len(), v.size().height);
         v.full.as_mut().unwrap().pipelines.queued = 12;
-        assert!(v.size().height > before);
+        assert_eq!(texts(&v)[rows..], ["Осталось собрать шейдеров", "12"]);
+        assert_eq!(v.size().height, height + 36.0);
+        let full = v.full.as_mut().unwrap();
+        full.pipelines.queued = 0;
+        full.vram.as_mut().unwrap().budget = 3_500_000_000;
+        assert_eq!(texts(&v)[rows..], ["Не хватает видеопамяти", "143 МБ"]);
+        assert_eq!(v.size().height, height + 36.0);
+        let warned = Layout::new(&v).items.into_iter().filter_map(|item| match item {
+            Item::Text { text, tone: Tone::Warning, .. } => Some(text),
+            _ => None,
+        });
+        assert_eq!(warned.collect::<Vec<_>>(), ["3,4 из 4 ГБ", "Не хватает видеопамяти", "143 МБ"]);
+        check_inside(&v);
+    }
+
+    #[test]
+    fn figures_that_change_move_nothing_beside_them() {
+        let with = |fps, ms, shown, card, used, low| {
+            let mut v = whole();
+            (v.fps, v.frame_ms, v.frame_generation.as_mut().unwrap().fps) = (Some(fps), Some(ms), shown);
+            v.lows = Some(Lows { one_percent_ms: low, tenth_percent_ms: low, longest_ms: low });
+            let full = v.full.as_mut().unwrap();
+            (full.gpu_percent, full.vram.as_mut().unwrap().used, full.ram) = (Some(card), used, used);
+            v
+        };
+        let (a, b) = (with(24.0, 41.6, 144.0, 97.0, 3_650_000_000, 88.0), with(17.0, 58.3, 101.0, 91.0, 1_190_000_000, 91.0));
+        assert_ne!(texts(&a), texts(&b));
+        assert_eq!(places(&a, &["24"]), places(&b, &["17"]));
+    }
+
+    #[test]
+    fn the_longest_words_and_values_fit_in_both_languages() {
+        for russian in [true, false] {
+            for fps in [999.0, 9999.0] {
+                let v = PerfView {
+                    russian,
+                    fps: Some(fps),
+                    frame_ms: Some(9999.0),
+                    frame_generation: Some(FrameGeneration { backend: "TENSOR".into(), ratio: 2.5, fps: 9999.0 }),
+                    render: Some(([3840, 2160], [7680, 4320])),
+                    lows: Some(Lows { one_percent_ms: 0.1, tenth_percent_ms: 0.1, longest_ms: 9999.0 }),
+                    memory: Some((0, 128 << 30)),
+                    full: Some(Box::new(Full {
+                        gpu_percent: Some(100.0),
+                        cpu: Some(Cpu { own: 100.0, pc: 100.0, busiest_thread: Some(100.0) }),
+                        ram: 1023 << 30,
+                        ram_total: 1024 << 30,
+                        vram: Some(Vram { used: 127 << 30, budget: 1 << 30, ..Vram::default() }),
+                        pipelines: Pipelines { ready: 0, making: 8, queued: 99_991 },
+                        ..Full::default()
+                    })),
+                    ..PerfView::default()
+                };
+                check_inside(&v);
+                assert_eq!(texts(&v).len(), 27, "{:?}", texts(&v));
+            }
+        }
     }
 
     #[test]
@@ -224,6 +323,7 @@ mod tests {
             })),
         };
         check_size(&v, 1.0);
+        assert!(texts(&v).iter().all(|text| !text.contains("NaN") && !text.contains("inf")), "{:?}", texts(&v));
         v.full = None;
         check_size(&v, 1.0);
         for n in [0, 1, 5, 120] {
@@ -232,12 +332,26 @@ mod tests {
         check_size(&PerfView::default(), 1.0);
     }
 
-    /// Pictures of both for the eye: `LARP_TEST_OUT`, a folder.
+    /// Pictures of both for the eye, in a picture 1080 high and in one of 768: `LARP_TEST_OUT`, a folder.
     #[test]
     #[ignore = "writes pictures"]
     fn pictures() {
         let to = std::env::var("LARP_TEST_OUT").unwrap();
-        crate::canvas::write(&whole().draw(&Theme::GLASS, 1.0), &format!("{to}/f9-large.rgba"));
-        crate::canvas::write(&PerfView { full: None, ..whole() }.draw(&Theme::GLASS, 1.0), &format!("{to}/f9-small.rgba"));
+        let mut warning = whole();
+        warning.full.as_mut().unwrap().vram.as_mut().unwrap().budget = 3_500_000_000;
+        for (name, view) in [
+            ("small", PerfView { full: None, ..whole() }),
+            ("seventeen", PerfView { full: None, fps: Some(17.0), ..whole() }),
+            ("large", whole()),
+            ("warning", warning.clone()),
+            ("english", PerfView { russian: false, ..warning }),
+        ] {
+            for height in [1080.0, 768.0] {
+                let started = std::time::Instant::now();
+                let picture = view.draw(&Theme::GLASS, height / 1080.0);
+                eprintln!("{name} at {height}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
+                crate::canvas::write(&picture, &format!("{to}/f9-{name}-{height}.rgba"));
+            }
+        }
     }
 }

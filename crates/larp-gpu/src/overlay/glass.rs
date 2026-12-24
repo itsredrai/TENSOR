@@ -478,26 +478,29 @@ mod tests {
         assert!(CONSTANTS + 3 <= 64);
     }
 
-    /// A warning over a frame, on the card: what is beside it stays as it was, and under it the frame is blurred. Then the
-    /// progress and the small counter over it, and the menu: the frame stays sharp and is darkened as they say.
-    /// `LARP_TEST_FRAME`: a frame of 1920 x 1080, four bytes a pixel, in place of the stripes; `LARP_TEST_OUT`: where the
-    /// result goes, laid out the same.
+    /// The counter over a frame, on the card, then a warning: what is beside them stays as it was, and under them the
+    /// frame is blurred. Then the progress, on glass at the foot. Then the menu.
+    /// `LARP_TEST_FRAME`: a frame, four bytes a pixel, in place of the stripes; `LARP_TEST_SIZE`: its size if it is not
+    /// 1920x1080, for the counter alone; `LARP_TEST_OUT`: where the result goes, laid out the same.
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn panels_change_what_is_under_them_alone() {
+        use larp_overlay::Vram;
+        use larp_overlay::perf::{Cpu, FrameGeneration, Full, Lows};
+        use crate::overlay::settings::{Control, Row, Setting};
         use crate::overlay::{Notice, PerfView, SettingsView, record, show, show_at_top, show_in_corner};
-        const WIDTH: usize = 1920;
-        const HEIGHT: usize = 1080;
+        let size = std::env::var("LARP_TEST_SIZE").unwrap_or("1920x1080".into());
+        let [width, height] = size.split('x').map(|side| side.parse().unwrap()).collect::<Vec<usize>>()[..] else { panic!("{size}") };
         let host = crate::host::host().unwrap();
-        let stripes = || (0..WIDTH * HEIGHT).flat_map(|i| if i % WIDTH / 4 % 2 == 0 { [0, 0, 0, 255] } else { [240, 120, 60, 255] }).collect();
+        let stripes = || (0..width * height).flat_map(|i| if i % width / 4 % 2 == 0 { [0, 0, 0, 255] } else { [240, 120, 60, 255] }).collect();
         let frame: Vec<u8> = std::env::var("LARP_TEST_FRAME").map_or_else(|_| stripes(), |path| std::fs::read(path).unwrap());
-        assert_eq!(frame.len(), WIDTH * HEIGHT * 4);
-        let pitch = WIDTH * 4;
+        assert_eq!(frame.len(), width * height * 4);
+        let pitch = width * 4;
         let (from, data) = host.upload_buffer(crate::hostmem::Pool::Upload, frame.len() as u64).unwrap();
         // SAFETY: the mapped buffer is that large.
         unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), data, frame.len()) };
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        let back = texture(&host.device, [WIDTH as u32, HEIGHT as u32], format, true).unwrap();
+        let back = texture(&host.device, [width as u32, height as u32], format, true).unwrap();
         // SAFETY: objects of this test's, which waits for the card before it lets go of them.
         let shot = |name: &str| -> Vec<u8> { let (read, spent) = unsafe {
             let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
@@ -511,7 +514,7 @@ mod tests {
                 list.ResourceBarrier(&[transition(&back, rest, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: WIDTH as u32, Height: HEIGHT as u32, Depth: 1, RowPitch: pitch as u32 },
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: width as u32, Height: height as u32, Depth: 1, RowPitch: pitch as u32 },
                 };
                 let source = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&from),
@@ -526,7 +529,7 @@ mod tests {
                 list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
                 let mut kept = Vec::new();
                 for _ in 0..draws {
-                    kept.extend(record(host, &list, &back, format, WIDTH as u32, HEIGHT as u32));
+                    kept.extend(record(host, &list, &back, format, width as u32, height as u32));
                 }
                 assert_eq!(kept.len(), draws);
                 list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -543,9 +546,10 @@ mod tests {
                 host.device.GetDeviceRemovedReason().unwrap();
                 (read, began.elapsed().as_secs_f64() * 1000.0)
             };
-            let (_, none) = run(0, false);
-            let (_, many) = run(8, false);
-            (run(1, true).0.unwrap(), (many - none) / 8.0)
+            // One in a list, as in a present: the card then reads the panel's picture anew.
+            let mut each: Vec<f64> = (0..31).map(|_| run(1, false).1 - run(0, false).1).collect();
+            each.sort_by(f64::total_cmp);
+            (run(1, true).0.unwrap(), each[15])
         };
         eprintln!("{name}: {spent:.3} ms of the card");
         let (buffer, footprint) = read;
@@ -554,51 +558,108 @@ mod tests {
         // SAFETY: a read-back buffer the card is through with, that large.
         let bytes = unsafe {
             buffer.Map(0, None, Some(&mut data)).unwrap();
-            std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), row * (HEIGHT - 1) + pitch)
+            std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), row * (height - 1) + pitch)
         };
         let shown: Vec<u8> = bytes.chunks(row).flat_map(|row| &row[..pitch]).copied().collect();
         if let Ok(path) = std::env::var("LARP_TEST_OUT") {
-            std::fs::write(format!("{path}/{name}-{WIDTH}x{HEIGHT}.rgba"), &shown).unwrap();
+            std::fs::write(format!("{path}/{name}-{width}x{height}.rgba"), &shown).unwrap();
         }
         shown };
         let line = |of: &[u8], y: usize| of[y * pitch..(y + 1) * pitch].to_vec();
-        let own = std::env::var("LARP_TEST_FRAME").is_err();
+        let small = PerfView {
+            russian: true,
+            fps: Some(24.0),
+            frame_ms: Some(41.6),
+            frames_ms: (0..240).map(|i| if i % 90 == 50 { 88.0 } else { 40.0 + (i % 7) as f32 }).collect(),
+            frame_generation: Some(FrameGeneration { backend: "TENSOR".into(), ratio: 6.0, fps: 144.0 }),
+            memory: Some((0, 4 << 30)),
+            ..PerfView::default()
+        };
+        let large = PerfView {
+            render: Some(([1120, 624], [1920, 1080])),
+            lows: Some(Lows { one_percent_ms: 52.6, tenth_percent_ms: 71.4, longest_ms: 88.0 }),
+            full: Some(Box::new(Full {
+                gpu_percent: Some(97.0),
+                cpu: Some(Cpu { own: 46.0, pc: 62.0, busiest_thread: Some(71.0) }),
+                ram: 9 << 30,
+                ram_total: 16 << 30,
+                vram: Some(Vram { used: 3_650_000_000, budget: 4 << 30, ..Vram::default() }),
+                ..Full::default()
+            })),
+            ..small.clone()
+        };
+        let mut short = large.clone();
+        short.full.as_mut().unwrap().vram.as_mut().unwrap().budget = 3_500_000_000;
+        let unit = height as f32 / 1080.0;
+        let at = |v: f32| (v * unit) as usize;
+        for (name, view, foot) in [
+            ("f9-small", small.clone(), 166.0),
+            ("f9-large", large, 574.0),
+            ("f9-english", PerfView { russian: false, ..short.clone() }, 610.0),
+            ("f9-warning", short, 610.0),
+        ] {
+            show_in_corner(view);
+            let shown = shot(name);
+            for y in [at(28.0), at(foot + 4.0), height - 1] {
+                assert!(line(&shown, y) == line(&frame, y), "{name}: {y}");
+            }
+            let (now, was) = (line(&shown, at(60.0)), line(&frame, at(60.0)));
+            assert!(now[..at(28.0) * 4] == was[..at(28.0) * 4] && now[at(372.0) * 4..] == was[at(372.0) * 4..], "{name}");
+            assert_ne!(now, was);
+        }
+        crate::overlay::hide_corner();
+        if size != "1920x1080" {
+            return;
+        }
         show_at_top(Notice::Warning { headline: "Low memory".into(), detail: "Lower the textures".into(), keys: Vec::new() });
         let shown = shot("warning");
-        assert!(line(&shown, 300) == line(&frame, 300) && line(&shown, HEIGHT - 10) == line(&frame, HEIGHT - 10));
+        assert!(line(&shown, 300) == line(&frame, 300) && line(&shown, height - 10) == line(&frame, height - 10));
         assert_eq!(line(&shown, 40)[..400 * 4], line(&frame, 40)[..400 * 4]);
         assert_ne!(line(&shown, 40), line(&frame, 40));
 
-        show_at_top(Notice::Progress { headline: "Собираем шейдеры".into(), detail: None, done: Some((2, 5)), warning: None });
-        show_in_corner(PerfView { russian: true, fps: Some(24.0), frame_ms: Some(41.6), memory: Some((3_650_000_000, 4 << 30)), ..PerfView::default() });
+        show_at_top(Notice::Progress { part: 0.72, headline: "Собираем недостающие шейдеры".into(), detail: Some("76 926 из 111 668".into()), held: false });
+        show_in_corner(small);
         let shown = shot("progress");
         assert!(line(&shown, 500) == line(&frame, 500) && line(&shown, 100)[700 * 4..] == line(&frame, 100)[700 * 4..]);
-        let near = |shown: &[u8], y: usize, keep: f32| {
-            line(shown, y).chunks(4).zip(line(&frame, y).chunks(4)).skip(900).all(|(now, was)| (0..3).all(|c| (f32::from(now[c]) - f32::from(was[c]) * keep).abs() < 3.0))
-        };
-        // The shade over the foot: 0.92 of the way down it.
-        assert!(near(&shown, HEIGHT - 160, 1.0 - 0.92 * 100.5 / 260.0));
-        assert!(near(&shown, HEIGHT - 5, 1.0 - 0.92 * 255.5 / 260.0));
+        // Its window of 408 x 104 stands 45 over the edge, and nothing beside it changes.
+        assert!([height - 155, height - 40].iter().all(|&y| line(&shown, y) == line(&frame, y)));
+        let (now, was, side) = (line(&shown, height - 60), line(&frame, height - 60), (width - 408) / 2);
+        assert!(now[..side * 4] == was[..side * 4] && now[(width - side) * 4..] == was[(width - side) * 4..]);
+        assert_ne!(now[side * 4..(width - side) * 4], was[side * 4..(width - side) * 4]);
 
+        let row = |(label, value, icon): (&str, &str, _)| {
+            let control = Control::Choice { text: value.into(), less: true, more: true };
+            Row::Setting(Setting { label: label.into(), control, note: None, quiet: false, icon })
+        };
         show(SettingsView {
             sections: ["Главное", "Картинка", "Управление", "Клавиши", "Опыты"].map(String::from).into(),
-            icons: vec!["image"; 5],
+            icons: vec!["sliders-horizontal", "image", "gamepad-2", "keyboard", "flask-conical"],
             section: 0,
-            rows: Vec::new(),
-            selected: 0,
+            rows: [
+                ("Апскейлер", "TENSOR", "maximize-2"), ("Режим апскейлера", "Баланс", "gauge"), ("Резкость", "0,3", "sparkles"),
+                ("Предел кадров", "120", "timer"), ("Генерация кадров", "6×", "layers"), ("Чем дорисовывать", "TENSOR", "cpu"),
+                ("NVIDIA Reflex", "С разгоном", "zap"), ("Текстуры", "На уровень ниже", "image"), ("Машины", "85 %", "car"),
+            ].map(row).into(),
+            selected: 4,
             lead: None,
-            about: String::new(),
+            about: "Дорисовывает кадры между настоящими. Нужен апскейлер.".into(),
             row_keys: Vec::new(),
             sheet_keys: Vec::new(),
         });
         let shown = shot("menu");
-        crate::overlay::hide();
         crate::overlay::hide_top();
+        let alone = shot("menu");
+        crate::overlay::hide();
         crate::overlay::hide_corner();
-        // All of the frame, and no notice across it.
-        for y in [300, 700, HEIGHT - 160, HEIGHT - 5] {
-            assert!(near(&shown, y, 0.2), "{y}");
-        }
-        assert!(!own || line(&shown, 700)[1000 * 4..].chunks(4).any(|p| p[0] > 40) && line(&shown, 700)[1000 * 4..].chunks(4).any(|p| p[0] < 4));
+        // What is beside it stays as it was, and there is no progress while it is open.
+        assert!(line(&shown, height - 10) == line(&frame, height - 10));
+        assert!(shown == alone);
+        // (Between two rows, where no letter is.)
+        let (now, was, side) = (line(&shown, 620), line(&frame, 620), (width - 1050) / 2);
+        assert!(now[..side * 4] == was[..side * 4] && now[(width - side) * 4..] == was[(width - side) * 4..]);
+        // Under it is no stripe left, and it is dark enough for white letters whatever the frame is.
+        let pane: Vec<u8> = now[(side + 2) * 4..(width - side - 20) * 4].iter().step_by(4).copied().collect();
+        assert!(pane.windows(2).all(|two| two[0].abs_diff(two[1]) < 4), "{pane:?}");
+        assert!(pane.iter().all(|&red| red < 128), "{pane:?}");
     }
 }
