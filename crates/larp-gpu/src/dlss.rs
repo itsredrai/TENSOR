@@ -63,11 +63,12 @@ pub fn wanted() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
 }
 
-/// The upscalers: the title's own (TAA2), DLSS, FSR, XeSS.
+/// The upscalers: the title's own (TAA2), DLSS, FSR, XeSS and the layer's own light one ([`crate::light`]).
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const XESS: u32 = 3;
+pub const LIGHT: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -83,8 +84,8 @@ const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
 
-/// Why DLSS, FSR and XeSS, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+/// Why DLSS, FSR, XeSS and the light one, by their number less one, cannot answer in this run.
+static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -107,8 +108,15 @@ fn ready(upscaler: u32) -> bool {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(),
         XESS => crate::xess::ready(),
+        LIGHT => crate::light::ready(),
         _ => true,
     }
+}
+
+/// Whether `upscaler` answers in this run if it is asked for; if not, the title's own does
+/// (for the settings menu).
+pub fn can_answer(upscaler: u32) -> bool {
+    NOT_USED.get().is_none() && ready(upscaler)
 }
 
 fn name(upscaler: u32) -> &'static str {
@@ -116,6 +124,7 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         XESS => "XeSS",
+        LIGHT => "TENSOR",
         _ => "the title's own",
     }
 }
@@ -152,7 +161,7 @@ fn native_allowed(console: Console, upscaler: u32, output: Option<(u32, u32)>) -
     console == Console::SeriesX
         // AURA: FSR's and XeSS's native AA too, at the same sizes and pool checks as DLAA (the
         // render size is the output's whichever upscaler takes it).
-        || (matches!(upscaler, DLSS | FSR | XESS)
+        || (matches!(upscaler, DLSS | FSR | XESS | LIGHT)
             && matches!(output, Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))))
 }
 
@@ -193,7 +202,7 @@ fn native_fallback(taken: u64) -> bool {
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS | LIGHT)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -243,7 +252,7 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
+    if matches!(asked, DLSS | FSR | XESS | LIGHT) && !ready(asked) {
         let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
         said.push(format!("{} not there: {why}.", name(asked)));
     }
@@ -258,6 +267,7 @@ pub fn status() -> String {
             DLSS => said.push("DLSS answers.".to_owned()),
             FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
             XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
+            LIGHT => said.push("TENSOR answers.".to_owned()),
             _ => {}
         },
     }
@@ -293,7 +303,7 @@ pub fn render_frame_begins() {
 /// The upscaler that answers as the title was last told, or as asked
 /// before it was told anything (for the settings menu): [`OWN`], [`DLSS`]
 /// or [`FSR`].
-pub(crate) fn upscaler() -> u32 {
+pub fn upscaler() -> u32 {
     upscaler_of(selection())
 }
 
@@ -331,6 +341,8 @@ pub fn resetting() {
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
+    // TENSOR: (At the first reset of a run the card is empty, and nothing is done.)
+    crate::room::before_change();
     if was != asked {
         RENDER_RATIO.store(0, Relaxed);
         tracing::info!(
@@ -377,7 +389,8 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     render
 }
 
-fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
+/// The size the title draws at for an output of `width` by `height`.
+pub fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
     // Scaled render targets must agree with the number of full 16x16 tiles.
     // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
     // Native DLAA uses the output rectangle itself, including 1080-line modes.
@@ -950,6 +963,10 @@ impl Drop for Feature {
     }
 }
 
+/// TENSOR: what an upscaler takes of the card for a context, about: FSR 4 at an output of 1920x1080 93 MB, in some forty
+/// textures and buffers.
+const UPSCALER_TAKES: u64 = 96 << 20;
+
 /// A context the title made.
 struct Context {
     flags: u32,
@@ -958,10 +975,14 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
+    /// TENSOR: a frame was asked of it: the upscaler takes its memory at the first ([`UPSCALER_TAKES`]).
+    begun: AtomicBool,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
     xess: Option<crate::xess::Context>,
+    /// Made for the layer's own light one ([`crate::light`]).
+    light: Option<crate::light::Context>,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1089,7 +1110,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         return FFX_UNKNOWN_DESCTYPE;
     }
     let upscaler = match upscaler_of(taken()) {
-        OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        OWN => [DLSS, FSR, LIGHT].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
     let (fsr, xess, code) = match upscaler {
@@ -1103,15 +1124,20 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         }
         _ => (None, None, FFX_OK),
     };
+    let flags: u32 = read(desc, 0x10);
+    let max_render = [read(desc, 0x14), read(desc, 0x18)];
+    let max_upscale = [read(desc, 0x1C), read(desc, 0x20)];
     let ctx = Context {
-        flags: read(desc, 0x10),
-        max_render: [read(desc, 0x14), read(desc, 0x18)],
-        max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
+        flags,
+        max_render,
+        max_upscale,
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        begun: AtomicBool::new(false),
         fsr,
         xess,
+        light: (upscaler == LIGHT).then(|| crate::light::create(max_render, max_upscale, flags & FFX_DEPTH_INVERTED != 0)),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1611,6 +1637,23 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
+    if desc.is_null() || header_type(desc) != DISPATCH_UPSCALE {
+        return dispatch_upscale(context, desc);
+    }
+    // SAFETY: a description of this type.
+    let title = unsafe { crate::fsr::read_dispatch(desc) };
+    // SAFETY: the title's slot, holding what `create_context` wrote, alive until the title destroys it.
+    let flags = unsafe { context.as_ref().and_then(|slot| slot.cast::<Context>().as_ref()) }.map_or(0, |ctx| ctx.flags);
+    let list = read::<usize>(desc, 0x10) as This;
+    let recorded = crate::uprecord::before(&title, flags, list);
+    let code = dispatch_upscale(context, desc);
+    if recorded {
+        crate::uprecord::after(&title, list);
+    }
+    code
+}
+
+fn dispatch_upscale(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: evaluate");
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
@@ -1643,13 +1686,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
-    if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
+    if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() && ctx.light.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
     }
     SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
+    // (The light one says itself what it takes.)
+    if !ctx.begun.swap(true, Relaxed) && ctx.light.is_none() {
+        crate::room::for_many(UPSCALER_TAKES);
+    }
     if upscale[0] > 0 && render[0] > 0 {
         crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
@@ -1674,6 +1721,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "FSR"
                 } else if ctx.xess.is_some() {
                     "XeSS"
+                } else if ctx.light.is_some() {
+                    "TENSOR"
                 } else {
                     "DLSS"
                 },
@@ -1694,6 +1743,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     );
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+    }
+    if let Some(light) = &ctx.light {
+        // SAFETY: the title's description of this type.
+        return crate::light::dispatch(light, &unsafe { crate::fsr::read_dispatch(desc) }, ctx.flags, title_list);
     }
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
@@ -1948,7 +2001,7 @@ unsafe impl Sync for Feature {}
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready() && !crate::xess::ready() {
+    if NGX.get().is_none() && !crate::fsr::ready() && !crate::xess::ready() && upscaler() != LIGHT {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
@@ -1958,7 +2011,7 @@ pub(crate) fn report(frames: f64) {
     let pre = PRE_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let pre = pre.map_or("none".to_owned(), |(p, bad)| format!("{}..{}, {bad} not finite", p[0], p[1]));
     let fsr = crate::fsr::report(frames);
-    let xess = crate::xess::report(frames);
+    let xess = format!("{}; {}", crate::xess::report(frames), crate::light::report(frames));
     tracing::debug!(
         "  upscaler (LARP_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
          with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; {xess}; queries {:.2} \
@@ -1987,7 +2040,7 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
+        Console, DLSS, FSR, LIGHT, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
 
@@ -2005,7 +2058,7 @@ mod tests {
                 assert_eq!(request.render, [1920, 1080]);
             }
         }
-        for backend in [FSR, XESS] {
+        for backend in [FSR, XESS, LIGHT] {
             assert_eq!(scaled_size(1920, 1080, 0.5, backend), (960, 544));
         }
     }
@@ -2046,7 +2099,7 @@ mod tests {
         }
         let ok = Some((1280, 720));
         assert_eq!(resolved_scale(1.0, s, OWN, ok), QUALITY);
-        for backend in [FSR, XESS] {
+        for backend in [FSR, XESS, LIGHT] {
             assert_eq!(resolved_scale(1.0, s, backend, ok), 1.0);
             assert_eq!(resolved_scale(1.0, s, backend, Some((3840, 2160))), QUALITY);
         }

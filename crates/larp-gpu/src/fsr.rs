@@ -58,22 +58,22 @@ type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 /// them).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DispatchUpscale {
+pub(crate) struct DispatchUpscale {
     header: Header,
     command_list: *mut c_void,
     /// Colour, depth, motion vectors, exposure, reactive, transparency and
     /// composition, output.
-    resources: [ffx::Resource; 7],
-    jitter: [f32; 2],
-    vectors_scale: [f32; 2],
-    render: [u32; 2],
-    upscale: [u32; 2],
+    pub(crate) resources: [ffx::Resource; 7],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) render: [u32; 2],
+    pub(crate) upscale: [u32; 2],
     sharpen: u8,
     sharpness: f32,
     frame_ms: f32,
     pre_exposure: f32,
-    reset: u8,
-    planes: [f32; 2],
+    pub(crate) reset: u8,
+    pub(crate) planes: [f32; 2],
     fov: f32,
     meters: f32,
     flags: u32,
@@ -88,7 +88,7 @@ const _: () = {
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
-const OUTPUT: usize = 6;
+pub(crate) const OUTPUT: usize = 6;
 /// The inputs the dispatch cannot do without: colour, depth, motion
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
@@ -300,7 +300,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -327,6 +327,66 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// TENSOR: the title's dispatch description as it is in its memory.
+///
+/// # Safety
+///
+/// `desc` is a description of this type.
+pub(crate) unsafe fn read_dispatch(desc: *const u8) -> DispatchUpscale {
+    // SAFETY: as this function's.
+    unsafe { desc.cast::<DispatchUpscale>().read_unaligned() }
+}
+
+/// The title's seven resources as host textures, for `f`, each with the state it then is in: as the title states it where
+/// that holds the dispatch's use, else moved for the dispatch and back after it (module comment).
+pub(crate) fn with_resources(
+    list: &crate::host::HostList,
+    title: &DispatchUpscale,
+    f: impl FnOnce(&[Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 7], [u32; 7]),
+) {
+    let named = title.resources.map(|r| r.resource as This);
+    let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+    let moved: Vec<(usize, u32, u32)> = (0..7)
+        .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+        .filter(|&i| title.resources[i].state & needs(i) == 0)
+        .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+        .collect();
+    for &(i, from, to) in &moved {
+        crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+    }
+    let host = std::array::from_fn(|i| match i {
+        OUTPUT => crate::dlss::output_resource(list, named[i]),
+        _ => crate::dlss::input_resource(list, named[i]),
+    });
+    let states = std::array::from_fn(|i| if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state });
+    f(&host, states);
+    for &(i, from, to) in &moved {
+        crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+    }
+}
+
+/// The frame's depth, motion vectors and camera, for the frame generated at its present.
+pub(crate) fn tell_frame_generation(list: &crate::host::HostList, title_list: This, title: &DispatchUpscale, ctx_flags: u32) {
+    crate::dlssfg::dispatched(
+        list,
+        title_list,
+        &crate::dlssfg::Dispatched {
+            depth: title.resources[1].resource as This,
+            vectors: title.resources[2].resource as This,
+            render: title.render,
+            upscale: title.upscale,
+            vectors_scale: title.vectors_scale,
+            jitter: title.jitter,
+            reset: title.reset != 0,
+            planes: title.planes,
+            fov: title.fov,
+            depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+            vectors_jittered: ctx_flags & MV_JITTERED != 0,
+            vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+        },
+    );
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -345,58 +405,40 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
-        if missing.is_empty() {
-            let mut d = title;
-            d.header.next = std::ptr::null_mut();
-            d.command_list = list.list.as_raw();
-            for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
-                    None => ffx::Resource::NONE,
-                };
+        with_resources(list, &title, |host, states| {
+            let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+            if missing.is_empty() {
+                let mut d = title;
+                d.header.next = std::ptr::null_mut();
+                d.command_list = list.list.as_raw();
+                for (i, resource) in d.resources.iter_mut().enumerate() {
+                    *resource = match host[i] {
+                        Some(h) => ffx::resource(h, states[i]),
+                        None => ffx::Resource::NONE,
+                    };
+                }
+                let sharpness = crate::sharpen::strength();
+                d.sharpen = u8::from(sharpness > 0.0);
+                d.sharpness = sharpness;
+                let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+                // TENSOR: under a name of its own in the card's time, as XeSS's and DLSS's are.
+                crate::cardzones::own(list, "layer: upscaler (FSR)");
+                // SAFETY: the runtime's context, an open host list and live
+                // host resources.
+                result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            } else {
+                SKIPPED.fetch_add(1, Relaxed);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        missing = ?missing,
+                        "FSR: a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
+                         motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
+                    );
+                }
             }
-            let sharpness = crate::sharpen::strength();
-            d.sharpen = u8::from(sharpness > 0.0);
-            d.sharpness = sharpness;
-            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
-        } else {
-            SKIPPED.fetch_add(1, Relaxed);
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!(
-                    missing = ?missing,
-                    "FSR: a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
-                     motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
-                );
-            }
-        }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-        }
+        });
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
@@ -408,26 +450,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
-        // The frame's depth, motion vectors and camera, for the frame
-        // generated at its present.
-        crate::dlssfg::dispatched(
-            list,
-            title_list,
-            &crate::dlssfg::Dispatched {
-                depth: named[1],
-                vectors: named[2],
-                render: title.render,
-                upscale: title.upscale,
-                vectors_scale: title.vectors_scale,
-                jitter: title.jitter,
-                reset: title.reset != 0,
-                planes: title.planes,
-                fov: title.fov,
-                depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
-                vectors_jittered: ctx_flags & MV_JITTERED != 0,
-                vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
-            },
-        );
+        tell_frame_generation(list, title_list, &title, ctx_flags);
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
