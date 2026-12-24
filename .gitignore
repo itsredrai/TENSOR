@@ -1,0 +1,67 @@
+# Built
+target/
+dist/
+node_modules/
+launcher/src-tauri/gen/
+release-out/
+*.exe
+*.dll
+*.pdb
+*.dxil
+*.zip
+*.part
+*.log
+*.dmp
+*.mdmp
+
+# The game, saves, caches and the player's own settings
+/game/
+/data/
+/saves/
+/storage/
+/cache/
+/.cache/
+/dumps/
+/logs/
+*.rpf
+*.xvd
+*.xs
+settings.ini
+settings.before-preset.ini
+bindings.ini
+launcher-config.json
+trophies.json
+sessions.json
+
+# Libraries downloaded beside the engine
+/D3D12/
+/dlss/
+/fsr/
+/streamline/
+
+# Keys
+*.pem
+*.key
+.env*
+release-key/
+
+# Notes, chats and the assistant's instructions
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+PLAN.md
+.claude/
+.cursor/
+.codex/
+.opencode/
+memory/
+chats/
+notes/
+*.jsonl
+*otchet*.txt
+
+# The bench, trials and backups
+/bench/
+/design/
+/backup-*/
+/tools-night/
