@@ -1,0 +1,120 @@
+name: Release
+
+# A tag v1.2.3 builds the engine and the launcher, signs the archive and publishes it.
+# The launcher's "Check for updates" finds it from then on.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  numbers:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The tag, the numbers in the files and the key
+        env:
+          TENSOR_SIGN_KEY: ${{ secrets.TENSOR_SIGN_KEY }}
+        run: |
+          $version = '${{ github.ref_name }}'.Substring(1)
+          $found = @(
+            (Get-Content -Raw launcher/package.json | ConvertFrom-Json).version
+            (Get-Content -Raw launcher/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+            [regex]::Match((Get-Content -Raw launcher/src-tauri/Cargo.toml), '(?m)^version = "([^"]+)"').Groups[1].Value
+          )
+          if ($found | Where-Object { $_ -ne $version }) { throw "the tag says $version, the files say $($found -join ', ')" }
+          if (-not $env:TENSOR_SIGN_KEY) { throw 'the secret TENSOR_SIGN_KEY is not set' }
+
+  engine:
+    needs: numbers
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          $version = '${{ github.ref_name }}'.Substring(1)
+          $env:AURA_BUILD_ID = "TENSOR-$version"
+          $env:TENSOR_VERSION = $version
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+          $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C profile-use=$($pwd.Path.Replace('\', '/'))/pgo/tensor.profdata"
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: |
+            target/x86_64-pc-windows-msvc/release/aura.exe
+            target/shader-replace
+          if-no-files-found: error
+
+  launcher:
+    needs: numbers
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Pages
+        working-directory: launcher
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit 1 }
+          npx vite build
+      - name: Build
+        working-directory: launcher/src-tauri
+        env:
+          TENSOR_UPDATE_REPO: ${{ github.repository }}
+        run: cargo +stable build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher
+          path: launcher/src-tauri/target/release/tensor-launcher.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [engine, launcher]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: target
+      - uses: actions/download-artifact@v4
+        with:
+          name: launcher
+          path: built
+      - name: Pack and sign
+        env:
+          TENSOR_SIGN_KEY: ${{ secrets.TENSOR_SIGN_KEY }}
+        run: node scripts/package.mjs target built/tensor-launcher.exe ${{ github.repository }}
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create ${{ github.ref_name }} release-out/TENSOR-*.zip release-out/tensor.json --title "TENSOR ${{ github.ref_name }}" --generate-notes --verify-tag

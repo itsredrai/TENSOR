@@ -1,0 +1,49 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', '**/*.txt']
+  pull_request:
+    paths-ignore: ['**/*.md', '**/*.txt']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  launcher:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Pages
+        working-directory: launcher
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit 1 }
+          npx tsc --noEmit -p .
+          if ($LASTEXITCODE) { exit 1 }
+          npx vite build
+      - name: Tests
+        working-directory: launcher/src-tauri
+        run: cargo +stable test --locked
+
+  menu:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tests of the menu and the settings
+        run: cargo test --locked -p larp-overlay -p larp-game --lib
