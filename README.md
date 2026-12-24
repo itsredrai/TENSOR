@@ -17,8 +17,9 @@ it is built and tested on a GTX 1650 with 4 GB.
 | **TENSOR upscaler** | The game is drawn smaller and brought up to your resolution. Lighter than FSR, no RTX card needed |
 | **TENSOR frame generation** | 2x to 6x, no RTX card needed. Shadows and moving cars are handled separately |
 | **Made for 4 GB** | Less card memory used and less traffic between the card and the PC |
-| **F10 in the game** | All the settings on one screen. What you change there shows in the launcher too, and the other way round |
+| **F10 in the game** | All the settings over the game. What you change there shows in the launcher too, and the other way round |
 | **F9 in the game** | Real FPS in large figures, frames on the screen beside them. Press again for the details |
+| **Shaders ahead of time** | "Prepare shaders" makes the shaders of the whole map before you play, so that they do not stop the game on the road. Takes about 12 GB of disk |
 | **Ready profiles** | From "Most FPS" to "As on PS5" |
 | **Saves** | Brings your progress over from AURA and VODKA. The old saves stay where they are |
 | **Trophies** | The launcher shows what you have earned |
