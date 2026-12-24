@@ -2,24 +2,55 @@
 
 **English** | [Русский](README.ru.md)
 
-A launcher and an engine that run your own copy of the game on Windows, made with weak graphics cards in mind:
-a GTX 1650 with 4 GB and the like.
+A launcher and an engine that run your own copy of the game on Windows. Made for weak graphics cards:
+it is built and tested on a GTX 1650 with 4 GB.
 
-- An upscaler and a frame generator (2x to 6x) of its own. They work on any graphics card.
-- F10 in the game opens all the settings, the same ones as in the launcher. F9 shows the frame counter.
-- The launcher checks for new versions and installs them.
+![The launcher's home page](docs/en/home.jpg)
 
-**There are no game files here.** You need your own copy. The project is not affiliated with Rockstar Games,
-Take-Two, Microsoft or Sony.
+> There are **no game files** here. You need your own copy. The project is not affiliated with Rockstar Games,
+> Take-Two, Microsoft or Sony.
+
+## Features
+
+| Feature | What it does |
+|---|---|
+| **TENSOR upscaler** | The game is drawn smaller and brought up to your resolution. Lighter than FSR, no RTX card needed |
+| **TENSOR frame generation** | 2x to 6x, no RTX card needed. Shadows and moving cars are handled separately |
+| **Made for 4 GB** | Less card memory used and less traffic between the card and the PC |
+| **F10 in the game** | All the settings on one screen. What you change there shows in the launcher too, and the other way round |
+| **F9 in the game** | Real FPS in large figures, frames on the screen beside them. Press again for the details |
+| **Ready profiles** | From "Most FPS" to "As on PS5" |
+| **Saves** | Brings your progress over from AURA and VODKA. The old saves stay where they are |
+| **Trophies** | The launcher shows what you have earned |
+| **Updates** | "Check for updates" downloads a new version and installs it. Only signed ones are accepted |
+
+![The F10 menu](docs/en/f10.png)
+
+| Graphics | Trophies |
+|---|---|
+| ![Graphics](docs/en/graphics.png) | ![Trophies](docs/en/trophies.png) |
+
+## What you need
+
+- Windows 10 or 11, 64-bit.
+- An NVIDIA card with DirectX 12. AMD and Intel cards have not been tested.
+- A processor with AVX2.
+- 32 GB of RAM and pagefile together, or the game may crash.
 
 ## Install
 
-Download `TENSOR-<version>.zip` from [Releases](../../releases/latest), unpack all of it and start
-`TENSOR Launcher.exe`.
+1. Download `TENSOR-<version>.zip` from [Releases](../../releases/latest) and unpack all of it into any folder.
+2. Start `TENSOR Launcher.exe`. Windows may warn about an unknown publisher: the program has no certificate.
+3. Wait while the engine's libraries are downloaded, about 290 MB, once.
+4. Point the launcher to the folder with your game and press Play. The first start is slow: shaders are built
+   for your card.
+
+**Few FPS?** Close the browser and Discord, they take the card's memory. Then choose "Balanced" or "Most FPS" in
+Graphics > Performance. Water and waves move only in real frames, so watch the large figure in F9.
 
 ## Build
 
-You need Windows, Visual Studio with C++ and the Windows SDK, Rust and Node.js 24.
+You need Visual Studio with C++, the Windows SDK, Rust and Node.js 24.
 
 ```powershell
 cd launcher
@@ -31,3 +62,5 @@ cd ..\..
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
 cargo build --release -p larp --target x86_64-pc-windows-msvc
 ```
+
+<sub>GPL-3.0-or-later. Based on [AURA](https://github.com/nogueiraaaabb/aura), VODKA and larp: see [NOTICE.txt](NOTICE.txt).</sub>
