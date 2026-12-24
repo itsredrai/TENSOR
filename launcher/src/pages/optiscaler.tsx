@@ -67,7 +67,7 @@ export function OptiScaler() {
             </div>
             <p className="mt-1 max-w-[52ch] text-[13px] text-muted">
               {!larpExe
-                ? tr('Set up the engine on the home page first: OptiScaler goes beside aura.exe.', 'Сначала подключите движок на главной: OptiScaler ставится рядом с aura.exe.')
+                ? tr('Set up the engine on the home page first: OptiScaler goes beside tensor.exe.', 'Сначала подключите движок на главной: OptiScaler ставится рядом с tensor.exe.')
                 : running
                   ? tr('Close the game to change this.', 'Чтобы что-то поменять, закройте игру.')
                   : status?.missing.length

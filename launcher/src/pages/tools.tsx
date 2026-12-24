@@ -214,6 +214,10 @@ export function Diagnostics() {
   const fix = (item: Check) =>
     run(async () => {
       if (item.id === 'driver') return call('open_link', { name: 'nvidia-driver' })
+      if (item.id === 'vramguard') {
+        setLaunch({ vramGuard: true })
+        return
+      }
       if (item.id === 'preset') {
         setLaunch({ console: 'series-s' })
         if (item.detail.includes('Texture Detail')) await setValues({ texture_detail: '2 levels down' })
@@ -301,7 +305,7 @@ export function Diagnostics() {
       </Section>
       {nvidia && (
         <Section title={tr('NVIDIA driver', 'Драйвер NVIDIA')}>
-          <Row title={tr('Shader cache profile', 'Профиль кэша шейдеров')} hint={tr('Raises the driver’s shader memory for aura.exe. Windows asks for administrator rights.', 'Увеличивает память драйвера под шейдеры для aura.exe. Windows попросит права администратора.')}>
+          <Row title={tr('Shader cache profile', 'Профиль кэша шейдеров')} hint={tr('Raises the driver’s shader memory for tensor.exe. Windows asks for administrator rights.', 'Увеличивает память драйвера под шейдеры для tensor.exe. Windows попросит права администратора.')}>
             <Button variant="outline" size="sm" disabled={running || !larpExe} onClick={() => void start('profile')}>
               {tr('Apply', 'Применить')}
             </Button>
