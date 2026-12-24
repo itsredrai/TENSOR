@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { call, type LaunchOptions, type Session, type Values, type VideoMemory } from '../api'
 import { tr } from '../i18n'
-import { cardProfiles, consoleProfile, goodProfile, gtxProfiles, validValues, type Profile } from '../profiles'
+import { cardProfiles, consoleProfile, defaultProfile, goodProfile, gtxProfiles, gtxRays, shownRays, validValues, type Profile } from '../profiles'
 import { fail, useApp } from '../store'
 import { Button, Page, Progress, Row, Section, Segmented, Switch, Tag } from '../ui'
 import { choiceLabel } from './graphics'
@@ -21,12 +21,21 @@ function Profiles() {
   const [before, setBefore] = useState<Before | null>(() => JSON.parse(localStorage.getItem(BEFORE) ?? 'null'))
   const gb = (hardware?.vramBytes ?? 0) / 1073741824
   const upscaler = nvidia ? 'dlss' : 'fsr'
-  const profiles = [goodProfile(gb, !softwareRt), consoleProfile(boot.definitions, !softwareRt), ...(softwareRt ? gtxProfiles(gb) : cardProfiles(upscaler))]
+  const profiles = [
+    defaultProfile(boot.definitions, gb, softwareRt, nvidia && !softwareRt),
+    goodProfile(gb, !softwareRt),
+    consoleProfile(boot.definitions, !softwareRt),
+    ...(softwareRt ? gtxProfiles(gb) : cardProfiles(upscaler)),
+  ]
+  /** The ray mode the game runs with (`ray_mode` in src-tauri/src/process.rs). */
+  const rays = (mode: unknown) => (softwareRt && mode !== 'full' ? 'safe' : mode)
 
   const active = (profile: Profile) =>
     Object.entries(validValues(profile, boot.definitions)).every(([key, value]) => (values[key] ?? 'default') === value) &&
-    Object.entries(profile.launch).every(([key, value]) => config.launch[key as keyof LaunchOptions] === value)
+    Object.entries(profile.launch).every(([key, value]) =>
+      key === 'rayTracing' ? rays(config.launch.rayTracing) === rays(value) : config.launch[key as keyof LaunchOptions] === value)
 
+  const on = (profile: Profile) => tr(`${profile.name} is on`, `Включено: ${profile.name}`)
   const apply = async (profile: Profile) => {
     const next = validValues(profile, boot.definitions)
     // Going from one profile to another keeps the way back to the player's own settings.
@@ -38,7 +47,7 @@ function Profiles() {
     setLaunch(profile.launch)
     localStorage.setItem(BEFORE, JSON.stringify(saved))
     setBefore(saved)
-    toast(tr(`${profile.name} is on`, `Включено: ${profile.name}`))
+    toast(on(profile))
   }
   const undo = async () => {
     if (!before || !(await setValues(before.values))) return
@@ -63,9 +72,8 @@ function Profiles() {
     >
       <Row title={tr('Auto tune', 'Автоподбор')} hint={hardware?.gpu ?? 'GPU'}>
         <Button disabled={playing || !hardware?.gpu} onClick={() => {
-          const [good] = profiles
-          if (!active(good)) void apply(good)
-          else toast(good.name)
+          if (!active(profiles[0])) void apply(profiles[0])
+          else toast(on(profiles[0]))
         }}>{tr('Apply for my GPU', 'Подобрать для моей карты')}</Button>
       </Row>
       {profiles.map(profile => (
@@ -167,16 +175,16 @@ function Tuning() {
       <Row
         title={light}
         hint={tr(
-          'Costs a GTX the most. The engine’s authors measured about 27 FPS with Light and 17 with Full on a GTX 1660.',
-          'Самое тяжёлое для GTX. Авторы движка намерили на GTX 1660 около 27 FPS в лёгкой и 17 в полной.',
+          'Auto uses the RT cores, on a GTX it is RT Off. Full costs a GTX the most: the engine’s authors measured 17 FPS on a GTX 1660.',
+          'Авто берёт RT-ядра, на GTX это RT Off. Полная для GTX самая тяжёлая: авторы движка намерили на GTX 1660 17 FPS.',
         )}
       >
         <Segmented
           label={light}
           disabled={playing}
-          value={launch.rayTracing}
+          value={shownRays(launch.rayTracing, softwareRt)}
           onChange={rayTracing => setLaunch({ rayTracing })}
-          options={[['auto', tr('Auto', 'Авто')], ['safe', 'GTX · RT Off'], ['light', tr('Light', 'Лёгкая')], ['full', tr('Full', 'Полная')], ['hardware', tr('RT cores', 'RT-ядра')]]}
+          options={softwareRt ? gtxRays() : [['auto', tr('Auto', 'Авто')], ['safe', 'GTX · RT Off'], ['light', tr('Light', 'Лёгкая')], ['full', tr('Full', 'Полная')], ['hardware', tr('RT cores', 'RT-ядра')]]}
         />
       </Row>
       {toggle('vramGuard', tr('Save video memory', 'Беречь видеопамять'), tr('Near textures get simpler too when the card is full. Softer picture, fewer long stutters.', 'Когда память кончается, упрощаются и ближние текстуры. Картинка мягче, долгих рывков меньше.'))}

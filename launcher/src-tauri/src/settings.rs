@@ -131,17 +131,20 @@ pub fn path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("7952987A").join("settings.ini")
 }
 
-/// The settings the launcher starts with, from a GTX 1650 that plays AURA with them.
+/// The settings a new installation starts with, from a GTX 1650 that is played with them.
 const PRESET: &str = include_str!("preset.ini");
+/// What a GeForce RTX has instead of some of them.
+const PRESET_RTX: &str = include_str!("preset-rtx.ini");
 
 /// Puts the launcher's own settings in place. What was there before stays beside them.
-pub fn start_with_preset(data_dir: &Path) -> Result<()> {
+pub fn start_with_preset(data_dir: &Path, rtx: bool) -> Result<()> {
     let path = path(data_dir);
     let before = read_optional(&path)?;
     if !before.trim().is_empty() {
         atomic_write(&path.with_file_name("settings.before-preset.ini"), before.as_bytes())?;
     }
-    atomic_write(&path, PRESET.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes())
+    let preset = if rtx { rewrite(PRESET, &parse(PRESET_RTX))? } else { PRESET.to_owned() };
+    atomic_write(&path, preset.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes())
 }
 
 pub fn load(data_dir: &Path) -> Result<Values> {
@@ -314,19 +317,28 @@ mod tests {
     fn every_line_of_the_preset_is_a_setting_and_the_old_file_is_kept() {
         let lines: Vec<_> = PRESET.lines().filter_map(entry).collect();
         assert!(lines.len() > 50);
-        for (key, value) in &lines {
+        let rtx: Vec<_> = PRESET_RTX.lines().filter_map(entry).collect();
+        for (key, value) in lines.iter().chain(&rtx) {
             let def = SETTINGS.iter().find(|def| def.key == *key).unwrap_or_else(|| panic!("{key}"));
             assert!(!def.at_launch() && parse_value(def, value).is_some(), "{key} = {value}");
         }
         let dir = tempfile::tempdir().unwrap();
         atomic_write(&path(dir.path()), b"frame_rate = 30\r\n").unwrap();
-        start_with_preset(dir.path()).unwrap();
-        assert_eq!(load(dir.path()).unwrap()["frame_rate"], "60");
+        start_with_preset(dir.path(), false).unwrap();
+        assert_eq!(load(dir.path()).unwrap(), parse(PRESET));
+        assert_eq!(load(dir.path()).unwrap()["frame_rate"], "120");
         let kept = path(dir.path()).with_file_name("settings.before-preset.ini");
         assert_eq!(fs::read_to_string(kept).unwrap(), "frame_rate = 30\r\n");
         // What the player changes afterwards is what is shown.
         save(dir.path(), &Values::from([("crowd_density".into(), "100%".into())])).unwrap();
         assert_eq!(load(dir.path()).unwrap()["crowd_density"], "100%");
+        // An RTX has other values for some lines, and nothing else.
+        start_with_preset(dir.path(), true).unwrap();
+        let mut expected = parse(PRESET);
+        for (key, value) in &rtx {
+            assert_ne!(expected.insert(key.to_string(), value.to_string()).unwrap(), *value, "{key}");
+        }
+        assert_eq!(load(dir.path()).unwrap(), expected);
     }
 
     #[test]

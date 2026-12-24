@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import { call, pickFile, type LaunchOptions } from '../api'
 import { t, tr } from '../i18n'
 import { launchFields, type LaunchFieldMeta } from '../meta'
+import { gtxRays, shownRays } from '../profiles'
 import { fail, useApp } from '../store'
 import { Button, NumberInput, Page, Row, Section, Segmented, Select, Switch, type Option } from '../ui'
 import { useFolder } from './tools'
@@ -15,7 +16,7 @@ const own: Field[] = [
     key: 'rayTracing',
     control: 'select',
     text: ['Ray tracing', 'Трассировка лучей'],
-    hint: ['Auto uses the RT cores of RTX and RX cards and the software path on GTX. Light is the fastest on GTX.', 'Авто берёт RT-ядра на RTX и RX, а на GTX считает программно. На GTX быстрее всего «Лёгкая».'],
+    hint: ['Auto uses the RT cores of RTX and RX cards. On a GTX it turns ray tracing off.', 'Авто берёт RT-ядра на RTX и RX, а на GTX выключает трассировку.'],
   },
   { key: 'interiorLight', control: 'toggle', text: ['Interior light', 'Свет в помещениях'], hint: ['Fills rooms with light when rays are not traced by the card.', 'Подсвечивает комнаты, когда лучи считает не видеокарта.'] },
   { key: 'keepSmall', control: 'toggle', text: ['Protect people and small objects', 'Беречь людей и мелочи'], hint: ['A small streaming budget then cuts large objects only, so faces stay detailed.', 'Если памяти мало, урезаются только крупные объекты, и лица остаются чёткими.'] },
@@ -35,7 +36,7 @@ const sections: [en: string, russian: string, keys: (keyof LaunchOptions)[]][] =
   ['Launcher', 'Лаунчер', ['backupSaves', 'autoMinimize']],
 ]
 
-const rayTracing = (): Option[] => [
+const rayTracing = (gtx: boolean): Option[] => gtx ? gtxRays() : [
   ['auto', tr('Auto', 'Авто')],
   ['safe', tr('GTX · no hardware RT', 'GTX · без аппаратного RT')],
   ['hardware', tr('Hardware', 'Аппаратная')],
@@ -44,10 +45,10 @@ const rayTracing = (): Option[] => [
 ]
 
 function Control({ field, label }: { field: Field; label: string }) {
-  const { config, setLaunch, playing } = useApp()
-  const value = config.launch[field.key]
+  const { config, setLaunch, playing, softwareRt } = useApp()
+  const value = field.key === 'rayTracing' ? shownRays(config.launch.rayTracing, softwareRt) : config.launch[field.key]
   const set = (next: unknown) => setLaunch({ [field.key]: next })
-  const choices: Option[] = field.key === 'rayTracing' ? rayTracing() : (field.choices ?? []).map(([id, text]) => [id, t(text)])
+  const choices: Option[] = field.key === 'rayTracing' ? rayTracing(softwareRt) : (field.choices ?? []).map(([id, text]) => [id, t(text)])
   const common = { label, disabled: playing }
   switch (field.control) {
     case 'toggle':

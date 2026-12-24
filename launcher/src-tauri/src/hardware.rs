@@ -23,8 +23,20 @@ impl Hardware {
         self.is_nvidia() && !self.gpu_has("rtx")
     }
 
+    pub fn is_rtx(&self) -> bool {
+        self.is_nvidia() && self.gpu_has("rtx")
+    }
+
     fn gpu_has(&self, name: &str) -> bool {
         self.gpu.as_ref().is_some_and(|gpu| gpu.to_ascii_lowercase().contains(name))
+    }
+}
+
+#[cfg(test)]
+impl Hardware {
+    /// A PC with this card, for what depends on the card.
+    pub fn with_card(gpu: &str, gb: usize) -> Self {
+        Self { gpu: Some(gpu.into()), vram_bytes: Some(gb << 30), logical_cores: 12, os: "Windows".into() }
     }
 }
 

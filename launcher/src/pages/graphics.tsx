@@ -103,7 +103,7 @@ const NAMES: Record<Tab, [string, string]> = {
 }
 
 function Graphics({ tab }: { tab: Tab }) {
-  const { boot, values, setValues, playing } = useApp()
+  const { boot, values, setValues, playing, nvidia, softwareRt } = useApp()
   const [query, setQuery] = useState('')
   const [onlyChanged, setOnlyChanged] = useState(false)
   const [resetting, setResetting] = useState(false)
@@ -171,9 +171,9 @@ function Graphics({ tab }: { tab: Tab }) {
         open={resetting}
         onClose={() => setResetting(false)}
         title={tr('Reset graphics?', 'Сбросить графику?')}
-        hint={tr('Back to the settings TENSOR starts with: a good picture, our upscaler (Balanced) and our frame generator (2x). What you set yourself is lost.', 'Вернутся настройки, с которых TENSOR начинает: хорошая графика, наш апскейлер («Баланс») и наш генератор кадров (2x). Свои настройки пропадут.')}
+        hint={tr('Back to the settings TENSOR starts with: 1080p, our upscaler (Balanced) and our frame generator (6x). What you set yourself is lost.', 'Вернутся настройки, с которых TENSOR начинает: 1080p, наш апскейлер («Баланс») и наш генератор кадров (6x). Свои настройки пропадут.')}
         action={tr('Reset', 'Сбросить')}
-        onConfirm={() => void setValues(startingValues(boot.definitions))}
+        onConfirm={() => void setValues(startingValues(boot.definitions, nvidia && !softwareRt))}
       />
     </Page>
   )

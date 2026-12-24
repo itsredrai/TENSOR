@@ -99,10 +99,18 @@ fn parse_reg_value(text: &str, name: &str) -> Option<String> {
 
 /// Lower-case image names of the running processes.
 fn processes() -> Vec<String> {
+    programs().into_iter().map(|(name, _)| name).collect()
+}
+
+/// The same with their process ids. None at all: Windows did not tell.
+pub fn programs() -> Vec<(String, u32)> {
     run("tasklist.exe", &["/FO", "CSV", "/NH"])
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next().map(str::to_ascii_lowercase))
+        .filter_map(|l| {
+            let mut fields = l.trim().strip_prefix('"')?.split("\",\"");
+            Some((fields.next()?.to_ascii_lowercase(), fields.next()?.parse().ok()?))
+        })
         .collect()
 }
 
@@ -370,7 +378,7 @@ fn check_gpu(facts: &Facts) -> Check {
             Status::Warn,
             format!("{vram}. AMD cards need the AMD build of the engine."),
         ),
-        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. AURA is tuned and tested on NVIDIA only.")),
+        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. TENSOR is tuned and tested on NVIDIA only.")),
     }
 }
 
@@ -391,14 +399,28 @@ fn check_driver(facts: &Facts) -> Option<Check> {
     })
 }
 
+/// Said where a card that fills up plays without the guard: what the player set stays until they press the button.
+fn check_vram_guard(facts: &Facts, on: bool) -> Option<Check> {
+    (facts.vram_gb > 0.0 && facts.vram_gb < 7.0 && !on).then(|| {
+        Check::new(
+            "vramguard",
+            "Save video memory is off",
+            Status::Warn,
+            "After some minutes of play the card's memory is full, and the game starts to stutter. Turn this on. If that is not enough, take the profile Most FPS.",
+        )
+        .fix("Turn on", false, false)
+    })
+}
+
 fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     let (want_console, want_texture) = recommended_preset(facts.vram_gb)?;
     let title = "Settings for your VRAM";
-    let ok = console == want_console && (want_texture == "default" || texture == want_texture);
+    // (One level down is what the launcher starts with.)
+    let ok = console == want_console && (want_texture == "default" || [want_texture, "1 level down"].contains(&texture));
     let wanted = if want_texture == "default" {
         "Series S".to_owned()
     } else {
-        "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
+        "Series S and Texture Detail −1 or −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
     };
     Some(if ok {
         Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
@@ -415,7 +437,7 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     let title = "NVIDIA shader cache profile";
     let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
     Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for aura.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for tensor.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
@@ -474,7 +496,6 @@ fn gpu_preference(field: &str) -> Option<&str> {
 }
 
 // The same REG_SZ can contain other graphics settings for this executable.
-#[cfg(any(windows, test))]
 fn high_performance_value(current: &str) -> String {
     let mut value = String::from("GpuPreference=2;");
     for field in current.split(';') {
@@ -486,12 +507,24 @@ fn high_performance_value(current: &str) -> String {
     value
 }
 
-#[cfg(windows)]
 fn set_gpu_pref_high(exe: &Path) -> Result<()> {
+    write_gpu_pref(exe, &high_performance_value(&gpu_pref_value(exe)?))
+}
+
+/// The engine has a new name, `new`: what the player had Windows do with it as `old` goes on.
+pub fn keep_gpu_pref(old: &Path, new: &Path) -> Result<()> {
+    let value = gpu_pref_value(old)?;
+    if !value.is_empty() && gpu_pref_value(new)?.is_empty() {
+        write_gpu_pref(new, &value)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_gpu_pref(exe: &Path, value: &str) -> Result<()> {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
     use windows::core::HSTRING;
 
-    let value = high_performance_value(&gpu_pref_value(exe)?);
     let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
     let size = u32::try_from(std::mem::size_of_val(data.as_slice()))?;
     // SAFETY: names and REG_SZ are NUL-terminated, and size includes the terminator.
@@ -510,7 +543,7 @@ fn set_gpu_pref_high(exe: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn set_gpu_pref_high(_exe: &Path) -> Result<()> {
+fn write_gpu_pref(_exe: &Path, _value: &str) -> Result<()> {
     bail!("GPU preferences are a Windows setting.")
 }
 
@@ -522,7 +555,7 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
 }
 
 fn gpu_pref_check(value: Option<&str>) -> Check {
-    let title = "GPU used by aura.exe";
+    let title = "GPU used by tensor.exe";
     let Some(value) = value else {
         return Check::new("gpupref", title, Status::Info, "Could not be checked.");
     };
@@ -687,15 +720,16 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     audit
 }
 
+/// Also why the game does not start.
+pub const NO_SHADERS: &str = "Missing shader-replace folder next to tensor.exe. Extract the whole TENSOR archive into one folder: \"TENSOR Engine\" belongs beside the launcher.";
+const NO_SHADERS_CHOSEN: &str = "The shader folder you chose has no TENSOR shader files. Reset it: Launcher > Folders > Replacement shaders.";
+
 fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let title = "Shader replacements";
+    // One the player chose is not the launcher's to clean or to put anew.
+    let ours = config.paths.shader_replace.as_os_str().is_empty();
     let Some(dir) = resolve_shader_replace_dir(config, root) else {
-        return Check::new(
-            "shaders",
-            title,
-            Status::Bad,
-            "Missing shader-replace folder next to aura.exe. Extract the full AURA release zip archive (including shader-replace) into one folder.",
-        );
+        return Check::new("shaders", title, Status::Bad, if ours { NO_SHADERS } else { NO_SHADERS_CHOSEN });
     };
     let audit = audit_shader_replace(&dir);
     if !audit.foreign_files.is_empty() {
@@ -711,7 +745,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             )
         } else {
             format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only AURA's shipped shaders remain."
+                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only TENSOR's shipped shaders remain."
             )
         };
         let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
@@ -719,21 +753,26 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         } else {
             Status::Warn
         };
-        return Check::new("shaders", title, status, detail).fix("Remove foreign shaders", false, false);
+        let check = Check::new("shaders", title, status, detail);
+        return if ours { check.fix("Remove foreign shaders", false, false) } else { check };
     }
     if audit.vodka_files == 0 && !audit.is_source_tree {
         return Check::new(
             "shaders",
             title,
             Status::Bad,
-            "The shader-replace folder has no AURA shader files. Re-extract shader-replace from AURA release zip.",
+            if ours {
+                "The shader-replace folder has no TENSOR shader files. Delete it and press Play: the launcher puts it there anew."
+            } else {
+                NO_SHADERS_CHOSEN
+            },
         );
     }
     Check::new(
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} AURA shader files, no foreign shader packs).", audit.vodka_files),
+        format!("Clean ({} TENSOR shader files, no foreign shader packs).", audit.vodka_files),
     )
 }
 
@@ -764,7 +803,7 @@ fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for AURA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for TENSOR (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -772,7 +811,7 @@ fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (AURA reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (TENSOR reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -834,6 +873,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
+    checks.extend(check_vram_guard(&facts, config.launch.vram_guard));
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
     checks.extend(check_gpu_preference(&facts, exe));
@@ -872,9 +912,9 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
         }
         "gpupref" => {
             set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
-            Ok("aura.exe now runs on the High performance GPU.".into())
+            Ok("tensor.exe now runs on the High performance GPU.".into())
         }
-        "shaders" => {
+        "shaders" if config.paths.shader_replace.as_os_str().is_empty() => {
             let dir = resolve_shader_replace_dir(config, root)
                 .context("Could not find the shader-replace folder to clean.")?;
             let audit = audit_shader_replace(&dir);
@@ -1059,7 +1099,7 @@ fn engine_among(processes: &[String]) -> Result<bool> {
         !processes.is_empty(),
         "Windows did not say which programs are running, so the saves were not touched. Try again."
     );
-    Ok(processes.iter().any(|name| ["aura.exe", "vodka.exe", "larp.exe"].contains(&name.as_str())))
+    Ok(processes.iter().any(|name| ["tensor.exe", "aura.exe", "vodka.exe", "larp.exe"].contains(&name.as_str())))
 }
 
 fn collect_sources(current: &Path, candidates: Vec<(PathBuf, String)>) -> Vec<SaveSource> {
@@ -1090,7 +1130,10 @@ mod tests {
     #[test]
     fn no_list_of_programs_does_not_mean_the_game_is_closed() {
         let list = |names: [&str; 2]| names.map(str::to_owned);
-        assert!(engine_among(&list(["tasklist.exe", "larp.exe"])).unwrap());
+        for engine in ["tensor.exe", "aura.exe", "larp.exe"] {
+            assert!(engine_among(&list(["tasklist.exe", engine])).unwrap());
+        }
+        assert!(!engine_among(&list(["tasklist.exe", "tensor launcher.exe"])).unwrap());
         assert!(!engine_among(&list(["tasklist.exe", "larp.exe.bak"])).unwrap());
         assert!(engine_among(&[]).is_err());
     }
@@ -1168,11 +1211,24 @@ mod tests {
     }
 
     #[test]
+    fn a_small_card_without_the_guard_is_told() {
+        let check = |vram_gb: f64, on: bool| check_vram_guard(&Facts { vram_gb, ..Facts::default() }, on);
+        for gb in [3.9, 5.8] {
+            assert!(check(gb, false).is_some_and(|c| c.id == "vramguard" && c.fix.is_some()) && check(gb, true).is_none());
+        }
+        assert!(check(0.0, false).is_none() && check(8.0, false).is_none());
+    }
+
+    #[test]
     fn presets_follow_vram() {
         assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);
+        let small = Facts { vram_gb: 3.9, ..Facts::default() };
+        for (texture, status) in [("default", Status::Warn), ("1 level down", Status::Ok), ("2 levels down", Status::Ok)] {
+            assert_eq!(check_preset(&small, "series-s", texture).unwrap().status, status, "{texture}");
+        }
         assert_eq!(recommended_preset(0.0), None);
     }
 
@@ -1329,7 +1385,6 @@ mod tests {
         }
 
         let mut cfg = Config::default();
-        cfg.paths.shader_replace = dir.clone();
         let clean = check_shader_replace(&cfg, temp.path());
         assert_eq!(clean.status, Status::Ok);
         assert!(clean.fix.is_none());
@@ -1352,5 +1407,24 @@ mod tests {
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+
+        // A folder of the player's own is told of and left alone.
+        fs::write(dir.join(".shader-pack-version"), b"1").unwrap();
+        cfg.paths.shader_replace = dir.clone();
+        let theirs = check_shader_replace(&cfg, temp.path());
+        assert_eq!((theirs.status, theirs.fix), (Status::Bad, None));
+        assert!(apply("shaders", &cfg, temp.path()).is_err() && dir.join(".shader-pack-version").exists());
+        for (at, there) in [("empty", true), ("gone", false)] {
+            cfg.paths.shader_replace = temp.path().join(at);
+            if there {
+                fs::create_dir(&cfg.paths.shader_replace).unwrap();
+            }
+            assert_eq!(check_shader_replace(&cfg, temp.path()).detail, NO_SHADERS_CHOSEN);
+        }
+        // Ours is put there anew.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        cfg.paths.shader_replace = PathBuf::new();
+        assert!(check_shader_replace(&cfg, temp.path()).detail.contains("Delete it and press Play"));
     }
 }
