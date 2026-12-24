@@ -73,6 +73,7 @@ pub mod xess;
 pub mod xefg;
 mod fsrfg;
 mod lightfg;
+mod lightover;
 mod lightshow;
 pub mod capture;
 pub mod console;

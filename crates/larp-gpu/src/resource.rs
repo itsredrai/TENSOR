@@ -730,6 +730,32 @@ pub(crate) fn idle_depths() {
     );
 }
 
+/// TENSOR: the depth textures and colour twins no list uses for now ([`idle_depths`], [`twins_line`]), each held, and
+/// their bytes: what `crate::room` lets go of ahead of the streamed textures. (The system moves nothing of less than some
+/// 3 MB off the card, whatever its priority, and one of these takes 1 MB on average: ten minutes in the town left 278 MB
+/// of them, while 140 MB that every frame reads lay outside a card of 4 GB.)
+pub(crate) fn idle_maps() -> (Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>>, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    use windows::core::Interface;
+    // (The locks are held only while they are looked up, as in [`twins_line`].)
+    let depths: Vec<std::sync::Arc<HostTexture>> =
+        DEPTHS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+    let twins: Vec<std::sync::Arc<Twin>> =
+        TWINS_MADE.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+    let idle_depths = depths.iter().filter(|d| d.idle.load(Relaxed)).map(|d| &**d);
+    let idle_twins =
+        twins.iter().filter(|t| t.idle.load(Relaxed)).flat_map(|t| std::iter::once(&*t.colour).chain(t.plane.as_deref()));
+    let (mut maps, mut bytes) = (Vec::new(), 0);
+    for map in idle_depths.chain(idle_twins) {
+        if let Ok(pageable) = map.texture.cast::<ID3D12Pageable>() {
+            maps.push(Some(pageable));
+            bytes += map.bytes;
+        }
+    }
+    (maps, bytes)
+}
+
 /// TENSOR: with the frame-rate line (`crate::host`): the twins nothing used
 /// for [`TWIN_IDLE`] frames go to the front of what may leave the card's
 /// memory, and a line says how many twins there are and what the ones not

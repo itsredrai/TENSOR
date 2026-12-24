@@ -677,6 +677,13 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // TENSOR: what asked for the card and lies in the PC's memory, by priority, and how often room was made.
         outside_mb = %{ let [low, normal, high] = crate::room::seen().0; format!("{low}/{normal}/{high}") },
         rooms = crate::room::seen().1,
+        // TENSOR: of the low class above what no frame reads; and the PC's free memory and what it can still hand out.
+        idle_outside_mb = crate::room::idle_seen(),
+        pc_free_mb = %format!(
+            "{}/{}",
+            mb(crate::host::available_physical_ram().unwrap_or(0)),
+            mb(crate::host::available_commit_headroom().unwrap_or(0))
+        ),
         // TENSOR: the textures the title's objects hold (the alias pool's members each at full size). The pool
         // `Textures` up and this not: slots hold textures the title released (`crate::poolheap` `own_gone`).
         texture_objects_mb = mb(crate::resource::HOST_TEXTURES[1].load(Relaxed)),

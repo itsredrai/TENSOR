@@ -74,7 +74,7 @@ pub(crate) struct DispatchUpscale {
     pre_exposure: f32,
     pub(crate) reset: u8,
     pub(crate) planes: [f32; 2],
-    fov: f32,
+    pub(crate) fov: f32,
     meters: f32,
     flags: u32,
 }

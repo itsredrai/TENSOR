@@ -477,12 +477,25 @@ fn env_floor(set: Option<&str>) -> f32 {
 /// white veil), and the most of the title's own light as a multiple of the estimate: not above it,
 /// as the title leaves the sky's light on figures only, and one close to the eye is most of its own
 /// surroundings, so the estimate rises with it until it glows.
-/// Without a grid (`voxel_grid = off`, or the first seconds) the floor holds everywhere, and under
-/// `LARP_SOFT_RT`, where the neutral gather leaves the sky's light on figures alone, so does the bound.
-fn by_place(outdoors: Option<f32>, floor: f32, sky: f32, most: f32, soft_rt: bool) -> (f32, f32, f32, f32, f32) {
-    let Some(out) = outdoors else { return (0.0, floor, 1.0, 1.0, if soft_rt { 1.0 } else { most }) };
+/// Without a grid (`voxel_grid = off`, or the first seconds) the floor holds everywhere, and where the
+/// title's light is `held` ([`held`]) so does the bound.
+fn by_place(outdoors: Option<f32>, floor: f32, sky: f32, most: f32, held: bool) -> (f32, f32, f32, f32, f32) {
+    let Some(out) = outdoors else { return (0.0, floor, 1.0, 1.0, if held { 1.0 } else { most }) };
     (sky * out, floor * (1.0 - 0.5 * out), 0.25 + 0.75 * out, 0.5 + 0.5 * out, 1.0)
 }
+
+/// TENSOR: whether the title's own light is held to the estimate where there is no grid. Under `LARP_SOFT_RT`
+/// the neutral gather leaves the sky's light on figures alone. Without it (the launcher's mode "light") a card
+/// below ray-tracing tier 1.1 refuses the program that traces the screen probes and the one that gathers what
+/// they hit, so the title's resolve works on what other passes left in that memory: after the title's map the
+/// whole picture of a room was white, frame after frame. With rays (`rays`) the light is the title's own, and
+/// the band's bounds stay ([`rt_band`]).
+fn held(soft_rt: bool, capped: bool, rays: bool) -> bool {
+    soft_rt || capped && !rays
+}
+
+/// TENSOR: `capped` of [`held`]. `LARP_AMBIENT_CAP_TITLE=0`: up to four times the estimate without `LARP_SOFT_RT`.
+static CAP_TITLE: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_CAP_TITLE", true);
 
 /// The share of the outdoors' light that the shade of a street gets (`LARP_AMBIENT_SKY`; unset: 0.8).
 /// Under an open sky the light of the sky alone is about what sunlit ground sends back.
@@ -548,7 +561,8 @@ Texture2D<float> depth : register(t0);
 // each of the 25 places of a cell the keep reads (once > 0: x share, y valid;
 // once < 0: rgb indirect light added by raise, w valid).
 #define SHARES (2 * CELLS + 1)
-// Then the light of what was far away when something was: the outdoors' as last seen.
+// Then the light of what was far away when something was: the outdoors' as last seen. Its last word is how bright
+// that is without what is far brighter than the rest there (`mean`).
 #define OUTDOORS (SHARES + 25 * CELLS)
 // Then, for the gather, two float4 a block of 4 x 4 cells and two a block of 2 x 2: the middle of their
 // weights and the weights' sum; their light times weight, and how far from the middle a cell is, squared.
@@ -559,6 +573,8 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 #define POINTS_READY (160 * 90 * 3)
+// So many times as bright as the far of the picture, and where that is dark no less than 1.
+float far_times(float times) { return max(1.0, times * cells[OUTDOORS].a); }
 void grid() {
     float4 made = points[POINTS_READY];
     if (made.x > 0.0) { PX = uint(made.y); PY = uint(made.z); }
@@ -622,21 +638,28 @@ void keep(uint3 at : SV_DispatchThreadID) {
 // is 0 there) from following every element of the shared array; 1 s and not 5, the same bits and time on the card.
 groupshared float3 sent_all[CELLS];
 groupshared uint far_all[32 * 3];
+groupshared float held_all[32];
 [RootSignature(RS)]
 [numthreads(32, 1, 1)]
 void mean(uint lane : SV_GroupIndex) {
     uint3 mine = 0;
+    // What is far away and far brighter than the rest there (a boat the title highlights, 60 m off) counts for
+    // three times the rest at most in the mean that the bound in `raise` follows, or the bound would rise with it.
+    // The outdoors' light has all of it: the sky around a low sun and the glints on the sea belong there.
+    float held = 0, most_far = cells[OUTDOORS].a > 0.0 ? far_times(3.0) : 1e30;
     [fastopt] for (uint row = 0; row < CELLS / 32; row += 8) {
         [unroll] for (uint r = 0; r < 8; r++) {
             uint i = (row + r) * 32 + lane;
             float3 c = cells[i].rgb;
             sent_all[i] = c;
             bool far = cells[CELLS + 1 + i].z > 40.0 && any(c > 0.0);
+            held += far ? min(dot(c, LUMA), most_far) : 0.0;
             uint bit = far ? 1u << ((row + r) & 31) : 0;
             mine |= (row + r) >> 5 == uint3(0, 1, 2) ? bit.xxx : uint3(0, 0, 0);
         }
     }
     far_all[lane * 3] = mine.x; far_all[lane * 3 + 1] = mine.y; far_all[lane * 3 + 2] = mine.z;
+    held_all[lane] = held;
     GroupMemoryBarrierWithGroupSync();
     if (lane != 0) return;
     float3 sum = 0, distant = 0;
@@ -658,7 +681,10 @@ void mean(uint lane : SV_GroupIndex) {
     // Facing a wall there is none: what was seen last stays.
     if (n >= CELLS / 50) {
         float4 before = cells[OUTDOORS];
-        cells[OUTDOORS] = float4(before.a > 0.0 ? lerp(before.rgb, distant / n, follow) : distant / n, 1.0);
+        held = 0;
+        [unroll] for (uint other = 0; other < 32; other++) held += held_all[other];
+        float4 seen_now = float4(distant / n, max(held / n, 1e-6));
+        cells[OUTDOORS] = before.a > 0.0 ? lerp(before, seen_now, follow) : seen_now;
     }
 }
 #endif
@@ -1031,6 +1057,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     // What is off screen still lights: the sky in a street's shade, a little in a dark room.
     found = max(found, max(cells[OUTDOORS].rgb * sky_share, lowest) * open);
+    // Nothing hides a surface from itself here, so one close to the eye or large is most of its own surroundings.
+    // One that sends out more than it gets (the title adds an entity's highlight in proportion to the light on it)
+    // lit itself more with every frame, and what is around it too, up to white (`LARP_AMBIENT_BOUND`).
+    if (chroma_scrub & 4) found *= min(1.0, far_times(2.0) / max(dot(found, LUMA), 1e-6));
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
@@ -1126,6 +1156,11 @@ fn coarse(rows: u32) -> bool {
 /// TENSOR: whether the points are gathered over the tree of the cells (`gather_tree` in [`SOURCE`]) and not
 /// over each of them. `LARP_AMBIENT_TREE=0`: over each, the light to the last bit as before.
 static OVER_TREE: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_TREE", true);
+
+/// TENSOR: whether the estimate is bounded by the light of the far of the picture (`far_times` in [`SOURCE`]), so that
+/// a thing the title highlights does not light itself up to white. `LARP_AMBIENT_BOUND=0`: the light to the last bit as
+/// without it.
+static BOUNDED: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_BOUND", true);
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -1657,15 +1692,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    let (sky_share, lowest, of_air, of_alpha, most) =
-        by_place(crate::rtproxy::outdoors(), floor(), sky(), most, larp_shader::soft_rt());
+    let held = held(larp_shader::soft_rt(), CAP_TITLE.on(), crate::rt::rays_found());
+    let (sky_share, lowest, of_air, of_alpha, most) = by_place(crate::rtproxy::outdoors(), floor(), sky(), most, held);
     words[MOST] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() * of_alpha } else { air() * of_air }.to_bits();
     words[SKY_SHARE] = sky_share.to_bits();
     words[LOWEST] = lowest.to_bits();
     words[11] = once_word(once()).to_bits();
     let coarse = coarse(views.depth_size[1]);
-    words[12] = u32::from(chroma_scrub()) | u32::from(coarse) << 1;
+    words[12] = u32::from(chroma_scrub()) | u32::from(coarse) << 1 | u32::from(BOUNDED.on()) << 2;
     let [across, down] = if coarse { [80 / 16, 46 / 2] } else { [160 / 16, 90 / 2] };
     let [place, gather] = if OVER_TREE.on() { pass.tree.each_ref() } else { [&pass.place, &pass.gather] };
     words[LEAST] = least.to_bits();
@@ -1909,9 +1944,51 @@ mod tests {
         assert!(settled(most) < 0.1, "{}", settled(most));
     }
 
+    /// A boat that the title highlights, `over` times as bright as the light on it and a fifth of the far of the picture:
+    /// it gets what the bound lets it have. Counted whole in the mean the bound follows, it raises its own bound until it
+    /// sends out all that a cell can hold (20).
+    #[test]
+    fn a_highlight_far_away_does_not_raise_its_own_bound() {
+        assert!(SOURCE.contains("far_times(2.0) / max(dot(found") && SOURCE.contains("? far_times(3.0) : 1e30"));
+        let settled = |over: f32, counted_whole: bool| {
+            let (sky, mut far) = (0.3f32, 0.3f32);
+            for _ in 0..2000 {
+                let sent = (over * (2.0 * far).max(1.0)).min(20.0);
+                let counted = if counted_whole { sent } else { sent.min((3.0 * far).max(1.0)) };
+                far += (0.8 * sky + 0.2 * counted - far) * 0.04;
+            }
+            far
+        };
+        assert!(settled(10.0, true) > 4.0, "{}", settled(10.0, true));
+        assert!(settled(10.0, false) < 0.7, "{}", settled(10.0, false));
+    }
+
+    /// A room by its lamps' light, and in the title's image what the map left there (20 everywhere): let through up to
+    /// `most` times the estimate, at 4 it feeds itself (0.8 * 4 * the walls' 0.5 is over 1) until the room is as bright
+    /// as that memory.
+    #[test]
+    fn what_other_memory_left_does_not_light_a_room() {
+        let settled = |most: f32| {
+            let (left, lamps, mut light) = (20.0f32, 0.05f32, 0.05f32);
+            for _ in 0..200 {
+                let found = 0.8 * 0.5 * (lamps + light);
+                light = left.min(found * most).max(found);
+            }
+            light
+        };
+        assert_eq!(settled(4.0), 20.0);
+        let (_, _, _, _, most) = by_place(None, 0.03, 0.8, 4.0, held(false, true, false));
+        assert!(settled(most) < 0.05, "{}", settled(most));
+    }
+
     #[test]
     fn rooms_get_the_floor_and_streets_the_sky() {
         assert_eq!(by_place(None, 0.03, 0.8, 4.0, true), (0.0, 0.03, 1.0, 1.0, 1.0));
+        // Without a grid the title's light is held with `LARP_SOFT_RT` and without it. (Without it 4 times the estimate
+        // were let through, for the sky's light outdoors; but there the probes' programs do not run at all on a card that
+        // needs the stand-in, and what was let through was other memory.) Not so with rays, and not with the switch off.
+        assert!(held(true, true, false) && held(true, false, false) && held(false, true, false));
+        assert!(!held(false, false, false) && !held(false, true, true));
         assert_eq!(by_place(None, 0.03, 0.8, 4.0, false), (0.0, 0.03, 1.0, 1.0, 4.0));
         // No sky's light in a room: a roof keeps it out.
         assert_eq!(by_place(Some(0.0), 0.03, 0.8, 4.0, true), (0.0, 0.03, 0.25, 0.5, 1.0));

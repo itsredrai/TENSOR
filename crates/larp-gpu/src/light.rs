@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS, around, record_textures};
+use crate::dlssfg::View;
 use crate::ffx;
 use crate::fsr::DispatchUpscale;
 use crate::object::This;
@@ -49,11 +50,15 @@ struct Given {
     usual: f32,
     grain: f32,
     per_metre: f32,
-    spare: [f32; 3],
+    /// Whether the way of the camera is known.
+    camera: u32,
+    spare: [f32; 2],
+    /// [`View::picture_to_picture_of`], from this frame to the one before.
+    to_was: [[f32; 4]; 4],
 }
 
 const CONSTANTS: u32 = (size_of::<Given>() / 4) as u32;
-const _: () = assert!(CONSTANTS == 28);
+const _: () = assert!(CONSTANTS == 44);
 
 /// How fast a sample's word fades with its distance from the pixel, for each pixel shown: `exp(-2.29 d^2)`, the fit of a
 /// Blackman-Harris window that temporal filters commonly use, as a power of two.
@@ -73,6 +78,7 @@ fn given(
     shown_textures: [u32; 2],
     sharpness: f32,
     frame: u64,
+    to_was: Option<[[f32; 4]; 4]>,
 ) -> Given {
     let (drawn, shown) = (title.render, title.upscale);
     let ratio = |a: u32, b: u32| a as f32 / b.max(1) as f32;
@@ -96,7 +102,9 @@ fn given(
         // (The golden ratio's steps: the numbers of near frames lie far apart.)
         grain: (frame as f64 * 0.618_033_988_75).fract() as f32,
         per_metre: 1.0 / near_plane(title.planes),
-        spare: [0.0; 3],
+        camera: u32::from(to_was.is_some()),
+        spare: [0.0; 2],
+        to_was: to_was.unwrap_or_default(),
     }
 }
 
@@ -425,8 +433,18 @@ struct Past {
     textures: Option<Arc<Textures>>,
     /// Which of the pairs the next frame writes.
     turn: usize,
-    /// The jitter and the sizes of the frame before; none: nothing is known of one.
-    was: Option<([f32; 2], [u32; 2], [u32; 2])>,
+    /// The frame before; none: nothing is known of one.
+    was: Option<Before>,
+}
+
+/// What is kept of a frame for the next one.
+#[derive(Clone, Copy)]
+struct Before {
+    jitter: [f32; 2],
+    drawn: [u32; 2],
+    shown: [u32; 2],
+    /// The title's camera, if it is known.
+    view: Option<View>,
 }
 
 /// The layer's side of a context the title made.
@@ -537,13 +555,15 @@ pub(crate) fn dispatch(ctx: &Context, title: &DispatchUpscale, flags: u32, title
             };
             let now = past.turn;
             past.turn = 1 - now;
-            let known = past.was.replace((title.jitter, title.render, title.upscale));
+            let view = crate::dlssfg::camera_now().and_then(|camera| View::new(&camera, title.planes, title.fov, ctx.inverted));
+            let known = past.was.replace(Before { jitter: title.jitter, drawn: title.render, shown: title.upscale, view });
             drop(past);
-            let known = known.filter(|was| title.reset == 0 && was.1 == title.render && was.2 == title.upscale);
-            let jitter_was = known.map_or(title.jitter, |was| was.0);
+            let known = known.filter(|was| title.reset == 0 && was.drawn == title.render && was.shown == title.upscale);
+            let jitter_was = known.map_or(title.jitter, |was| was.jitter);
+            let to_was = view.zip(known.and_then(|was| was.view)).map(|(now, was)| now.picture_to_picture_of(&was));
             let frame = u64::from(programs.next.fetch_add(1, Relaxed));
-            let given =
-                given(title, jitter_was, known.is_none(), textures.drawn, textures.shown, crate::sharpen::strength(), frame);
+            let sharpness = crate::sharpen::strength();
+            let given = given(title, jitter_was, known.is_none(), textures.drawn, textures.shown, sharpness, frame, to_was);
             let slot = frame as u32 % RING * 2 * TABLE;
             let at = |place: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: programs.cpu + ((slot + place) * programs.step) as usize };
             let read = |place: u32, texture: Option<&ID3D12Resource>, or: DXGI_FORMAT| {
@@ -685,7 +705,7 @@ mod tests {
 
     #[test]
     fn the_constants_follow_the_sizes_and_the_frame_before() {
-        let now = given(&asked([960, 544], [0.25, -0.5]), [0.125, 0.0], false, [960, 544], [1920, 1080], 0.3, 7);
+        let now = given(&asked([960, 544], [0.25, -0.5]), [0.125, 0.0], false, [960, 544], [1920, 1080], 0.3, 7, None);
         assert_eq!((now.drawn, now.shown, now.fresh), ([960, 544], [1920, 1080], 0));
         assert_eq!((now.jitter, now.jitter_was), ([0.25, -0.5], [0.125, 0.0]));
         assert_eq!((now.to_drawn[0], now.to_shown[0]), (0.5, 2.0));
@@ -699,6 +719,15 @@ mod tests {
         // Of four pixels shown to one drawn each is told a third of a sample a frame.
         assert!((0.33..0.36).contains(&now.usual), "{}", now.usual);
         assert!((0.0..1.0).contains(&now.grain));
+        assert_eq!((now.camera, now.to_was), (0, [[0.0; 4]; 4]));
+    }
+
+    #[test]
+    fn the_way_of_the_camera_is_told_where_it_is_known() {
+        let way = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.25, 0.0, 1.0, 0.0], [0.0, 0.5, 0.0, 1.0]];
+        let title = asked([960, 544], [0.0; 2]);
+        let now = given(&title, [0.0; 2], false, [960, 544], [1920, 1080], 0.3, 7, Some(way));
+        assert_eq!((now.camera, now.to_was), (1, way));
     }
 
     #[test]

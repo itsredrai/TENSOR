@@ -25,6 +25,12 @@
 #ifndef HIDDEN_METRES
 #define HIDDEN_METRES 0.5       // what a frame may bring something nearer by without that
 #endif
+#ifndef STANDS
+#define STANDS 0.5              // it stands still: the title's vector is the camera's way but for so many drawn pixels,
+#endif
+#ifndef STANDS_FAST
+#define STANDS_FAST 0.04        // and this share of the vector more
+#endif
 #ifndef BORROWED_FROM
 #define BORROWED_FROM 2.0       // a pixel at an edge went so many shown pixels otherwise than what is in it: its past is another's
 #endif
@@ -148,7 +154,9 @@ cbuffer Given : register(b0) {
     float g_usual;          // a frame's word of a pixel on the average
     float g_grain;          // 0 to 1, another each frame
     float g_per_metre;      // the title's depth times this is one over the distance in metres
-    float3 g_spare;
+    uint g_camera;          // the way of the camera is known:
+    float2 g_spare;
+    row_major float4x4 g_to_was; // a place in this picture and one over its metres, (u, v, 1, 1 / m), to that of the frame before, times w
 };
 
 #if PASS != 0
@@ -298,8 +306,22 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Hidden in the frame before: even the farthest of the four samples there was well before it.
         float4 d = t_depth_was.GatherRed(s_near, was);
         float4 there = abs(d);
-        float ratio = min(min(there.x, there.y), min(there.z, there.w)) / max(nearest, 1e-9);
-        hold = 1.0 - saturate((ratio - HIDDEN_FROM - HIDDEN_METRES * g_per_metre * nearest) * HIDDEN_FAST);
+        float then = nearest;
+        float play = HIDDEN_METRES * g_per_metre * nearest;
+        // What stands still in the world was as near as the camera's way tells, and may have come no nearer by itself: the
+        // road behind a car's bumper is but a little farther away than that is.
+        [branch]
+        if (g_camera != 0) {
+            float2 here = (float2(from) + 0.5 - g_jitter) / float2(g_drawn);
+            float4 to = mul(float4(here, 1.0, nearest * g_per_metre), g_to_was);
+            float2 other = (to.xy / to.z - here) * float2(g_drawn) - moved;
+            if (to.z > 0.0 && dot(other, other) < STANDS * STANDS * (1.0 + dot(moved, moved) * STANDS_FAST * STANDS_FAST)) {
+                then = to.w / (to.z * g_per_metre);
+                play = 0.0;
+            }
+        }
+        float ratio = min(min(there.x, there.y), min(there.z, there.w)) / max(then, 1e-9);
+        hold = 1.0 - saturate((ratio - HIDDEN_FROM - play) * HIDDEN_FAST);
         // Or taken along by an edge that is gone by now: what was gathered there is the edge's.
         hold = !borrowed && any(d < 0.0) ? 0.0 : hold;
         hold *= 1.0 - min(saturate(t_reactive[at] * REACTIVE), REACTIVE_MOST);

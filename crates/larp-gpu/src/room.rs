@@ -45,6 +45,10 @@ use crate::live::Live;
 static ON: Live = Live::new("LARP_CARD_ROOM", true);
 /// For the bench: room is made once each time this is turned on.
 static NOW: Live = Live::new("LARP_CARD_ROOM_NOW", false);
+/// Whether room for what lies outside is taken from the shadow maps no list uses, too, ahead of all else
+/// (`crate::resource` `idle_maps`), and how much of it at most. Off: what it brings in the game is not measured.
+static MAPS: Live = Live::new("LARP_CARD_ROOM_MAPS", false);
+const OF_MAPS: u64 = 256 << 20;
 
 /// For the bench: while this is on, 96 MB of the card are held by heaps nobody uses, to see what the last hundred
 /// megabytes are worth.
@@ -88,8 +92,18 @@ const SPARE: u64 = 32 << 20;
 /// The system takes what was let go of off the process's account within some 10 ms; till then it says the budget is used
 /// up, and a new heap goes outside.
 const LETS_GO: Duration = Duration::from_millis(20);
-/// The system moves no object of less than some 3 MB off the card, so this much outside is one that counts.
-const WORTH: u64 = 8 << 20;
+/// So much of high priority outside is worth a room (`LARP_CARD_ROOM_LEAST_MB`). 16 MB lay outside for a minute at no
+/// cost (71 ms a frame, the camera at rest), and of 11 rooms made for less than 24 MB three halved it and three left more
+/// outside: after one of those a frame took 112 ms, for good.
+const WORTH: u64 = 24 << 20;
+
+fn worth() -> u64 {
+    static LEAST: OnceLock<u64> = OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let asked = std::env::var("LARP_CARD_ROOM_LEAST_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        asked.map_or(WORTH, |mb| mb.clamp(1, 4096) << 20)
+    })
+}
 /// This much of lower priority outside while the process may have this much more on the card: the room is there, but in
 /// ranges too small. (After changes of the mode 340 to 440 MB waited so.)
 const WAITING: u64 = 96 << 20;
@@ -269,6 +283,8 @@ struct Made {
     sizes: String,
     /// The heaps let go of for it.
     heaps: usize,
+    /// The bytes of the idle shadow maps let go of ahead of them, and of the pieces made in their place.
+    maps: [u64; 2],
     /// Waiting for the card to be idle, making the pieces, and taking the rest back, in milliseconds.
     ms: [u64; 3],
 }
@@ -281,6 +297,8 @@ fn make(host: &Host, room: u64, at_once: bool) -> Option<Made> {
     let pageables = |heaps: Vec<ID3D12Heap>| -> Vec<Option<ID3D12Pageable>> {
         heaps.into_iter().filter_map(|heap| heap.cast::<ID3D12Pageable>().ok()).map(Some).collect()
     };
+    // (Looked up before the rest: one that a list names meanwhile is resident again before any list runs.)
+    let (maps, maps_bytes) = if at_once && MAPS.on() { crate::resource::idle_maps() } else { (Vec::new(), 0) };
     host.at_rest(|| {
         let mut made = Made::default();
         made.ms[0] = started.elapsed().as_millis() as u64;
@@ -291,6 +309,23 @@ fn make(host: &Host, room: u64, at_once: bool) -> Option<Made> {
         made.heaps = geometry.len() + textures.len();
         if made.heaps == 0 {
             return None;
+        }
+        let at = Instant::now();
+        // The maps by themselves first: while the textures are still resident the pieces take the maps' ranges, not theirs.
+        // SAFETY: live textures with memory of their own, resident since they were made, that nothing on the card uses:
+        // it is at rest until this returns, and by then they are resident again.
+        let maps_gone = !maps.is_empty()
+            && match unsafe { host.device.Evict(&maps) } {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "room on the card: the system lets go of no shadow map");
+                    false
+                }
+            };
+        if maps_gone {
+            std::thread::sleep(LETS_GO);
+            made.pieces = pieces(host, maps_bytes.min(OF_MAPS));
+            made.maps = [maps_bytes, made.pieces.iter().map(|piece| piece.size).sum()];
         }
         for heaps in [&geometry, &textures] {
             // SAFETY: live heaps, resident since they were made, that nothing on the card uses: it is at rest until
@@ -303,16 +338,22 @@ fn make(host: &Host, room: u64, at_once: bool) -> Option<Made> {
                 if std::ptr::eq(heaps, &textures) {
                     back(&host.device, &geometry, &mut made.pieces);
                 }
+                if maps_gone {
+                    back(&host.device, &maps, &mut made.pieces);
+                }
                 return None;
             }
         }
-        let at = Instant::now();
         std::thread::sleep(LETS_GO);
-        made.pieces = pieces(host, room);
+        made.pieces.extend(pieces(host, room));
         made.ms[1] = at.elapsed().as_millis() as u64;
         let at = Instant::now();
         back(&host.device, &geometry, &mut made.pieces);
         back(&host.device, &textures, &mut made.pieces);
+        if maps_gone {
+            // (Last, and while the pieces are there still: they go to the PC's memory.)
+            back(&host.device, &maps, &mut made.pieces);
+        }
         made.sizes = told_by_size(&made.pieces);
         made.room = made.pieces.iter().map(|piece| piece.size).sum();
         if at_once {
@@ -631,7 +672,7 @@ impl Watch {
         }
         let held = if self.last[1].is_some_and(|(bytes, _)| out.high <= bytes / 2) { self.held[0].saturating_add(1) } else { 0 };
         self.held = [held, self.held[1].max(held)];
-        self.high = if out.high >= WORTH { self.high + 1 } else { 0 };
+        self.high = if out.high >= worth() { self.high + 1 } else { 0 };
         self.gaps = if lies[0] >= WAITING && look.unused >= UNUSED { self.gaps + 1 } else { 0 };
         self.rest = self.rest.map(|looks| looks.saturating_sub(1));
         let high = self.high >= Self::HIGH && self.rest[1] == 0;
@@ -658,6 +699,12 @@ impl Watch {
 
 /// What the last look found outside, in bytes, for the summary line: low, normal, high; and the rooms made so far.
 static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Of the first of them, what no frame reads ([`Outside::least`]).
+static SEEN_IDLE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn idle_seen() -> u64 {
+    SEEN_IDLE.load(Relaxed) >> 20
+}
 
 /// Megabytes outside the card at the last look, by priority (low/normal/high), and how often room was made.
 pub(crate) fn seen() -> ([u64; 3], u64) {
@@ -674,11 +721,13 @@ impl std::fmt::Display for Outside {
 /// Whether the thread of [`looks`] runs: without it nobody would let the room of a change go.
 static LOOKS: AtomicBool = AtomicBool::new(false);
 
-/// Starts the looks, once, where the card is small.
+/// Starts the looks, once, where the card is small. On one of 5 to 10 GB they only look, for the summary line
+/// (`LARP_CARD_LOOKS=0`: not there).
 pub(crate) fn start() {
+    static LOOKS_ONLY: Live = Live::new("LARP_CARD_LOOKS", true);
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if !for_this_card() {
+        if !for_this_card() && !(crate::cardmem::tight_budget() && LOOKS_ONLY.on()) {
             return;
         }
         if let Err(error) = std::thread::Builder::new().name("larp-card-room".into()).spawn(looks) {
@@ -706,6 +755,11 @@ fn looks() {
             for (seen, bytes) in SEEN.iter().zip([out.least + out.low, out.normal, out.high]) {
                 seen.store(bytes, Relaxed);
             }
+            SEEN_IDLE.store(out.least, Relaxed);
+        }
+        // (The rules below were measured on 4 GB.)
+        if !for_this_card() {
+            continue;
         }
         // (Ahead of all else: the room of a change goes whatever the system answers.)
         let (since, last) = {
@@ -730,6 +784,8 @@ fn looks() {
                 tracing::info!(
                     outside_before_mb = %before,
                     outside_mb = %out,
+                    idle_outside_before_mb = before.least >> 20,
+                    idle_outside_mb = out.least >> 20,
                     used_mb = used >> 20,
                     budget_mb = budget >> 20,
                     "room on the card: ten seconds later"
@@ -765,6 +821,9 @@ fn looks() {
             budget_mb = budget >> 20,
             asked_mb = room >> 20,
             room_mb = made.room >> 20,
+            maps_mb = made.maps[0] >> 20,
+            maps_room_mb = made.maps[1] >> 20,
+            idle_outside_mb = out.least >> 20,
             pieces = made.sizes,
             heaps = made.heaps,
             wait_ms = made.ms[0],
