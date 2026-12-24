@@ -57,7 +57,7 @@ jobs:
         with:
           name: engine
           path: |
-            target/x86_64-pc-windows-msvc/release/aura.exe
+            target/x86_64-pc-windows-msvc/release/tensor.exe
             target/shader-replace
           if-no-files-found: error
 

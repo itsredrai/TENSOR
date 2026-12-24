@@ -179,7 +179,7 @@ fn hook(hwnd: HWND) {
     // stored before ours can run.
     unsafe {
         if wm::GetParent(hwnd).is_null() {
-            wm::SetWindowTextW(hwnd, w!("Grand Theft Auto VI"));
+            wm::SetWindowTextW(hwnd, w!("T E N S O R"));
             set_icon(hwnd);
         }
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
