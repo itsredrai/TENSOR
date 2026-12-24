@@ -110,6 +110,21 @@ impl Title {
         }
     }
 
+    /// Boxes over what is in `texture`: from the left, from the top, wide and high.
+    fn boxes(&self, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, boxes: &[([i32; 4], [f32; 4])]) {
+        // SAFETY: as in [`Title::fill`].
+        unsafe {
+            let view = self.targets.GetCPUDescriptorHandleForHeapStart();
+            self.host.device.CreateRenderTargetView(texture, None, view);
+            list.ResourceBarrier(&[transition(texture, COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            for ([left, top, wide, high], colour) in boxes {
+                let rect = windows::Win32::Foundation::RECT { left: *left, top: *top, right: left + wide, bottom: top + high };
+                list.ClearRenderTargetView(view, colour, Some(&[rect]));
+            }
+            list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_RENDER_TARGET, COMMON)]);
+        }
+    }
+
     fn wait(&self, value: u64) {
         assert!(super::reached(&self.fence, value, &self.event), "the card did not come to frame {value}");
     }
@@ -146,9 +161,22 @@ fn told(shown: [u32; 2]) -> Told {
         vectors_size: DRAWN,
         vectors_scale: [DRAWN[0] as f32, DRAWN[1] as f32],
         jitter: [0.0; 2],
-        planes: [f32::MAX, 0.05],
+        planes: [10000.0, 0.05],
         inverted: true,
+        view: None,
     }
+}
+
+/// Metres to everything in the picture.
+const AWAY: f32 = 10.0;
+
+/// The camera of a frame that goes to the left so that everything goes [`STEP`] pixels to the right from one to the next.
+fn view(frame: u32) -> crate::dlssfg::View {
+    let fov = 0.9f32;
+    let step = STEP as f32 / 1920.0 * 2.0 * AWAY * (fov / 2.0).tan() * 16.0 / 9.0;
+    let matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-step * frame as f32, 0.0, 0.0, 1.0]];
+    let camera = crate::dlssfg::Camera { matrix, near: 0.05, far: 10000.0, fov_degrees: fov.to_degrees(), aspect: 16.0 / 9.0 };
+    crate::dlssfg::View::new(&camera, [10000.0, 0.05], fov, true).unwrap()
 }
 
 const GREY: [f32; 4] = [0.2, 0.2, 0.2, 1.0];
@@ -158,18 +186,23 @@ const WHITE: [f32; 4] = [1.0; 4];
 #[test]
 #[ignore = "requires a D3D12 device"]
 fn the_picture_made_is_half_way() {
-    made_at(0.5);
+    made_at(&[0.5], false, DRAWN);
+    made_at(&[0.5], true, DRAWN);
+    // On a grid of fewer pixels than the title draws.
+    made_at(&[0.5], false, [862, 480]);
+    made_at(&[0.5], true, [862, 480]);
 }
 
-/// Of two pictures the first is two thirds of the way back, the second one third.
+/// Of two pictures the first is two thirds of the way back, the second one third: made one behind the other in one list.
 #[test]
 #[ignore = "requires a D3D12 device"]
 fn the_two_pictures_made_are_a_third_apart() {
-    made_at(2.0 / 3.0);
-    made_at(1.0 / 3.0);
+    made_at(&[2.0 / 3.0, 1.0 / 3.0], false, DRAWN);
+    made_at(&[2.0 / 3.0, 1.0 / 3.0], true, DRAWN);
 }
 
-fn made_at(share: f32) {
+/// Where the bar is in the pictures made at `shares` of the way: the title's vectors tell of it alone, or its camera too.
+fn made_at(shares: &[f32], camera: bool, grid: [u32; 2]) {
     let host = crate::host::host().unwrap();
     while lightfg::ready().is_none() {
         std::thread::sleep(Duration::from_millis(5));
@@ -179,95 +212,204 @@ fn made_at(share: f32) {
     let shown = [1920, 1080];
     let (depth, vectors) = (texture(host, DRAWN, DXGI_FORMAT_R32_FLOAT), texture(host, DRAWN, DXGI_FORMAT_R16G16_FLOAT));
     let pictures = [texture(host, shown, DXGI_FORMAT_R8G8B8A8_UNORM), texture(host, shown, DXGI_FORMAT_R8G8B8A8_UNORM)];
-    let ours = Textures::new(&host.device, DRAWN, shown, DXGI_FORMAT_R8G8B8A8_UNORM, 0).unwrap();
-    let row = 1920 * 4usize;
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: row as u64,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    let mut read: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation.
-    unsafe {
-        host.device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut read)
-            .unwrap();
-    }
-    let read = read.unwrap();
+    let ours = Textures::new(&host.device, grid, shown, DXGI_FORMAT_R8G8B8A8_UNORM, 0).unwrap();
+    // A line of each picture made.
+    let read = Lines::new(host, shares.len());
     let clock = super::Clock::new(&host.device, host.graphics_queue()).unwrap();
     for frame in 0..3u32 {
         title.frame(0, |title, list| {
             let picture = &pictures[frame as usize % 2];
-            title.fill(list, &depth, [0.05 / 10.0; 4], None);
+            title.fill(list, &depth, [0.05 / AWAY; 4], None);
             title.fill(list, &vectors, [-(STEP as f32) / 1920.0, 0.0, 0.0, 0.0], None);
             title.fill(list, picture, GREY, Some(([(600 + STEP * frame) as i32, 200], WHITE)));
             if frame > 0 {
                 clock.mark(list, 0, false);
             }
-            let was = (frame > 0).then_some([0.0; 2]);
-            assert!(lightfg::record(&host.device, list, &ours, &depth, &vectors, picture, &told(shown), was, share, frame as usize));
+            let told = |frame| Told { view: camera.then(|| view(frame)), ..told(shown) };
+            let (now, was) = (told(frame), (frame > 0).then(|| told(frame - 1)));
+            for (number, &share) in shares.iter().enumerate() {
+                let (turn, again) = (frame as usize, number > 0);
+                assert!(lightfg::record(&host.device, list, &ours, &depth, &vectors, picture, &now, was.as_ref(), share, turn, again));
+                read.copy(list, number, &ours.made, MADE_REST, 540);
+            }
             if frame > 0 {
                 clock.mark(list, 0, true);
             }
-            // SAFETY: an open list; our textures in their states of rest, and left in them.
+            // SAFETY: an open list; our older picture in its state of rest, and left in it.
             unsafe {
                 list.ResourceBarrier(&[transition(&ours.past, PAST_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(&ours.past, picture);
-                list.ResourceBarrier(&[
-                    transition(&ours.past, D3D12_RESOURCE_STATE_COPY_DEST, PAST_REST),
-                    transition(&ours.made, MADE_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                ]);
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&read),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                                Width: 1920,
-                                Height: 1,
-                                Depth: 1,
-                                RowPitch: row as u32,
-                            },
-                        },
-                    },
-                };
-                let from = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&ours.made),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let line = D3D12_BOX { left: 0, top: 540, front: 0, right: 1920, bottom: 541, back: 1 };
-                list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&line));
-                list.ResourceBarrier(&[transition(&ours.made, D3D12_RESOURCE_STATE_COPY_SOURCE, MADE_REST)]);
+                list.ResourceBarrier(&[transition(&ours.past, D3D12_RESOURCE_STATE_COPY_DEST, PAST_REST)]);
             }
         });
         title.wait(title.sent * PIECES as u64);
         if frame == 0 {
             continue;
         }
+        eprintln!("frame {frame}, camera {camera}, grid {grid:?}: the passes {:.3} ms", clock.took(0).unwrap() / 1e3);
+        for (line, share) in read.lines().iter().zip(shares) {
+            let bright = |x: usize| line[x * 4] > 153;
+            let left = (0..1920).find(|&x| bright(x)).expect("no bar in the picture made");
+            let right = (0..1920).rfind(|&x| bright(x)).unwrap();
+            eprintln!("  {share:.2} of the way back: the bar from {left} to {right}");
+            let there = ((600 + STEP * frame) as f32 - STEP as f32 * share).round() as i64;
+            assert!((left as i64 - there).abs() <= 1, "from {left}, not {there}");
+            assert!((right as i64 - (there + 199)).abs() <= 1, "to {right}, not {}", there + 199);
+        }
+    }
+}
+
+/// Lines of pictures 1920 wide with four bytes to a pixel, read back.
+struct Lines {
+    read: ID3D12Resource,
+    count: usize,
+}
+
+const ROW: usize = 1920 * 4;
+
+impl Lines {
+    fn new(host: &Host, count: usize) -> Lines {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: (ROW * count) as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut read: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut read)
+                .unwrap();
+        }
+        Lines { read: read.unwrap(), count }
+    }
+
+    /// Records the copying of line `y` of `picture`, which is in `state` and is left in it, as the line of `number`.
+    fn copy(&self, list: &ID3D12GraphicsCommandList, number: usize, picture: &ID3D12Resource, state: D3D12_RESOURCE_STATES, y: u32) {
+        // SAFETY: an open list and live textures; the footprint is a line of our buffer's.
+        unsafe {
+            list.ResourceBarrier(&[transition(picture, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&self.read),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: (ROW * number) as u64,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 1920,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: ROW as u32,
+                        },
+                    },
+                },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(picture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let line = D3D12_BOX { left: 0, top: y, front: 0, right: 1920, bottom: y + 1, back: 1 };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&line));
+            list.ResourceBarrier(&[transition(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+        }
+    }
+
+    /// What the card has written: it is through with the lists.
+    fn lines(&self) -> Vec<Vec<u8>> {
         let mut data = std::ptr::null_mut();
         // SAFETY: our buffer, which the card has written.
-        let line = unsafe {
-            read.Map(0, None, Some(&mut data)).unwrap();
-            let line = std::slice::from_raw_parts(data.cast::<u8>(), row).to_vec();
-            read.Unmap(0, None);
-            line
-        };
-        let bright = |x: usize| line[x * 4] > 153;
-        let left = (0..1920).find(|&x| bright(x)).expect("no bar in the picture made");
-        let right = (0..1920).rfind(|&x| bright(x)).unwrap();
-        eprintln!("frame {frame}: the bar from {left} to {right}, the passes {:.3} ms", clock.took(0).unwrap() / 1e3);
-        let half = ((600 + STEP * frame) as f32 - STEP as f32 * share).round() as i64;
-        assert!((left as i64 - half).abs() <= 1, "from {left}, not {half}");
-        assert!((right as i64 - (half + 199)).abs() <= 1, "to {right}, not {}", half + 199);
+        unsafe {
+            self.read.Map(0, None, Some(&mut data)).unwrap();
+            let lines = std::slice::from_raw_parts(data.cast::<u8>(), ROW * self.count).to_vec();
+            self.read.Unmap(0, None);
+            lines.chunks(ROW).map(<[u8]>::to_vec).collect()
+        }
+    }
+}
+
+/// The interface between two frames: a marker that goes to the right and down is drawn on its way, a line of the display
+/// that stays is drawn where it is, and nothing else is drawn.
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn a_marker_is_on_its_way_between_two_frames() {
+    let host = crate::host::host().unwrap();
+    let mut title = Title::new(host);
+    let shown = [1920, 1080];
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let planes = [0; 3].map(|_| Arc::new(HostTexture::for_test(texture(host, shown, format))));
+    let back = texture(host, shown, format);
+    let shares = [0.75f32, 0.25];
+    let read = Lines::new(host, shares.len() * 2);
+    let clock = super::Clock::new(&host.device, host.graphics_queue()).unwrap();
+    const GOES: [i32; 2] = [14, 6];
+    let mut kept = None;
+    let (mut frame, mut compared) = (0i32, 0);
+    let began = Instant::now();
+    while compared < 3 {
+        assert!(began.elapsed() < Duration::from_secs(60), "its programs were not made");
+        let plane = &planes[frame as usize % 3];
+        let [x, y] = [0, 1].map(|side| [600, 500][side] + GOES[side] * (frame % 40));
+        let mut drawn = Vec::new();
+        title.frame(0, |title, list| {
+            title.fill(list, &plane.texture, [0.0; 4], None);
+            title.boxes(list, &plane.texture, &[([x, y, 40, 40], [1.0, 0.6, 0.0, 1.0]), ([100, 100, 300, 24], WHITE)]);
+            let over = [(&**plane, format)];
+            // (Where it begins again at the left it is another frame's.)
+            clock.mark(list, 1, false);
+            crate::lightover::keep(host, list, &mut kept, &over, shown, format, frame % 40 != 0);
+            clock.mark(list, 1, true);
+            clock.mark(list, 0, false);
+            for (number, &share) in shares.iter().enumerate() {
+                title.fill(list, &back, GREY, None);
+                // SAFETY: an open list; our texture, at rest in the common state and left in it.
+                unsafe { list.ResourceBarrier(&[transition(&back, COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]) };
+                let between = kept.as_ref().map(|kept| (kept, share));
+                drawn.push(crate::lightover::record(host, list, &back, shown, format, &plane.texture, format, between));
+                // SAFETY: as above.
+                unsafe { list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, COMMON)]) };
+                let on_its_way = y as f32 + 20.0 - GOES[1] as f32 * share;
+                read.copy(list, number * 2, &back, COMMON, on_its_way as u32);
+                read.copy(list, number * 2 + 1, &back, COMMON, 110);
+            }
+            clock.mark(list, 0, true);
+        });
+        title.wait(title.sent * PIECES as u64);
+        // SAFETY: a plain query.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("the device was removed");
+        frame += 1;
+        if drawn != [true; 2] {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        compared += 1;
+        let [draws, kept] = [0, 1].map(|slot| clock.took(slot).unwrap() / 1e3);
+        eprintln!("frame {frame}: what moved found in {kept:.3} ms, two draws of the interface {draws:.3} ms");
+        for (lines, share) in read.lines().chunks(2).zip(shares) {
+            let ends = |line: &[u8], lit: &dyn Fn(&[u8]) -> bool| {
+                let lit: Vec<usize> = (0..1920).filter(|&x| lit(&line[x * 4..][..4])).collect();
+                (lit.first().copied().unwrap_or(0) as i32, lit.last().copied().unwrap_or(0) as i32, lit.len() as i32)
+            };
+            let marker = ends(&lines[0], &|p| p[0] > 200 && p[2] < 60);
+            let line = ends(&lines[1], &|p| p[0] > 230 && p[2] > 230);
+            let there = (x as f32 - GOES[0] as f32 * share).round() as i32;
+            eprintln!("  {share:.2} of the way back: the marker from {} to {}, it should be from {there}; the line from {} to {}", marker.0, marker.1, line.0, line.1);
+            if (marker.0 - there).abs() > 2 || marker.2 < 36 {
+                let said: Vec<_> = (there - 8..there + 48).map(|x| { let p = &lines[0][x as usize * 4..][..3]; format!("{}:{},{},{}", x - there, p[0], p[1], p[2]) }).collect();
+                eprintln!("  {}", said.join(" "));
+            }
+            assert!((marker.0 - there).abs() <= 2 && (marker.1 - there - 39).abs() <= 2 && marker.2 >= 36, "{marker:?}, not from {there}");
+            assert_eq!(line, (100, 399, 300));
+            let grey = lines[0].chunks(4).filter(|p| p[0] == 51 && p[1] == 51 && p[2] == 51).count();
+            assert!(grey >= 1920 - 48, "{grey} pixels of the picture are as they were");
+        }
     }
 }
 
@@ -319,6 +461,7 @@ fn it_shows_the_title_s_frames() {
                 title.fill(list, depth, [0.05 / 10.0; 4], None);
                 title.fill(list, vectors, [-(STEP as f32) / 1920.0, 0.0, 0.0, 0.0], None);
                 title.fill(list, &plane.texture, [0.0; 4], None);
+                title.boxes(list, &plane.texture, &[([(at * 10 % 3600) as i32, 900, 80, 80], [1.0, 0.6, 0.0, 1.0])]);
                 title.fill(list, &picture.texture, GREY, Some(([(at * u64::from(STEP) % 1700) as i32, 200], WHITE)));
             });
             if with {

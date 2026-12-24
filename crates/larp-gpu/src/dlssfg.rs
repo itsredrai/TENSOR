@@ -67,8 +67,10 @@
 //! - from one generator to the other: the one before goes off first, then
 //!   the other comes on as above; the generation starts anew.
 //!
-//! TENSOR's own needs neither the camera nor a vendor's runtime, and its
-//! pictures leave the layer by another way than FSR's: the window's buffers
+//! TENSOR's own needs no vendor's runtime. The camera tells it where what
+//! stands still was in the frame before ([`View::picture_to_picture_of`]);
+//! without one it goes by the motion vectors alone. Its pictures leave the
+//! layer by another way than FSR's: the window's buffers
 //! go to a queue of its own while it is on ([`crate::lightshow`]), and
 //! nothing of [`Presenting`] takes part. A present that is read back at once
 //! ([`present`]'s `plain`) takes it off for that present.
@@ -412,9 +414,15 @@ pub struct Camera {
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
 /// Sets what reads the title's camera on the thread that records its
-/// upscaler dispatch. Without one no frame is generated.
+/// upscaler dispatch. Without one only TENSOR's own generates frames.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// The title's camera for the frame the calling thread records, if it can
+/// be read there.
+pub(crate) fn camera_now() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -711,7 +719,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // AURA: the voxel grid of the ray tracing proxies is placed about the camera
     // (`crate::rtproxy`), read here on the thread that can read it.
     if crate::rt::proxy_wanted()
-        && let Some(camera) = CAMERA_SOURCE.get().and_then(|read| read())
+        && let Some(camera) = camera_now()
     {
         crate::rtproxy::note_camera(camera.matrix);
     }
@@ -760,7 +768,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera: camera_now(),
         consumed: crate::framewarp::snapshot_consumed(),
     };
     if crate::framewarp::active() {
@@ -889,7 +897,7 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct View {
     /// Camera space to the world, and back.
     pub(crate) to_world: M4,
@@ -905,10 +913,16 @@ pub(crate) struct View {
 }
 
 impl View {
-    /// From the title's camera, if it is one: finite, its axes of length
-    /// one and at right angles, and its projection the one the dispatch
-    /// names.
+    /// From the title's camera, if it is that of the dispatch.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::new(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// From the title's camera, if it is one: finite, its axes of length
+    /// one and at right angles, and its projection the one a dispatch
+    /// names, by its two `planes`, its field of view in radians and the
+    /// way its depth runs.
+    pub(crate) fn new(camera: &Camera, planes: [f32; 2], named_fov: f32, inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -931,9 +945,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(named_fov))) {
             return None;
         }
         let to_world = [
@@ -952,7 +966,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -965,6 +979,20 @@ impl View {
     /// This camera's clip space to `other`'s.
     pub(crate) fn clip_to_clip_of(&self, other: &View) -> M4 {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
+    }
+
+    /// This camera's picture to `other`'s, as `lightfg.hlsl` has them: a
+    /// point of a picture is the row `(u, v, 1, i)`, u to the right and v
+    /// down, from 0 to 1 over a picture drawn without jitter, and i what
+    /// the depth buffer holds over the near plane's distance: 1 / metres,
+    /// where depth runs from 1 at the near plane to 0 far away (less 1 / the
+    /// far plane's distance). Times this matrix it is `w (u', v', 1, i')`,
+    /// the same point of the world in `other`'s picture, w times as far
+    /// from that camera as from this one.
+    pub(crate) fn picture_to_picture_of(&self, other: &View) -> [[f32; 4]; 4] {
+        let to_clip = [[2.0, 0.0, 0.0, 0.0], [0.0, -2.0, 0.0, 0.0], [-1.0, 1.0, 0.0, 1.0], [0.0, 0.0, f64::from(self.near), 0.0]];
+        let from_clip = [[0.5, 0.0, 0.0, 0.0], [0.0, -0.5, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / f64::from(other.near)], [0.5, 0.5, 1.0, 0.0]];
+        single(&mul(&mul(&to_clip, &self.clip_to_clip_of(other)), &from_clip))
     }
 
     /// The camera in the world: its right, up and forward axes and its
@@ -1469,6 +1497,8 @@ fn light_frame(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = held(&SUBMITTED).take().map(|i| {
         RESETS.fetch_add(u64::from(i.reset), Relaxed);
+        let view = i.camera.as_ref().and_then(|camera| View::of(camera, &i));
+        NO_CAMERA.fetch_add(u64::from(view.is_none()), Relaxed);
         crate::lightshow::Inputs {
             told: crate::lightfg::Told {
                 drawn: i.render,
@@ -1478,6 +1508,7 @@ fn light_frame(
                 jitter: i.jitter,
                 planes: i.planes,
                 inverted: i.depth_inverted,
+                view,
             },
             depth: i.copies.depth.clone(),
             vectors: i.copies.vectors.clone(),
@@ -1488,6 +1519,15 @@ fn light_frame(
     if inputs.is_none() {
         NO_INPUTS.fetch_add(1, Relaxed);
     }
+    let inputs = inputs.filter(|inputs| {
+        let taken = crate::lightfg::takes(&inputs.told);
+        if let Err(why) = &taken {
+            STEPPED_ASIDE.fetch_add(1, Relaxed);
+            static SAID: Once = Once::new();
+            SAID.call_once(|| tracing::warn!("TENSOR frame generation: the title's frames are shown as they are, {why} (said once)"));
+        }
+        taken.is_ok()
+    });
     match crate::lightshow::present(host, shown, over, size, window, format, inputs, each) {
         Ok(()) => true,
         Err(why) => {
@@ -2332,7 +2372,108 @@ pub(crate) fn counted_for_test() -> [u64; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+    use super::{Arc, COPY_SLOTS, Camera, CopySlot, View, copy_slot};
+
+    /// A camera at `at`, turned about the world's upright third axis, then tilted up, then rolled (radians).
+    fn camera(at: [f32; 3], [turn, tilt, roll]: [f64; 3], near: f32, fov_degrees: f32) -> Camera {
+        let (right, ahead) = ([turn.cos(), turn.sin(), 0.0], [-turn.sin(), turn.cos(), 0.0]);
+        let mix = |a: [f64; 3], by: f64, b: [f64; 3], and: f64| [0, 1, 2].map(|k| a[k] * by + b[k] * and);
+        let (up, ahead) = (mix([0.0, 0.0, 1.0], tilt.cos(), ahead, -tilt.sin()), mix(ahead, tilt.cos(), [0.0, 0.0, 1.0], tilt.sin()));
+        let (right, up) = (mix(right, roll.cos(), up, roll.sin()), mix(up, roll.cos(), right, -roll.sin()));
+        let row = |v: [f64; 3], sign: f64| [(v[0] * sign) as f32, (v[1] * sign) as f32, (v[2] * sign) as f32, 0.0];
+        let matrix = [row(right, 1.0), row(up, 1.0), row(ahead, -1.0), [at[0], at[1], at[2], 1.0]];
+        Camera { matrix, near, far: 10000.0, fov_degrees, aspect: 16.0 / 9.0 }
+    }
+
+    fn view(camera: &Camera) -> View {
+        // (The dispatch names the planes the other way round where depth is inverted.)
+        View::new(camera, [camera.far, camera.near], camera.fov_degrees.to_radians(), true).expect("a camera")
+    }
+
+    /// Where `camera` sees a point of the world: (u, v, 1 / metres as the depth buffer has it) and the metres, without any
+    /// of the matrices.
+    fn seen(camera: &Camera, point: [f64; 3]) -> ([f64; 3], f64) {
+        let from = [0, 1, 2].map(|k| point[k] - f64::from(camera.matrix[3][k]));
+        let along = |row: usize| (0..3).map(|k| from[k] * f64::from(camera.matrix[row][k])).sum::<f64>();
+        let (near, far, metres) = (f64::from(camera.near), f64::from(camera.far), -along(2));
+        let half = (f64::from(camera.fov_degrees.to_radians()) / 2.0).tan();
+        let depth = near * (far - metres) / (metres * (far - near));
+        let (x, y) = (along(0) / (metres * half * f64::from(camera.aspect)), along(1) / (metres * half));
+        ([(1.0 + x) / 2.0, (1.0 - y) / 2.0, depth / near], metres)
+    }
+
+    /// The matrix tells of a point seen by one camera where the other sees it: against both cameras' own sight of points
+    /// strewn over the first one's picture, from 0.3 metres to 3 kilometres away. Turned, tilted, rolled, moved by some
+    /// metres far from the world's middle, with another lens and another near plane.
+    #[test]
+    fn a_point_of_one_picture_is_found_in_the_other() {
+        let now = camera([5210.37, -3984.62, 41.8], [0.9, -0.12, 0.02], 0.05, 49.55);
+        let others = [
+            camera([5210.31, -3984.66, 41.83], [0.93, -0.10, 0.0], 0.05, 49.55),
+            camera([5213.1, -3984.2, 41.7], [0.9, -0.12, 0.02], 0.15, 54.2),
+            camera([5210.37, -3984.62, 41.8], [0.72, 0.05, -0.04], 0.05, 36.6),
+            now,
+        ];
+        let mut number = 1u32;
+        let mut some = || {
+            number = number.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(number >> 8) / f64::from(1 << 24)
+        };
+        for (which, was) in others.iter().enumerate() {
+            let (to_was, to_now) = (view(&now).picture_to_picture_of(&view(was)), view(was).picture_to_picture_of(&view(&now)));
+            let mut compared = 0;
+            for _ in 0..4000 {
+                // A place in now's picture and a distance, and from them the point of the world.
+                let (u, v, metres) = (some(), some(), 0.3 * 10f64.powf(4.0 * some()));
+                let half = (f64::from(now.fov_degrees.to_radians()) / 2.0).tan() * metres;
+                let (x, y) = ((2.0 * u - 1.0) * half * f64::from(now.aspect), (1.0 - 2.0 * v) * half);
+                let point = [0, 1, 2].map(|k| {
+                    let row = |r: usize| f64::from(now.matrix[r][k]);
+                    row(3) + row(0) * x + row(1) * y - row(2) * metres
+                });
+                let (here, here_metres) = seen(&now, point);
+                let (there, there_metres) = seen(was, point);
+                assert!((here[0] - u).abs() < 1e-6 && (here[1] - v).abs() < 1e-6 && (here_metres / metres - 1.0).abs() < 1e-6);
+                if there_metres < 0.2 || there[..2].iter().any(|side| !(-0.5..1.5).contains(side)) {
+                    continue;
+                }
+                compared += 1;
+                for (m, from, to, farther) in [
+                    (&to_was, here, there, there_metres / here_metres),
+                    (&to_now, there, here, here_metres / there_metres),
+                ] {
+                    let point = [from[0] as f32, from[1] as f32, 1.0, from[2] as f32];
+                    let q = [0, 1, 2, 3].map(|j| (0..4).map(|k| point[k] * m[k][j]).sum::<f32>());
+                    let off = [(f64::from(q[0] / q[2]) - to[0]) * 1120.0, (f64::from(q[1] / q[2]) - to[1]) * 624.0];
+                    assert!(off[0].hypot(off[1]) < 0.02, "camera {which}: {from:?} -> {to:?}, {off:?} pixels off");
+                    assert!((f64::from(q[2]) / farther - 1.0).abs() < 1e-4, "camera {which}: {} times as far, {farther}", q[2]);
+                    assert!((f64::from(q[3] / q[2]) - to[2]).abs() < 1e-5 + 1e-4 * to[2], "camera {which}: {} {}", q[3] / q[2], to[2]);
+                }
+            }
+            assert!(compared > 1500, "camera {which}: {compared} points in both");
+        }
+        // A camera that stayed.
+        for (row, m) in view(&now).picture_to_picture_of(&view(&now)).iter().enumerate() {
+            for (column, m) in m.iter().enumerate() {
+                assert!((m - if row == column { 1.0 } else { 0.0 }).abs() < 1e-6, "{row} {column}: {m}");
+            }
+        }
+    }
+
+    /// Only the camera the dispatch tells of counts, and only one that is a camera.
+    #[test]
+    fn another_lens_or_a_bent_camera_is_none() {
+        let good = camera([1.0, 2.0, 3.0], [0.3, 0.2, 0.1], 0.05, 50.0);
+        let fov = good.fov_degrees.to_radians();
+        assert!(View::new(&good, [10000.0, 0.05], fov, true).is_some() && View::new(&good, [0.05, 10000.0], fov, true).is_some());
+        assert!(View::new(&good, [10000.0, 0.05], fov * 1.01, true).is_none());
+        assert!(View::new(&good, [10000.0, 0.1], fov, true).is_none());
+        let mut bent = good;
+        bent.matrix[1] = bent.matrix[0];
+        assert!(View::new(&bent, [10000.0, 0.05], fov, true).is_none());
+        bent.matrix[1] = [f32::NAN; 4];
+        assert!(View::new(&bent, [10000.0, 0.05], fov, true).is_none());
+    }
 
     #[test]
     fn optiscaler_s_generator_is_read_from_its_file() {

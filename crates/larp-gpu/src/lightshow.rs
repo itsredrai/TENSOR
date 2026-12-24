@@ -61,6 +61,7 @@ use windows::core::{IUnknown, Interface};
 use crate::dlssfg::Over;
 use crate::host::{Host, transition};
 use crate::lightfg::{self, MADE_REST, PAST_REST, Textures, Told};
+use crate::lightover::{self, Kept};
 
 /// The window's buffers while this is on: one on the screen, and the two of a pair. (With two, the pair's second would go
 /// into the one on the screen, and wait for a refresh with the title's queue behind it.)
@@ -599,10 +600,12 @@ struct Side {
     slots: Vec<Slot>,
     clock: Option<Clock>,
     textures: Option<Arc<Textures>>,
-    /// The jitter of the frame before, if `textures.past` is its picture.
-    was: Option<[f32; 2]>,
+    /// The frame before, if `textures.past` is its picture.
+    was: Option<Told>,
     /// Pairs whose passes were recorded.
     turn: usize,
+    /// The interface of the frame before, for the pictures between.
+    interface: Option<Kept>,
     /// Things the lists name, each until the card is through with the pair of that number.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// A fence of ours for "this queue has nothing left", and its last value.
@@ -670,6 +673,7 @@ pub(crate) fn enter(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2]
         textures: None,
         was: None,
         turn: 0,
+        interface: None,
         retiring: Vec::new(),
         idle: (idle, 0),
         event: Event::new().map_err(failed("no event"))?,
@@ -772,15 +776,16 @@ pub(crate) fn present(
     let waits = each - 1;
     // The passes write a picture of the window's size: a stretched one is shown as it is.
     let inputs = inputs.filter(|_| size == window);
-    if let Some(inputs) = &inputs
-        && !side.textures.as_ref().is_some_and(|t| t.fit(inputs.told.drawn, size, format, waits))
+    if let Some((inputs, grid)) = inputs.as_ref().map(|inputs| (inputs, lightfg::grid(inputs.told.drawn)))
+        && !side.textures.as_ref().is_some_and(|t| t.fit(grid, size, format, waits))
     {
         // (A view of a target is kept by the texture's address, which a new one may have again.)
         crate::host::invalidate_target_views();
-        let made = Textures::new(&host.device, inputs.told.drawn, size, format, waits).map_err(|e| format!("its textures were not made ({e})"))?;
-        let [small, pictures] = lightfg::bytes(inputs.told.drawn, size, format);
+        let made = Textures::new(&host.device, grid, size, format, waits).map_err(|e| format!("its textures were not made ({e})"))?;
+        let [small, pictures] = lightfg::bytes(grid, size, format);
         tracing::info!(
             drawn = format_args!("{}x{}", inputs.told.drawn[0], inputs.told.drawn[1]),
+            grid = format_args!("{}x{}", grid[0], grid[1]),
             shown = format_args!("{}x{} format {}", size[0], size[1], format.0),
             kb = small >> 10,
             pictures_kb = (pictures + pictures / 2 * u64::from(waits)) >> 10,
@@ -825,11 +830,15 @@ pub(crate) fn present(
         }
         (read, unread)
     };
-    // The picture made into a buffer of the window's.
+    // The picture made into a buffer of the window's, with the interface of its time.
     // SAFETY (of its calls): an open list of ours; the made picture in the state the passes leave it in, and left in it.
-    let show_made = |list: &ID3D12GraphicsCommandList, made: &ID3D12Resource, back: &ID3D12Resource, panels: &mut Vec<_>| unsafe {
+    let show_made = |list: &ID3D12GraphicsCommandList,
+                     made: &ID3D12Resource,
+                     back: &ID3D12Resource,
+                     between: Option<(&Kept, f32)>,
+                     panels: &mut Vec<_>| unsafe {
         list.ResourceBarrier(&[transition(made, MADE_REST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-        finish(host, list, back, (made, format, true), window, format, over, panels);
+        finish(host, list, back, (made, format, true), window, format, over, between, panels);
         list.ResourceBarrier(&[transition(made, D3D12_RESOURCE_STATE_COPY_SOURCE, MADE_REST)]);
     };
     // The pictures from the third on, the title's own last.
@@ -842,8 +851,9 @@ pub(crate) fn present(
             if let Some(clock) = clock {
                 clock.mark(list, at, false);
             }
-            let (read, unread) = bracket(access(true), generated > 0);
+            let (read, unread) = bracket(access(true), true);
             crate::barriers::record_textures(list, &read);
+            lightover::keep(host, list, &mut side.interface, over, window, format, generated > 0);
             // (The title's textures are all read in this list: the other pictures are made here too, and shown later.)
             for number in order {
                 let (depth, vectors) = (&inputs.depth, &inputs.vectors);
@@ -856,9 +866,10 @@ pub(crate) fn present(
                     vectors,
                     &shown.texture,
                     &inputs.told,
-                    was,
+                    was.as_ref(),
                     share,
                     side.turn,
+                    number != 0,
                 );
                 let into = match number {
                     0 => made_backs.first(),
@@ -866,7 +877,7 @@ pub(crate) fn present(
                     _ => waiting.get(number as usize - 2),
                 };
                 if let Some(into) = into {
-                    show_made(list, &textures.made, into, &mut panels);
+                    show_made(list, &textures.made, into, side.interface.as_ref().map(|kept| (kept, share)), &mut panels);
                 }
             }
             crate::barriers::record_textures(list, &unread);
@@ -883,10 +894,11 @@ pub(crate) fn present(
         // state of rest, and left in it.
         unsafe {
             if let (Some(back), Some(textures)) = (made_backs.get(1), &side.textures) {
-                show_made(list, &textures.made, back, &mut panels);
+                let between = side.interface.as_ref().map(|kept| (kept, share_of(1, generated)));
+                show_made(list, &textures.made, back, between, &mut panels);
             }
             let own = waiting.last().unwrap_or(&own_back);
-            finish(host, list, own, (&shown.texture, format, whole), window, format, over, &mut panels);
+            finish(host, list, own, (&shown.texture, format, whole), window, format, over, None, &mut panels);
             if let (Some(_), Some(textures)) = (&inputs, &side.textures) {
                 let past = &textures.past;
                 list.ResourceBarrier(&[transition(past, PAST_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -935,10 +947,10 @@ pub(crate) fn present(
     side.buffer = next;
     // What the lists name: the title may let its textures go before the small queue has read them.
     let named: Vec<ID3D12Resource> = std::iter::once(&shown.texture).chain(over.iter().map(|p| &p.0.texture)).cloned().collect();
-    side.retiring.push((number, Box::new((named, panels, side.textures.clone()))));
+    side.retiring.push((number, Box::new((named, panels, side.textures.clone(), side.interface.clone()))));
     if let Some(inputs) = inputs {
         side.turn += 1;
-        side.was = Some(inputs.told.jitter);
+        side.was = Some(inputs.told);
         side.retiring.push((number, inputs.keep));
     }
     side.say_now_and_then();
@@ -946,7 +958,8 @@ pub(crate) fn present(
 }
 
 /// Puts `source` (the picture, the format it is read in, whether it has the window's size) into `back`, a buffer of the
-/// window's, with the planes and the layer's panel over it, and leaves `back` as a present wants it.
+/// window's, with the planes and the layer's panel over it, and leaves `back` as a present wants it. `between`: the
+/// interface as it was kept of this pair, and how far the picture is on the way to the older frame.
 ///
 /// # Safety
 /// An open list; `source` readable by a copy where it has the window's size and by a pixel shader where not, the planes by
@@ -960,6 +973,7 @@ unsafe fn finish(
     window: [u32; 2],
     format: DXGI_FORMAT,
     over: &[Over],
+    between: Option<(&Kept, f32)>,
     panels: &mut Vec<ID3D12Resource>,
 ) {
     let mut state = D3D12_RESOURCE_STATE_PRESENT;
@@ -981,8 +995,11 @@ unsafe fn finish(
         if !whole {
             crate::planes::record(host, list, back, window, format, picture, viewed, false);
         }
-        for (plane, viewed) in over {
-            crate::planes::record(host, list, back, window, format, &plane.texture, *viewed, true);
+        for (number, (plane, viewed)) in over.iter().enumerate() {
+            let between = between.filter(|_| number == 0);
+            if !lightover::record(host, list, back, window, format, &plane.texture, *viewed, between) {
+                crate::planes::record(host, list, back, window, format, &plane.texture, *viewed, true);
+            }
         }
     }
     if crate::overlay::shown() {

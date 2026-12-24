@@ -1,13 +1,23 @@
 //! TENSOR's own frame generation: one to five pictures between two of the title's, made of both, of the title's motion
-//! vectors and of its depth. For cards on which the others cost too much or do not run at all: no optical flow, no
-//! library of a vendor's, one picture's worth of small textures.
+//! vectors, of its depth and of the way its camera went. For cards on which the others cost too much or do not run at all: no
+//! optical flow, no library of a vendor's.
 //!
-//! The programs are `lightfg.hlsl`, one for each pass. What a pass reads, writes and clears, where it runs and what the
-//! textures between the passes are stands in one table ([`PASSES`], [`OWN`]): the barriers, the views and the textures all
-//! follow from it, so a program that wants another texture is a line there. The pictures are shown by [`crate::lightshow`],
-//! which also says on which queue this is recorded.
+//! The programs are `lightfg.hlsl`, one for each pass. What a pass reads and writes, how often it runs and at what size, and
+//! what the textures between the passes are stands in one table ([`PASSES`], [`OWN`]): the barriers, the views, the clears and
+//! the textures all follow from it. The file of the programs says the same in its lines `//@`, by which the bench runs them; a
+//! test holds the two together. The pictures are shown by [`crate::lightshow`], which also says on which queue this is
+//! recorded.
 //!
-//! `LARP_LIGHTFG_HLSL=<file>` takes the programs from a file and again whenever it changes, for the bench.
+//! Of what stands still the camera alone tells where it was, by a matrix ([`View::picture_to_picture_of`]); the title's vector
+//! counts for what moves by itself. Where the title gives no camera the matrices are of one that stood still: whatever went
+//! anywhere in the picture then moved by itself.
+//!
+//! The passes work on a grid of pixels: as many as the title draws, or fewer where it draws more than they have numbers for or
+//! than a small card should pay for ([`grid`]). The first pass brings the title's depth and vectors to it.
+//!
+//! `LARP_LIGHTFG_HLSL=<file>` takes the programs from a file and again whenever it changes, for the bench; its table has to be
+//! the one here. `LARP_LIGHTFG_GRID=<pixels>` is the most the grid may have. `LARP_LIGHTFG_CAMERA=0` does without the camera
+//! ([`crate::live`]).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -17,20 +27,32 @@ use std::time::SystemTime;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use crate::dlssfg::View;
 use crate::host::transition;
 use crate::light::{near_plane, read_as, read_view, written_view};
 
 const SOURCE: &str = include_str!("lightfg.hlsl");
 
-/// The sizes a pass runs at and a texture has.
+static CAMERA: crate::live::Live = crate::live::Live::new("LARP_LIGHTFG_CAMERA", true);
+
+/// What a pass runs over and a texture has the size of: all of it, or a part of each side, rounded up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Size {
-    /// What the title draws at.
+    /// The grid's.
     Drawn,
-    /// The field's: half of that, rounded up.
-    Field,
     /// The picture's.
     Shown,
+}
+
+/// How often a pass runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum When {
+    /// Once for each of the title's frames, with an older one or without: the next frame reads some of what it writes.
+    Frame,
+    /// Once between two of them.
+    Pair,
+    /// For every picture made.
+    Picture,
 }
 
 /// A texture a pass names.
@@ -44,91 +66,180 @@ enum Of {
     Was,
     /// The picture to make.
     Made,
-    /// One of [`OWN`] by its place there: this pair's, and, where a texture is kept in turns, the pair's before.
+    /// One of [`OWN`] by its place there: this frame's, and, where a texture is kept in turns, the frame's before.
     Own(usize),
     OwnBefore(usize),
 }
 
 /// A texture between the passes.
 struct Own {
-    size: Size,
+    name: &'static str,
     format: DXGI_FORMAT,
-    /// Two that take turns: the one written for this pair is read again for the next.
+    size: Size,
+    part: u32,
+    /// Two that take turns: the one written for this frame is read again for the next.
     turns: bool,
+    /// Set to 0 ahead of the pass that writes it.
+    cleared: bool,
 }
 
 struct Pass {
-    at: Size,
+    when: When,
+    size: Size,
+    part: u32,
     /// t0, t1, ... and u0, u1, ...
     reads: &'static [Of],
     writes: &'static [Of],
-    /// Set to 0 ahead of the pass; a texture of whole numbers.
-    clears: &'static [Of],
 }
 
-/// The field as the pixels of the newer frame land in it half way; the nearest and the farthest thing at each of its places,
-/// with their way and distance; the distances of both frames; the ways of both, by which a road is told from the car over
-/// it; and the field of what has left the picture since the older frame.
-const THROWN: usize = 0;
-const FRONT: usize = 1;
-const BACK: usize = 2;
-const SOLID: usize = 3;
-const MOVED: usize = 4;
-const LEFT: usize = 5;
-const OWN: [Own; 6] = [
-    Own { size: Size::Field, format: DXGI_FORMAT_R32_UINT, turns: false },
-    Own { size: Size::Field, format: DXGI_FORMAT_R16G16B16A16_FLOAT, turns: false },
-    Own { size: Size::Field, format: DXGI_FORMAT_R16G16B16A16_FLOAT, turns: false },
-    Own { size: Size::Drawn, format: DXGI_FORMAT_R16_FLOAT, turns: true },
-    Own { size: Size::Drawn, format: DXGI_FORMAT_R16G16_FLOAT, turns: true },
-    Own { size: Size::Field, format: DXGI_FORMAT_R32_UINT, turns: false },
+// The textures, and the passes in their order: the number of one is what `PASS` is defined as for its program. What each is
+// for stands at its pass in `lightfg.hlsl`.
+// <table>
+const THING: usize = 0;
+const WAY: usize = 1;
+const MOVER: usize = 2;
+const SPOT: usize = 3;
+const NEAR: usize = 4;
+const VOTES: usize = 5;
+const CAST: usize = 6;
+const BACK: usize = 7;
+const GOING: usize = 8;
+const GONE: usize = 9;
+const RIM: usize = 10;
+const OUTER: usize = 11;
+const THROWN: usize = 12;
+const FOUND: usize = 13;
+const OFF: usize = 14;
+const FROM: usize = 15;
+const SIDE: usize = 16;
+const DIM: usize = 17;
+const OWN: [Own; 18] = [
+    Own { name: "thing", format: DXGI_FORMAT_R16_FLOAT, size: Size::Drawn, part: 1, turns: true, cleared: false },
+    Own { name: "way", format: DXGI_FORMAT_R16G16_FLOAT, size: Size::Drawn, part: 1, turns: false, cleared: false },
+    Own { name: "mover", format: DXGI_FORMAT_R16G16B16A16_FLOAT, size: Size::Drawn, part: 16, turns: true, cleared: false },
+    Own { name: "spot", format: DXGI_FORMAT_R16G16B16A16_FLOAT, size: Size::Drawn, part: 16, turns: false, cleared: false },
+    Own { name: "near", format: DXGI_FORMAT_R16G16B16A16_FLOAT, size: Size::Drawn, part: 16, turns: false, cleared: false },
+    Own { name: "votes", format: DXGI_FORMAT_R16G16_FLOAT, size: Size::Drawn, part: 16, turns: true, cleared: false },
+    Own { name: "cast", format: DXGI_FORMAT_R16G16B16A16_FLOAT, size: Size::Drawn, part: 16, turns: false, cleared: false },
+    Own { name: "back", format: DXGI_FORMAT_R32_UINT, size: Size::Drawn, part: 1, turns: false, cleared: true },
+    Own { name: "going", format: DXGI_FORMAT_R16G16B16A16_FLOAT, size: Size::Drawn, part: 1, turns: false, cleared: false },
+    Own { name: "gone", format: DXGI_FORMAT_R16G16B16A16_FLOAT, size: Size::Drawn, part: 1, turns: false, cleared: false },
+    Own { name: "rim", format: DXGI_FORMAT_R8G8B8A8_UNORM, size: Size::Drawn, part: 1, turns: false, cleared: false },
+    Own { name: "outer", format: DXGI_FORMAT_R8G8_UNORM, size: Size::Drawn, part: 1, turns: false, cleared: false },
+    Own { name: "thrown", format: DXGI_FORMAT_R32_UINT, size: Size::Drawn, part: 1, turns: false, cleared: true },
+    Own { name: "found", format: DXGI_FORMAT_R16G16B16A16_FLOAT, size: Size::Drawn, part: 1, turns: false, cleared: false },
+    Own { name: "off", format: DXGI_FORMAT_R16G16_FLOAT, size: Size::Drawn, part: 1, turns: false, cleared: false },
+    Own { name: "from", format: DXGI_FORMAT_R16G16B16A16_FLOAT, size: Size::Drawn, part: 1, turns: false, cleared: false },
+    Own { name: "side", format: DXGI_FORMAT_R16G16_FLOAT, size: Size::Drawn, part: 1, turns: false, cleared: false },
+    Own { name: "dim", format: DXGI_FORMAT_R8G8B8A8_UNORM, size: Size::Drawn, part: 1, turns: false, cleared: false },
 ];
-
-/// The passes in their order; the number of one is what `PASS` is defined as for its program.
-const PASSES: [Pass; 3] = [
+const PASSES: [Pass; 11] = [
     Pass {
-        at: Size::Drawn,
-        reads: &[Of::Depth, Of::Vectors, Of::OwnBefore(SOLID), Of::OwnBefore(MOVED)],
-        writes: &[Of::Own(THROWN), Of::Own(SOLID), Of::Own(MOVED), Of::Own(LEFT)],
-        clears: &[Of::Own(THROWN), Of::Own(LEFT)],
+        when: When::Frame,
+        size: Size::Drawn, part: 1,
+        reads: &[Of::Depth, Of::Vectors],
+        writes: &[Of::Own(THING), Of::Own(WAY)],
     },
     Pass {
-        at: Size::Field,
-        reads: &[
-            Of::Own(THROWN),
-            Of::Own(SOLID),
-            Of::Vectors,
-            Of::OwnBefore(SOLID),
-            Of::Own(LEFT),
-            Of::OwnBefore(MOVED),
-        ],
-        writes: &[Of::Own(FRONT), Of::Own(BACK)],
-        clears: &[],
+        when: When::Frame,
+        size: Size::Drawn, part: 2,
+        reads: &[Of::Own(THING), Of::OwnBefore(THING), Of::Own(WAY)],
+        writes: &[Of::Own(MOVER), Of::Own(SPOT)],
     },
     Pass {
-        at: Size::Shown,
+        when: When::Pair,
+        size: Size::Drawn, part: 16,
+        reads: &[Of::Own(MOVER), Of::Own(SPOT)],
+        writes: &[Of::Own(NEAR)],
+    },
+    Pass {
+        when: When::Pair,
+        size: Size::Drawn, part: 1,
+        reads: &[Of::Own(THING), Of::OwnBefore(THING), Of::Own(WAY)],
+        writes: &[Of::Own(BACK)],
+    },
+    Pass {
+        when: When::Pair,
+        size: Size::Drawn, part: 1,
+        reads: &[Of::Own(THING), Of::OwnBefore(THING), Of::Own(WAY), Of::Own(MOVER), Of::OwnBefore(MOVER), Of::Own(BACK)],
+        writes: &[Of::Own(GOING), Of::Own(GONE), Of::Own(RIM), Of::Own(OUTER)],
+    },
+    Pass {
+        when: When::Pair,
+        size: Size::Drawn, part: 2,
         reads: &[
             Of::Now,
             Of::Was,
-            Of::Own(FRONT),
-            Of::Own(BACK),
-            Of::Own(SOLID),
-            Of::OwnBefore(SOLID),
-            Of::Vectors,
-            Of::OwnBefore(MOVED),
+            Of::Own(THING),
+            Of::OwnBefore(THING),
+            Of::Own(GOING),
+            Of::Own(NEAR),
+            Of::OwnBefore(VOTES),
         ],
+        writes: &[Of::Own(VOTES)],
+    },
+    Pass {
+        when: When::Pair,
+        size: Size::Drawn, part: 16,
+        reads: &[Of::Own(NEAR), Of::Own(VOTES)],
+        writes: &[Of::Own(CAST)],
+    },
+    Pass {
+        when: When::Picture,
+        size: Size::Drawn, part: 1,
+        reads: &[Of::Own(THING), Of::OwnBefore(THING), Of::Own(GOING), Of::Own(GONE), Of::Own(OUTER)],
+        writes: &[Of::Own(THROWN)],
+    },
+    Pass {
+        when: When::Picture,
+        size: Size::Drawn, part: 1,
+        reads: &[Of::Own(THROWN), Of::Own(THING), Of::OwnBefore(THING), Of::Own(GOING), Of::Own(GONE)],
+        writes: &[Of::Own(FOUND), Of::Own(OFF)],
+    },
+    Pass {
+        when: When::Picture,
+        size: Size::Drawn, part: 1,
+        reads: &[
+            Of::Now,
+            Of::Was,
+            Of::Own(FOUND),
+            Of::Own(OFF),
+            Of::Own(THING),
+            Of::OwnBefore(THING),
+            Of::Own(CAST),
+            Of::Own(RIM),
+        ],
+        writes: &[Of::Own(FROM), Of::Own(SIDE), Of::Own(DIM)],
+    },
+    Pass {
+        when: When::Picture,
+        size: Size::Shown, part: 1,
+        reads: &[Of::Now, Of::Was, Of::Own(FROM), Of::Own(SIDE), Of::Own(DIM)],
         writes: &[Of::Made],
-        clears: &[],
     },
 ];
+// </table>
 
 /// Every program runs in groups of 8 x 8.
 const GROUP: u32 = 8;
 
 /// The views of a pass: as many as the pass with the most reads and writes.
-const READ: u32 = 8;
-const WRITTEN: u32 = 4;
+const READ: u32 = most(false);
+const WRITTEN: u32 = most(true);
 const TABLE: u32 = READ + WRITTEN;
+
+const fn most(written: bool) -> u32 {
+    let (mut most, mut at) = (0, 0);
+    while at < PASSES.len() {
+        let named = if written { PASSES[at].writes.len() } else { PASSES[at].reads.len() };
+        if named > most {
+            most = named;
+        }
+        at += 1;
+    }
+    most as u32
+}
+
 /// Pictures whose views last until their lists have run.
 const RING: u32 = 64;
 /// The views of a picture.
@@ -140,31 +251,56 @@ const PAIR: u32 = PASSES.len() as u32 * TABLE;
 struct Given {
     drawn: [u32; 2],
     shown: [u32; 2],
-    field: [u32; 2],
-    vectors_size: [u32; 2],
     vectors: [f32; 2],
     jitter: [f32; 2],
     jitter_was: [f32; 2],
     near: f32,
-    far: f32,
-    flags: u32,
-    step: u32,
     share: f32,
-    spare: f32,
+    flags: u32,
+    spare0: u32,
+    /// The tangent of half the height of the field of view (0: not known), and nothing.
+    spare: [f32; 2],
+    to_was: [[f32; 4]; 4],
+    to_now: [[f32; 4]; 4],
+    /// The size the title draws at; `drawn` is the grid's.
+    told: [u32; 2],
 }
 
 const CONSTANTS: u32 = (size_of::<Given>() / 4) as u32;
-const _: () = assert!(CONSTANTS == 20);
+const _: () = assert!(CONSTANTS == 50);
 
-/// [`Given::flags`]. (The second is for a picture made without an older one, which this layer has not to make.)
-const NOT_INVERTED: u32 = 1;
-const NOTHING_BEFORE: u32 = 2;
+/// [`Given::flags`]: the matrices are not of the title's camera; there is no older frame. (The programs need neither, so far.)
+const NO_CAMERA: u32 = 1;
+const NOTHING_BEFORE: u32 = 4;
 
-/// A pixel's number in the field takes 21 bits: of a larger picture every second pixel of each side goes in.
-const MOST_NUMBERS: u64 = 1 << 21;
+/// The way of a camera that stood still.
+const STILL: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
-/// The far plane, where the title names none of use.
-const FARTHEST: f32 = 20_000.0;
+/// The most pixels of the grid: the number of one takes 21 bits in the programs.
+const MOST: u64 = (1 << 21) - 1;
+/// And on a card of less than 5 GB: a title that draws 1478x831 pays 45 MB instead of 77 for the passes and two thirds of their
+/// time, and the pictures look the same.
+const MOST_ON_A_SMALL_CARD: u64 = 720_000;
+
+/// The grid of a title that draws at `drawn`, on this card.
+pub(crate) fn grid(drawn: [u32; 2]) -> [u32; 2] {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("LARP_LIGHTFG_GRID").ok().and_then(|v| v.trim().parse().ok()).filter(|&most| most > 0));
+    let most = asked.unwrap_or_else(|| if crate::room::for_this_card() { MOST_ON_A_SMALL_CARD } else { MOST });
+    grid_of(drawn, most.min(MOST))
+}
+
+/// `told` itself, or a size of the same shape with no more than `most` pixels.
+fn grid_of(told: [u32; 2], most: u64) -> [u32; 2] {
+    let [width, height] = told.map(|side| u64::from(side.max(1)));
+    if width * height <= most {
+        return [width as u32, height as u32];
+    }
+    let less = (most as f64 / (width * height) as f64).sqrt();
+    let [width, height] = [width, height].map(|side| ((side as f64 * less) as u64).max(1));
+    // (Only of a strip a pixel wide, or by the last digit of the root, are there still too many.)
+    if width > height { [(most / height).min(width) as u32, height as u32] } else { [width as u32, (most / width).min(height) as u32] }
+}
 
 /// What a frame's upscaler dispatch told of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,41 +314,106 @@ pub(crate) struct Told {
     pub jitter: [f32; 2],
     pub planes: [f32; 2],
     pub inverted: bool,
+    /// The title's camera, if it is known.
+    pub view: Option<View>,
 }
 
-/// `was`: the jitter of the frame before, if the older picture and its distances belong to it.
-/// `share`: how far the picture to make is on the way from the newer frame to the older.
-fn given(now: &Told, was: Option<[f32; 2]>, share: f32) -> Given {
+/// Whether the programs can go by such a frame, or why not: then its picture is shown as it is.
+pub(crate) fn takes(told: &Told) -> Result<(), String> {
+    if !told.inverted {
+        return Err("their depth does not run from 1 at the near plane to 0".to_owned());
+    }
+    if told.vectors_size != told.drawn {
+        return Err(format!("their motion vectors are of {:?} pixels, their depth is of {:?}", told.vectors_size, told.drawn));
+    }
+    Ok(())
+}
+
+/// `was`: the frame before, if the older picture and what is kept from frame to frame are its.
+/// `share`: how far the picture to make is on the way from the newer frame to the older. `grid`: that of the textures.
+fn given(now: &Told, was: Option<&Told>, share: f32, grid: [u32; 2]) -> Given {
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let over = |v: f32, side: u32| v / side.max(1) as f32;
-    let jitter = |of: [f32; 2]| [over(of[0], now.drawn[0]), over(of[1], now.drawn[1])];
-    let far = now.planes.into_iter().filter(|p| p.is_finite() && *p > 0.0).fold(0.0, f32::max);
+    let jitter = |of: &Told| [over(of.jitter[0], of.drawn[0]), over(of.jitter[1], of.drawn[1])];
+    let views = was.and_then(|was| now.view.zip(was.view)).filter(|_| CAMERA.on());
+    let [to_was, to_now] = views.map_or([STILL; 2], |(now, was)| [now.picture_to_picture_of(&was), was.picture_to_picture_of(&now)]);
     Given {
-        drawn: now.drawn,
+        drawn: grid,
         shown: now.shown,
-        field: side_of(Size::Field, now.drawn, now.shown),
-        vectors_size: now.vectors_size,
-        vectors: [
-            over(scale(now.vectors_scale[0]), now.vectors_size[0]),
-            over(scale(now.vectors_scale[1]), now.vectors_size[1]),
-        ],
-        jitter: jitter(now.jitter),
-        jitter_was: jitter(was.unwrap_or(now.jitter)),
+        // Without an older frame nothing went anywhere: the vectors tell the way to a picture that does not count.
+        vectors: if was.is_some() {
+            [over(scale(now.vectors_scale[0]), now.vectors_size[0]), over(scale(now.vectors_scale[1]), now.vectors_size[1])]
+        } else {
+            [0.0; 2]
+        },
+        jitter: jitter(now),
+        jitter_was: jitter(was.unwrap_or(now)),
         near: near_plane(now.planes),
-        far: if far > 10.0 { far.min(FARTHEST) } else { FARTHEST },
-        flags: if now.inverted { 0 } else { NOT_INVERTED } | if was.is_none() { NOTHING_BEFORE } else { 0 },
-        step: if u64::from(now.drawn[0]) * u64::from(now.drawn[1]) > MOST_NUMBERS { 2 } else { 1 },
         share,
-        spare: 0.0,
+        flags: if views.is_none() { NO_CAMERA } else { 0 } | if was.is_none() { NOTHING_BEFORE } else { 0 },
+        spare0: 0,
+        spare: [now.view.map_or(0.0, |view| (view.fov / 2.0).tan()), 0.0],
+        to_was,
+        to_now,
+        told: now.drawn,
     }
 }
 
-fn side_of(size: Size, drawn: [u32; 2], shown: [u32; 2]) -> [u32; 2] {
+fn side_of(size: Size, part: u32, grid: [u32; 2], shown: [u32; 2]) -> [u32; 2] {
     match size {
-        Size::Drawn => drawn,
-        Size::Field => drawn.map(|side| side.div_ceil(2)),
+        Size::Drawn => grid,
         Size::Shown => shown,
     }
+    .map(|side| side.div_ceil(part))
+}
+
+/// The table as the lines `//@` of the programs' file have it.
+fn table() -> Vec<String> {
+    let format = |format| match format {
+        DXGI_FORMAT_R32G32B32A32_FLOAT => "rgba32f",
+        DXGI_FORMAT_R16G16B16A16_FLOAT => "rgba16f",
+        DXGI_FORMAT_R16G16_FLOAT => "rg16f",
+        DXGI_FORMAT_R16_FLOAT => "r16f",
+        DXGI_FORMAT_R32_FLOAT => "r32f",
+        DXGI_FORMAT_R32_UINT => "r32u",
+        DXGI_FORMAT_R11G11B10_FLOAT => "r11",
+        DXGI_FORMAT_R8G8B8A8_UNORM => "rgba8",
+        DXGI_FORMAT_R8G8_UNORM => "rg8",
+        DXGI_FORMAT_R8_UNORM => "r8",
+        _ => "?",
+    };
+    let sized = |size, part| {
+        let of = if size == Size::Drawn { "drawn" } else { "shown" };
+        if part == 1 { of.to_owned() } else { format!("{of}/{part}") }
+    };
+    let name = |of: &Of| match *of {
+        Of::Depth => "depth".to_owned(),
+        Of::Vectors => "vectors".to_owned(),
+        Of::Now => "now".to_owned(),
+        Of::Was => "was".to_owned(),
+        Of::Made => "made".to_owned(),
+        Of::Own(at) => OWN[at].name.to_owned(),
+        Of::OwnBefore(at) => format!("{}.was", OWN[at].name),
+    };
+    let names = |of: &[Of]| of.iter().map(name).collect::<Vec<_>>().join(" ");
+    let own = OWN.iter().map(|own| {
+        let (keep, clear) = (if own.turns { " keep" } else { "" }, if own.cleared { " clear" } else { "" });
+        format!("tex {} {} {}{keep}{clear}", own.name, format(own.format), sized(own.size, own.part))
+    });
+    let passes = PASSES.iter().enumerate().map(|(number, pass)| {
+        let when = match pass.when {
+            When::Frame => "first",
+            When::Pair => "pair",
+            When::Picture => "each",
+        };
+        format!("pass {number} {when} {} : {} : {}", sized(pass.size, pass.part), names(pass.reads), names(pass.writes))
+    });
+    own.chain(passes).collect()
+}
+
+/// The table a file of programs says it is for.
+fn table_of(source: &str) -> Vec<String> {
+    source.lines().filter_map(|line| line.strip_prefix("//@")).map(|line| line.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
 }
 
 /// Bytes of a texel of the formats in use here.
@@ -227,9 +428,9 @@ fn texel(format: DXGI_FORMAT) -> u64 {
 }
 
 /// What the textures of a size take of the card: those between the passes, and the two pictures.
-pub(crate) fn bytes(drawn: [u32; 2], shown: [u32; 2], format: DXGI_FORMAT) -> [u64; 2] {
+pub(crate) fn bytes(grid: [u32; 2], shown: [u32; 2], format: DXGI_FORMAT) -> [u64; 2] {
     let of = |size: [u32; 2], format| u64::from(size[0]) * u64::from(size[1]) * texel(format);
-    let small = OWN.iter().map(|own| of(side_of(own.size, drawn, shown), own.format) * if own.turns { 2 } else { 1 }).sum();
+    let small = OWN.iter().map(|own| of(side_of(own.size, own.part, grid, shown), own.format) * if own.turns { 2 } else { 1 }).sum();
     [small, 2 * of(shown, format)]
 }
 
@@ -294,6 +495,9 @@ fn compile(source: &str, pass: usize) -> windows::core::Result<Vec<u8>> {
 }
 
 fn make(device: &ID3D12Device, root: &ID3D12RootSignature, source: &str) -> windows::core::Result<All> {
+    if table_of(source) != table() {
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, "its table is not the layer's"));
+    }
     let one = |pass: usize| {
         let code = compile(source, pass)?;
         // SAFETY: the description points at the live code and root signature.
@@ -416,9 +620,9 @@ pub(crate) const PAST_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIX
 /// The state the made picture and the textures between the passes are in between two recordings.
 pub(crate) const MADE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
-/// The textures of ours for one size of picture and of what is drawn.
+/// The textures of ours for one size of picture and one of the grid.
 pub(crate) struct Textures {
-    pub(crate) drawn: [u32; 2],
+    pub(crate) grid: [u32; 2],
     pub(crate) shown: [u32; 2],
     pub(crate) format: DXGI_FORMAT,
     /// The title's picture before this one, without its interface ([`PAST_REST`]).
@@ -468,23 +672,23 @@ fn texture(
 impl Textures {
     pub(crate) fn new(
         device: &ID3D12Device,
-        drawn: [u32; 2],
+        grid: [u32; 2],
         shown: [u32; 2],
         format: DXGI_FORMAT,
         waits: u32,
     ) -> windows::core::Result<Textures> {
-        let [small, pictures] = bytes(drawn, shown, format);
+        let [small, pictures] = bytes(grid, shown, format);
         crate::room::for_many(small + pictures + pictures / 2 * u64::from(waits));
         let written = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let own = OWN
             .iter()
             .map(|own| {
-                let one = || texture(device, side_of(own.size, drawn, shown), own.format, written, MADE_REST);
+                let one = || texture(device, side_of(own.size, own.part, grid, shown), own.format, written, MADE_REST);
                 Ok([Some(one()?), if own.turns { Some(one()?) } else { None }])
             })
             .collect::<windows::core::Result<Vec<_>>>()?;
         Ok(Textures {
-            drawn,
+            grid,
             shown,
             format,
             past: texture(device, shown, format, D3D12_RESOURCE_FLAG_NONE, PAST_REST)?,
@@ -496,11 +700,11 @@ impl Textures {
         })
     }
 
-    pub(crate) fn fit(&self, drawn: [u32; 2], shown: [u32; 2], format: DXGI_FORMAT, waits: u32) -> bool {
-        (self.drawn, self.shown, self.format, self.waiting.len() as u32) == (drawn, shown, format, waits)
+    pub(crate) fn fit(&self, grid: [u32; 2], shown: [u32; 2], format: DXGI_FORMAT, waits: u32) -> bool {
+        (self.grid, self.shown, self.format, self.waiting.len() as u32) == (grid, shown, format, waits)
     }
 
-    /// The texture `of` names for the pair of number `turn`, among ours.
+    /// The texture `of` names for the frame of number `turn`, among ours.
     fn own(&self, of: Of, turn: usize) -> Option<&ID3D12Resource> {
         let (at, turn) = match of {
             Of::Own(at) => (at, turn),
@@ -528,10 +732,10 @@ impl<'a> States<'a> {
 }
 
 /// Records the passes into `list`, an open direct list of ours: `depth` and `vectors` readable by compute programs, `now`
-/// too (viewed as `textures.format`), `textures` in their states of rest, in which they are left. `was` is the jitter of
-/// the frame before, if `textures.past` is its picture and the pair before this one was recorded (`turn` counts them);
-/// without it only what the next pair reads is written, and no picture is made. `share` as [`given`] has it; for a second
-/// picture of the same pair this is recorded again, behind the first, with the same `turn`.
+/// too (viewed as `textures.format`), `textures` in their states of rest, in which they are left. `was` is the frame before,
+/// if `textures.past` is its picture and it was recorded here with the `turn` before this one (they are counted); without it
+/// only what the next frame reads is written, and no picture is made. `share` as [`given`] has it. For another picture of the
+/// same two frames this is recorded `again`, behind the first, with the same `turn`: then only the passes of a picture are.
 /// False: the programs are not there and nothing was recorded.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
@@ -542,12 +746,13 @@ pub(crate) fn record(
     vectors: &ID3D12Resource,
     now: &ID3D12Resource,
     told: &Told,
-    was: Option<[f32; 2]>,
+    was: Option<&Told>,
     share: f32,
     turn: usize,
+    again: bool,
 ) -> bool {
     let Some(Ok(programs)) = PROGRAMS.get() else { return false };
-    let given = given(told, was, share);
+    let given = given(told, was, share, textures.grid);
     let base = programs.next.fetch_add(1, Relaxed) % RING * PAIR;
     // SAFETY: plain queries of live heaps.
     let (cpu, gpu, clear) = unsafe {
@@ -581,7 +786,14 @@ pub(crate) fn record(
         list.SetComputeRootSignature(&programs.root);
         list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const given).cast(), 0);
         for (number, pass) in PASSES.iter().enumerate() {
-            if was.is_none() && pass.writes.contains(&Of::Made) {
+            let runs = match pass.when {
+                When::Frame => !again,
+                When::Pair => !again && was.is_some(),
+                When::Picture => was.is_some(),
+            };
+            // What a pass that is left out here keeps for the next frame is of another scene by then: nothing.
+            let clears = |o: Of| matches!(o, Of::Own(at) if if runs { OWN[at].cleared } else { OWN[at].turns });
+            if !runs && (again || was.is_some() || !pass.writes.iter().any(|&o| clears(o))) {
                 continue;
             }
             let table = base + number as u32 * TABLE;
@@ -601,7 +813,7 @@ pub(crate) fn record(
                     crate::shows::wrote(at, named.map(|n| n.1), "as frame generation writes it");
                 }
             }
-            let reads = pass.reads.iter().filter(|o| matches!(o, Of::Own(_) | Of::OwnBefore(_)));
+            let reads = pass.reads.iter().filter(|o| runs && matches!(o, Of::Own(_) | Of::OwnBefore(_)));
             let mut barriers: Vec<_> = reads
                 .filter_map(|&o| states.to(textures.own(o, turn)?, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
                 .collect();
@@ -609,15 +821,18 @@ pub(crate) fn record(
             if !barriers.is_empty() {
                 list.ResourceBarrier(&barriers);
             }
-            for &o in pass.clears {
-                let (Some(texture), Some(place)) = (textures.own(o, turn), pass.writes.iter().position(|w| *w == o)) else { continue };
-                let place = READ + place as u32;
+            // (Bits of 0, which are the number 0 in every format of the table.)
+            for (place, &o) in (READ..).zip(pass.writes).filter(|(_, o)| clears(**o)) {
+                let Some(texture) = textures.own(o, turn) else { continue };
                 list.ClearUnorderedAccessViewUint(on_card(table + place), slot(clear, place), texture, &[0; 4], &[]);
                 list.ResourceBarrier(&[behind_write(texture)]);
             }
+            if !runs {
+                continue;
+            }
             list.SetPipelineState(&all[number]);
             list.SetComputeRootDescriptorTable(1, on_card(table));
-            let [x, y] = side_of(pass.at, told.drawn, told.shown).map(|side| side.div_ceil(GROUP));
+            let [x, y] = side_of(pass.size, pass.part, textures.grid, told.shown).map(|side| side.div_ceil(GROUP));
             list.Dispatch(x, y, 1);
         }
         let named: Vec<_> = states.0.iter().map(|s| s.0).collect();
@@ -646,6 +861,7 @@ fn behind_write(texture: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dlssfg::Camera;
 
     #[test]
     fn the_programs_compile() {
@@ -655,51 +871,141 @@ mod tests {
         }
     }
 
-    /// The table against itself: every texture is written before it is read, none is read and written by one pass, each
-    /// pass fits the views there are, and only what a pass writes is cleared for it.
+    /// The file of the programs has the table that is here: what the bench tried is what runs.
+    #[test]
+    fn the_programs_table_is_the_one_here() {
+        let (theirs, ours) = (table_of(SOURCE), table());
+        for (theirs, ours) in theirs.iter().zip(&ours) {
+            assert_eq!(theirs, ours);
+        }
+        assert_eq!(theirs.len(), ours.len());
+    }
+
+    /// The table against itself: every texture is written by one pass, and by one that has run by then where another reads
+    /// it; none is read and written by one pass; a pass of the title's frame does without the older one's picture.
     #[test]
     fn the_table_holds_together() {
-        let mut written = Vec::new();
+        let order = |when| [When::Frame, When::Pair, When::Picture].iter().position(|&w| w == when);
+        let mut written: Vec<(usize, When)> = Vec::new();
+        let mut read = Vec::new();
+        let mut before = When::Frame;
         for (number, pass) in PASSES.iter().enumerate() {
-            assert!(pass.reads.len() <= READ as usize && pass.writes.len() <= WRITTEN as usize, "pass {number}");
+            assert!(order(pass.when) >= order(before), "pass {number} stands behind passes that run more often");
+            before = pass.when;
             for of in pass.reads {
                 assert!(!pass.writes.contains(of), "pass {number} reads what it writes: {of:?}");
                 match of {
-                    Of::Own(at) => assert!(written.contains(at), "pass {number} reads {at} before it is written"),
-                    Of::OwnBefore(at) => assert!(OWN[*at].turns, "pass {number}: nothing is kept of {at}"),
+                    Of::Own(at) => {
+                        assert!(written.iter().any(|(own, _)| own == at), "pass {number} reads {} before it is written", OWN[*at].name);
+                        read.push(*at);
+                    }
+                    Of::OwnBefore(at) => {
+                        assert!(OWN[*at].turns, "pass {number}: nothing is kept of {}", OWN[*at].name);
+                        read.push(*at);
+                    }
+                    Of::Was => assert_ne!(pass.when, When::Frame, "pass {number} reads a picture that may not be there"),
                     Of::Made => panic!("pass {number} reads the picture to make"),
-                    _ => {}
+                    Of::Depth | Of::Vectors | Of::Now => {}
                 }
             }
             for of in pass.writes {
                 match of {
-                    Of::Own(at) => written.push(*at),
-                    Of::Made => {}
+                    Of::Own(at) => {
+                        assert!(written.iter().all(|(own, _)| own != at), "{} is written twice", OWN[*at].name);
+                        written.push((*at, pass.when));
+                    }
+                    Of::Made => assert_eq!(number, PASSES.len() - 1),
                     other => panic!("pass {number} writes {other:?}"),
                 }
             }
-            for of in pass.clears {
-                assert!(pass.writes.contains(of), "pass {number} clears what it does not write");
-                assert!(matches!(of, Of::Own(at) if OWN[*at].format == DXGI_FORMAT_R32_UINT));
-            }
         }
         assert!(PASSES[PASSES.len() - 1].writes.contains(&Of::Made));
-        assert!((0..OWN.len()).all(|at| written.contains(&at)));
+        for (at, own) in OWN.iter().enumerate() {
+            assert!(read.contains(&at), "nothing reads {}", own.name);
+            let (_, when) = written.iter().find(|(own, _)| *own == at).unwrap_or_else(|| panic!("nothing writes {}", own.name));
+            assert!(!own.turns || *when != When::Picture, "{} would be another picture's, not another frame's", own.name);
+        }
     }
 
-    /// Each program names as many textures as its line of the table.
+    /// What a compiled program binds, as (register, name) of its textures to read and to write, and its constants, as (first
+    /// byte, bytes, name).
+    fn bound(pass: usize) -> ([Vec<(u32, String)>; 2], Vec<(u32, u32, String)>) {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DReflect;
+        use windows::Win32::Graphics::Direct3D::{D3D_SIT_TEXTURE, D3D_SIT_UAV_RWTYPED};
+        use windows::core::Interface;
+        let code = compile(SOURCE, pass).unwrap();
+        let (mut textures, mut constants) = ([Vec::new(), Vec::new()], Vec::new());
+        // SAFETY: the code lives through it; the descriptions' names are the reflection's, copied while it lives.
+        unsafe {
+            let mut of = std::ptr::null_mut();
+            D3DReflect(code.as_ptr().cast(), code.len(), &ID3D12ShaderReflection::IID, &mut of).unwrap();
+            let of = ID3D12ShaderReflection::from_raw(of);
+            let mut desc = D3D12_SHADER_DESC::default();
+            of.GetDesc(&mut desc).unwrap();
+            for number in 0..desc.BoundResources {
+                let mut bound = D3D12_SHADER_INPUT_BIND_DESC::default();
+                of.GetResourceBindingDesc(number, &mut bound).unwrap();
+                let named = (bound.BindPoint, bound.Name.to_string().unwrap());
+                match bound.Type {
+                    D3D_SIT_TEXTURE => textures[0].push(named),
+                    D3D_SIT_UAV_RWTYPED => textures[1].push(named),
+                    _ => {}
+                }
+            }
+            let given = of.GetConstantBufferByIndex(0).unwrap();
+            let mut desc = D3D12_SHADER_BUFFER_DESC::default();
+            given.GetDesc(&mut desc).unwrap();
+            for number in 0..desc.Variables {
+                let mut one = D3D12_SHADER_VARIABLE_DESC::default();
+                given.GetVariableByIndex(number).unwrap().GetDesc(&mut one).unwrap();
+                constants.push((one.StartOffset, one.Size, one.Name.to_string().unwrap()));
+            }
+        }
+        (textures, constants)
+    }
+
+    /// Each program names as many textures as its line of the table, uses no others, and its constants lie as they are
+    /// handed over.
     #[test]
     fn the_programs_bind_what_the_table_names() {
-        // (Only the lines of the pass's own part are looked at.)
+        use std::mem::offset_of;
+        let given = [
+            (offset_of!(Given, drawn), 8, "g_drawn"),
+            (offset_of!(Given, shown), 8, "g_shown"),
+            (offset_of!(Given, vectors), 8, "g_vectors"),
+            (offset_of!(Given, jitter), 8, "g_jitter"),
+            (offset_of!(Given, jitter_was), 8, "g_jitter_was"),
+            (offset_of!(Given, near), 4, "g_near"),
+            (offset_of!(Given, share), 4, "g_share"),
+            (offset_of!(Given, flags), 4, "g_flags"),
+            (offset_of!(Given, spare0), 4, "g_spare0"),
+            (offset_of!(Given, spare), 8, "g_spare"),
+            (offset_of!(Given, to_was), 64, "g_to_was"),
+            (offset_of!(Given, to_now), 64, "g_to_now"),
+            (offset_of!(Given, told), 8, "g_told"),
+        ]
+        .map(|(at, bytes, name)| (at as u32, bytes, name.to_owned()));
         for (number, pass) in PASSES.iter().enumerate() {
-            // (The last one: the bench's own textures stand in such a block of their own before the programs.)
             let source = SOURCE.replace("\r\n", "\n");
-            let (_, part) = source.rsplit_once(&format!("#if PASS == {number}\n")).unwrap_or_else(|| panic!("no part for pass {number}"));
+            let (_, part) = source.split_once(&format!("#if PASS == {number}\n")).unwrap_or_else(|| panic!("no part for pass {number}"));
             let part = part.split("[numthreads").next().unwrap_or(part);
-            let of = |class: char| part.matches(&format!(": register({class}")).count();
-            assert_eq!(of('t'), pass.reads.len(), "pass {number} reads");
-            assert_eq!(of('u'), pass.writes.len(), "pass {number} writes");
+            let ([read, written], constants) = bound(number);
+            for (class, named, used) in [('t', pass.reads, read), ('u', pass.writes, written)] {
+                for at in 0..=named.len() {
+                    let there = part.matches(&format!(": register({class}{at})")).count();
+                    assert_eq!(there, usize::from(at < named.len()), "pass {number}, {class}{at}");
+                }
+                assert!(used.iter().all(|(at, _)| (*at as usize) < named.len()), "pass {number}: {used:?}");
+                assert!(class == 't' || used.len() == named.len(), "pass {number} does not write all it is said to: {used:?}");
+            }
+            assert_eq!(constants, given, "pass {number}");
         }
+    }
+
+    fn view(at: [f32; 3], fov: f32) -> View {
+        let matrix = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [at[0], at[1], at[2], 1.0]];
+        let camera = Camera { matrix, near: 0.05, far: 10000.0, fov_degrees: fov.to_degrees(), aspect: 16.0 / 9.0 };
+        View::new(&camera, [10000.0, 0.05], fov, true).unwrap()
     }
 
     fn told() -> Told {
@@ -709,35 +1015,87 @@ mod tests {
             vectors_size: [1120, 624],
             vectors_scale: [1120.0, -624.0],
             jitter: [0.25, -0.5],
-            planes: [f32::MAX, 0.05],
+            planes: [10000.0, 0.05],
             inverted: true,
+            view: Some(view([0.0; 3], 0.9)),
         }
     }
 
     #[test]
     fn the_constants_follow_the_dispatch() {
-        let now = given(&told(), Some([0.125, 0.0]), 0.5);
-        assert_eq!((now.drawn, now.shown, now.field), ([1120, 624], [1920, 1080], [560, 312]));
+        let before = Told { jitter: [0.125, 0.0], view: Some(view([0.5, 0.0, 0.0], 0.9)), ..told() };
+        let now = given(&told(), Some(&before), 0.5, [862, 480]);
+        assert_eq!((now.drawn, now.told, now.shown), ([862, 480], [1120, 624], [1920, 1080]));
+        assert_eq!((now.flags, now.share), (0, 0.5));
         // Vectors in parts of the picture already come through as they are.
         assert_eq!(now.vectors, [1.0, -1.0]);
         assert_eq!(now.jitter, [0.25 / 1120.0, -0.5 / 624.0]);
         assert_eq!(now.jitter_was, [0.125 / 1120.0, 0.0]);
-        assert_eq!((now.near, now.far, now.flags, now.step), (0.05, FARTHEST, 0, 1));
-        // Nothing before it; a depth the other way round; a picture whose pixels have no numbers left.
-        let plain = Told { inverted: false, planes: [0.1, 5000.0], vectors_scale: [0.0; 2], drawn: [2560, 1440], ..told() };
-        let now = given(&plain, None, 0.5);
-        assert_eq!((now.flags, now.far, now.step), (NOT_INVERTED | NOTHING_BEFORE, 5000.0, 2));
-        assert_eq!(now.jitter_was, now.jitter);
-        assert_eq!(now.vectors, [1.0 / 1120.0, 1.0 / 624.0]);
-        assert!(given(&Told { drawn: [1920, 1080], ..told() }, None, 0.5).step == 1);
-        assert_eq!(given(&Told { drawn: [641, 359], ..told() }, None, 0.5).field, [321, 180]);
+        assert_eq!((now.near, now.spare), (0.05, [0.45f32.tan(), 0.0]));
+        // The older camera stood half a metre to the right: what is ten metres away was seen farther left.
+        let goes = 0.5 / 10.0 / (2.0 * 0.45f32.tan() * 16.0 / 9.0);
+        assert!((now.to_was[3][0] / 10.0 + goes).abs() < 1e-6 && (now.to_now[3][0] / 10.0 - goes).abs() < 1e-6, "{:?}", now.to_was);
+        // In pixels of their own they are taken to parts of the picture; a scale of 0 stands for none.
+        let plain = Told { vectors_scale: [0.0, 2.0], planes: [0.1, 5000.0], ..told() };
+        let now = given(&plain, Some(&before), 0.5, plain.drawn);
+        assert_eq!((now.vectors, now.near), ([1.0 / 1120.0, 2.0 / 624.0], 0.1));
     }
 
-    /// The goal: at 1120x624 drawn and 1920x1080 shown at most 30 MB beside the pictures.
+    /// Without an older frame nothing went anywhere, so what is kept of this one for the next moves nowhere by itself;
+    /// without a camera in both the vectors alone count.
+    #[test]
+    fn a_first_frame_or_an_unknown_camera_stands_still() {
+        let first = given(&told(), None, 0.0, told().drawn);
+        assert_eq!((first.flags, first.vectors, first.jitter_was), (NO_CAMERA | NOTHING_BEFORE, [0.0; 2], first.jitter));
+        assert_eq!((first.to_was, first.to_now), (STILL, STILL));
+        let blind = Told { view: None, ..told() };
+        for (now, was) in [(told(), blind), (blind, told()), (blind, blind)] {
+            let now = given(&now, Some(&was), 0.5, now.drawn);
+            assert_eq!((now.flags, now.vectors, now.to_was, now.to_now), (NO_CAMERA, [1.0, -1.0], STILL, STILL));
+        }
+        assert_eq!(given(&blind, Some(&told()), 0.5, blind.drawn).spare[0], 0.0);
+    }
+
+    #[test]
+    fn frames_the_programs_cannot_go_by_are_not_taken() {
+        assert_eq!(takes(&told()), Ok(()));
+        assert_eq!(takes(&Told { drawn: [3840, 2160], vectors_size: [3840, 2160], ..told() }), Ok(()));
+        assert!(takes(&Told { inverted: false, ..told() }).is_err());
+        assert!(takes(&Told { vectors_size: [1920, 1080], ..told() }).is_err());
+    }
+
+    /// What the title draws, as long as there are not too many; then fewer pixels of the same shape.
+    #[test]
+    fn the_grid_has_the_title_s_shape_and_not_too_many_pixels() {
+        for drawn in [[1120, 624], [1478, 831], [1920, 1080], [1, 1]] {
+            assert_eq!(grid_of(drawn, MOST), drawn);
+        }
+        assert_eq!(grid_of([1120, 624], MOST_ON_A_SMALL_CARD), [1120, 624]);
+        let large = [([2560, 1440], MOST), ([3840, 2160], MOST), ([1920, 1200], MOST), ([1478, 831], MOST_ON_A_SMALL_CARD), ([1920, 1080], 100)];
+        for (drawn, most) in large {
+            let [width, height] = grid_of(drawn, most);
+            let area = u64::from(width) * u64::from(height);
+            eprintln!("{drawn:?}, at most {most}: {width}x{height}");
+            // (Rounded down, each side by less than a pixel.)
+            assert!(area <= most && (u64::from(width) + 1) * (u64::from(height) + 1) > most, "{drawn:?}: {width}x{height}");
+            let shape = f64::from(drawn[0]) / f64::from(drawn[1]);
+            assert!((f64::from(width) - f64::from(height) * shape).abs() <= shape.max(1.0), "{drawn:?}: {width}x{height}");
+        }
+        // A strip has a pixel's width left, and no more pixels for it.
+        assert_eq!((grid_of([5000, 1], 100), grid_of([1, 5000], 100), grid_of([0, 0], 100)), ([100, 1], [1, 100], [1, 1]));
+    }
+
+    /// What it takes beside the two pictures: most of it is by the pixel of the grid.
     #[test]
     fn it_takes_little_of_the_card() {
-        let [small, pictures] = bytes([1120, 624], [1920, 1080], DXGI_FORMAT_R8G8B8A8_UNORM);
-        assert!(small < 30 << 20, "{} MB", small >> 20);
-        assert_eq!(pictures >> 20, 15);
+        let of = |grid, shown| {
+            let [small, pictures] = bytes(grid, shown, DXGI_FORMAT_R8G8B8A8_UNORM).map(|bytes| bytes as f64 / f64::from(1 << 20));
+            eprintln!("a grid of {grid:?}, shown {shown:?}: {small:.1} MB between the passes, {pictures:.1} MB for two pictures");
+            small
+        };
+        assert!(of([1120, 624], [1920, 1080]) < 45.0);
+        assert!(of([1478, 831], [2560, 1440]) < 80.0);
+        assert!(of(grid_of([1478, 831], MOST_ON_A_SMALL_CARD), [2560, 1440]) < 46.0);
+        assert!(of(grid_of([3840, 2160], MOST), [3840, 2160]) < 136.0);
     }
 }
