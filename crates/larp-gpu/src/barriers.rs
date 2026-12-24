@@ -22,7 +22,9 @@
 //! the lists are submitted. The title makes that true by itself: it creates
 //! the texture with its initial layout (the host texture is made in it,
 //! `crate::resource` `hosted`, at its first use or at the first barrier
-//! that names it, so that none is recorded without it), records a barrier
+//! that names it, so that none is recorded without it; TENSOR: but for a
+//! depth texture's first barrier out of that layout, which the list owes the
+//! texture until a use makes it, `crate::unmade`), records a barrier
 //! wherever a use needs another layout, and states a list's first use of a
 //! texture in a list of its own that it submits ahead.
 //! The layer changes no title texture's
@@ -59,6 +61,10 @@
 //!   the twin to the depth texture ([`Read::twins`]). The entry's sync
 //!   and access are also passed as a global barrier, which orders the
 //!   twin's writes and reads: the texture barrier does not name the twin.
+//!   TENSOR: the twin is made at the first entry that takes the texture
+//!   into unordered access ([`names_unordered`]), if no table bound a view
+//!   of it before. An entry that only takes it out makes none: where no
+//!   shader wrote, there is nothing to copy back ([`Read::unwritten`]).
 //! - Everything else, the subresource range and the flags, is the title's.
 //!
 //! What the layer records of its own on a title texture outside these: at
@@ -103,8 +109,10 @@ pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -226,6 +234,44 @@ pub(crate) struct Texture {
     resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
     flags: u32,
+}
+
+/// TENSOR: a barrier of the title's on a depth texture that had no host
+/// texture when it was read (`crate::unmade`): a [`Texture`] but for that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Owed {
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+    pub(crate) sub: [u32; 6],
+    flags: u32,
+}
+
+impl Owed {
+    /// TENSOR: every subresource from no layout to `layout`, what it held given up: [`discard_whole`] for a texture
+    /// whose picture nobody reads any more (`crate::resource` `interface_shared`).
+    pub(crate) fn anew(layout: u32) -> Owed {
+        Owed {
+            sync: [SYNC_NONE, SYNC_ALL],
+            access: [ACCESS_NO_ACCESS, ACCESS_COMMON],
+            layout: [LAYOUT_UNDEFINED, layout],
+            sub: WHOLE,
+            // D3D12_TEXTURE_BARRIER_FLAG_DISCARD.
+            flags: 0x1,
+        }
+    }
+
+    /// The host layout it leaves its subresources in.
+    pub(crate) fn leaves(&self) -> u32 {
+        self.layout[1]
+    }
+
+    /// The barrier, on the host texture made since (borrowed: whoever records
+    /// the barrier holds it).
+    pub(crate) fn on(&self, texture: &ID3D12Resource) -> Texture {
+        let Owed { sync, access, layout, sub, flags } = *self;
+        Texture { sync, access, layout, resource: texture.as_raw(), sub, flags }
+    }
 }
 
 /// Every subresource of a texture, as a barrier's range.
@@ -694,6 +740,47 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// TENSOR: such entries of depth textures of one plane where the copy is
+    /// left to the list ([`crate::twins`]): those into UNORDERED_ACCESS,
+    /// those out of it, and those that drop what the texture holds. The first
+    /// two in place of `twins` and `unwritten`, and no twin is made for them
+    /// here.
+    entering: Vec<OnePlane>,
+    leaving: Vec<OnePlane>,
+    dropping: Vec<OnePlane>,
+    /// TENSOR: whether the list leaves such copies till they are needed
+    /// (`crate::twins::puts_off`), and the textures it has some of already
+    /// (`crate::host::HostList::held_depths`). Set by [`title_groups`] ahead
+    /// of [`read`].
+    puts_off: bool,
+    held: Vec<usize>,
+    /// TENSOR: an entry names one of those in a way the list does not see to
+    /// itself: the twins get what it owes them ahead of the barrier.
+    gives: bool,
+    /// TENSOR: the entries that take a depth texture out of
+    /// UNORDERED_ACCESS while its colour twin still waits for its first use:
+    /// the texture's place in `copies` and the entry's subresource range. No
+    /// shader wrote the texture in a list read so far, and no twin is made
+    /// for the entry. (The title makes the shadow maps of all its lights,
+    /// 312 textures, in this layout, and its first barriers take every one
+    /// out of it: each had a twin from there on, 168 MB of the card's
+    /// memory, and shaders write some twenty of them.) A list that writes it
+    /// may be read later and yet run ahead of this one: whether one does is
+    /// known when this list is submitted
+    /// (`crate::host::HostList::leaves_twin`).
+    unwritten: Vec<(usize, [u32; 6])>,
+    /// TENSOR: no command of the title's stood in the list when the call
+    /// came, only barriers (`HostList::opening`): only then may an entry go
+    /// to `unwritten`. A shader of the same list may have written the
+    /// texture ahead of the entry by a heap slot it picked itself, which
+    /// names no texture here. Set by [`title_groups`] ahead of [`read`].
+    opening: bool,
+    /// TENSOR: whether the list may keep such an entry for a texture that has
+    /// no host texture yet, in place of making that for it
+    /// (`crate::unmade`; set by [`title_groups`] ahead of [`read`]), and
+    /// those kept, for the list.
+    owes: bool,
+    owed: Vec<(std::sync::Arc<crate::resource::Owing>, Owed)>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -710,6 +797,19 @@ pub(crate) struct Read {
     entries: Vec<(Global, Option<usize>)>,
 }
 
+/// TENSOR: an entry for a depth texture of one plane whose copy between it and
+/// its twin the list sees to (`crate::host::HostList::enters_unordered`,
+/// `leaves_unordered`).
+struct OnePlane {
+    /// The texture's place in [`Read::copies`], and the title's texture.
+    at: usize,
+    resource: usize,
+    /// The subresources: as the entry names them, and as bits
+    /// (`crate::twins::mask`).
+    sub: [u32; 6],
+    mask: u64,
+}
+
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
 /// first). A group of an unknown type or with a record count outside
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
@@ -724,6 +824,12 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.unwritten.clear();
+    read.entering.clear();
+    read.leaving.clear();
+    read.dropping.clear();
+    read.owed.clear();
+    read.gives = false;
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -816,6 +922,58 @@ impl Texture {
     fn discards_contents(&self) -> bool {
         self.flags & BARRIER_FLAG_DISCARD != 0 || self.layout.contains(&LAYOUT_UNDEFINED)
     }
+}
+
+/// TENSOR: whether shaders write a texture in `layout` through unordered
+/// access: the plain layout for it, or a queue's own.
+pub(crate) fn unordered_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | 20 | 26)
+}
+
+/// TENSOR: whether an entry between the layouts `layout` with the accesses
+/// `access` names unordered access, before it or after it: where a depth
+/// texture's colour twin is needed (`crate::resource::twin_now`). An entry
+/// that leaves it counts too: lists are recorded side by side, so it may
+/// be read before the one that enters, and it copies out of the twin (one
+/// that is not made yet is seen to later, [`only_leaves_unordered`]). Not
+/// one whose `flags` discard what was there: it copies nothing.
+fn names_unordered(layout: [u32; 2], access: [u32; 2], flags: u32) -> bool {
+    let [before, after] = unordered_sides(layout, access);
+    after || (before && flags & BARRIER_FLAG_DISCARD == 0)
+}
+
+/// TENSOR: whether such an entry names unordered access before it and not
+/// after it. It needs a twin only for what shaders wrote ahead of it, and
+/// each of those writes makes the twin by itself: an entry that finds none
+/// makes none ([`Read::unwritten`]).
+fn only_leaves_unordered(layout: [u32; 2], access: [u32; 2]) -> bool {
+    unordered_sides(layout, access) == [true, false]
+}
+
+/// TENSOR: whether `r` takes a depth texture out of UNORDERED_ACCESS for good:
+/// one that a texture nobody used yet may go without (`crate::unmade`). It is
+/// one [`twin_barrier_actions`] copies out of the twin for, with a global
+/// barrier beside it, names no unordered access behind it and is no half of a
+/// split barrier.
+fn leaves_as_made(r: &TextureRecord) -> bool {
+    r.flags == 0
+        && r.sync.iter().all(|sync| sync & SYNC_SPLIT == 0)
+        && only_leaves_unordered(r.layout, r.access)
+        && twin_barrier_actions(r.layout[0], r.layout[1], r.flags) == (true, Some(false))
+        && !queue_unordered(r.layout[1])
+}
+
+/// TENSOR: whether `layout` is a queue's own for unordered access, which the
+/// title was never seen to use for a depth texture: its entries are copied as
+/// they always were.
+fn queue_unordered(layout: u32) -> bool {
+    unordered_layout(layout) && layout != LAYOUT_UNORDERED_ACCESS
+}
+
+/// TENSOR: whether an entry names unordered access before it and after it,
+/// each by the layout or by an access.
+fn unordered_sides(layout: [u32; 2], access: [u32; 2]) -> [bool; 2] {
+    [0, 1].map(|side| unordered_layout(layout[side]) || access[side] & ACCESS_UNORDERED_ACCESS != 0)
 }
 
 /// Queue-specific UAV / COMMON enhanced-barrier layout values that may touch a
@@ -1032,7 +1190,22 @@ impl Read {
     /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
+    ///
+    /// TENSOR: a program that draws reads the title's constants through a constant
+    /// buffer view where it can (`larp_shader::emit::pixel_windows`, `mesh_windows`),
+    /// also those the title calls a shader resource: AccessAfter SHADER_RESOURCE before
+    /// pixel shading gets CONSTANT_BUFFER, and before the shading of vertices and meshes
+    /// where their programs do so.
     fn widen(&mut self) {
+        self.widen_for(larp_shader::emit::pixel_windows(), larp_shader::emit::mesh_windows());
+    }
+
+    /// [`Read::widen`], with the programs that read constants through constant buffer views.
+    fn widen_for(&mut self, pixels: bool, meshes: bool) {
+        const DRAWS: u32 = SYNC_ALL | SYNC_DRAW | SYNC_ALL_SHADING;
+        let pixels = if pixels { DRAWS | SYNC_PIXEL_SHADING } else { 0 };
+        let meshes = if meshes { DRAWS | SYNC_VERTEX_SHADING | SYNC_NON_PIXEL_SHADING } else { 0 };
+        let windows = pixels | meshes;
         for g in &mut self.kept {
             let before = *g;
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
@@ -1042,6 +1215,14 @@ impl Read {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
             self.widened += u32::from(*g != before);
+            if g.access[1] & ACCESS_SHADER_RESOURCE != 0 && g.sync[1] & windows != 0 {
+                g.access[1] |= ACCESS_CONSTANT_BUFFER;
+                // (Microsoft's D3D12EnhancedBarriers.md names no sync for that access that says all
+                // stages but the pixel's: the one it covers and which is meant is said too.)
+                if g.sync[1] & meshes & SYNC_NON_PIXEL_SHADING != 0 {
+                    g.sync[1] |= SYNC_VERTEX_SHADING;
+                }
+            }
         }
     }
 
@@ -1066,6 +1247,25 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
+        // TENSOR: one that only takes a depth texture out of the layout it was
+        // made in does not make the host texture (`crate::unmade`). It goes on
+        // like the entries of [`Read::unwritten`], at the list's submission.
+        if self.owes && self.opening && leaves_as_made(r) {
+            let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], true));
+            if let Some(unmade) = crate::resource::owed_barriers(resource, before.0) {
+                // (Ordered as with a texture: see below.)
+                self.take(Global { sync: r.sync, access: r.access });
+                let owed = Owed {
+                    sync: [before.2, after.2],
+                    access: [before.1, after.1],
+                    layout: [before.0, after.0],
+                    sub: r.sub,
+                    flags: r.flags,
+                };
+                self.owed.push((unmade, owed));
+                return;
+            }
+        }
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
             return;
@@ -1076,6 +1276,44 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
+        // TENSOR: one whose copies the list sees to (`crate::twins`): no twin
+        // is made for it here. (An entry that copies neither way makes it as
+        // before, for what shaders write by a heap slot they pick
+        // themselves, unless the list has the texture already.)
+        let held = depth_unordered && !self.held.is_empty() && self.held.contains(&(std::sync::Arc::as_ptr(&copy) as usize));
+        let copies = twin_barrier_actions(r.layout[0], r.layout[1], r.flags).1.is_some();
+        let one_plane = (depth_unordered
+            && (held || self.puts_off && copies)
+            && !r.layout.iter().any(|&layout| queue_unordered(layout))
+            && (twin.is_some() || crate::resource::twin_waits(resource)))
+        .then(|| crate::twins::mask(r.sub, copy.shape()))
+        .flatten();
+        // (An entry it cannot see to: the twin gets what the list owes it.)
+        self.gives |= held && one_plane.is_none();
+        // TENSOR: one that only takes the texture out of unordered access
+        // does not make the twin ([`Read::unwritten`]).
+        let unwritten = one_plane.is_none()
+            && depth_unordered
+            && self.opening
+            && twin.is_none()
+            && only_leaves_unordered(r.layout, r.access)
+            && crate::resource::twin_unwritten(resource, &copy);
+        // TENSOR: from an entry that names unordered access on, shaders may
+        // write the texture, by a heap slot they pick themselves too: its
+        // twin is made here if it is not yet.
+        let twin = if one_plane.is_some() {
+            twin
+        } else if depth_unordered && !unwritten && names_unordered(r.layout, r.access, r.flags) {
+            crate::resource::twin_now(resource)
+        } else {
+            twin
+        };
+        // (A texture whose twin waits has the global barriers of one that
+        // has it: the title's work is ordered alike whenever twins are made.)
+        let twinned = twin.is_some()
+            || unwritten
+            || one_plane.is_some()
+            || (depth_unordered && crate::resource::twin_waits(resource));
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
@@ -1085,7 +1323,7 @@ impl Read {
                 self.copies.len() - 1
             }
         };
-        if let Some(twin) = twin {
+        if twinned {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
             if emit_global {
@@ -1094,8 +1332,29 @@ impl Read {
                 // barrier when entering, leaving, or staying in a twin layout.
                 self.take(Global { sync: r.sync, access: r.access });
             }
-            if let Some(into_twin) = copy {
-                self.twins.push((into_twin, at, twin, r.sub));
+            let drops = r.flags & BARRIER_FLAG_DISCARD != 0 || r.layout.contains(&LAYOUT_UNDEFINED);
+            match (one_plane, copy, twin) {
+                (Some(mask), copy, _) => {
+                    let entry = OnePlane { at, resource: r.resource, sub: r.sub, mask };
+                    match copy {
+                        Some(true) => self.entering.push(entry),
+                        Some(false) => self.leaving.push(entry),
+                        None if drops => self.dropping.push(entry),
+                        None => {}
+                    }
+                }
+                (None, Some(into_twin), Some(twin)) => self.twins.push((into_twin, at, twin, r.sub)),
+                // TENSOR: (Out of a twin that is not there.)
+                (None, Some(false), None) if unwritten => self.unwritten.push((at, r.sub)),
+                // TENSOR: (Told to the list whatever it leaves: a barrier
+                // behind it that takes the texture out again is not one that
+                // a list ahead has a say in.)
+                (None, None, _) if drops && depth_unordered => {
+                    if let Some(mask) = crate::twins::mask(r.sub, self.copies[at].shape()) {
+                        self.dropping.push(OnePlane { at, resource: r.resource, sub: r.sub, mask });
+                    }
+                }
+                _ => {}
             }
         }
         self.textures.push(Texture {
@@ -1540,6 +1799,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
+        read.opening = list.opening();
+        // TENSOR: (Asked once: the entries of a call go one way.)
+        read.puts_off = crate::twins::puts_off() && !list.compute;
+        read.owes = !list.compute && crate::resource::depths_at_use();
+        list.held_depths(&mut read.held);
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1569,8 +1833,41 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if invalidates_twin {
             list.invalidate_twin_contents();
         }
+        // TENSOR: (Ahead of the copies out: what is owed goes in first.)
+        if read.gives {
+            list.give_twins(true);
+        }
+        let keeps = crate::twins::keeps();
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+            let copied = list.twin_out(&read.copies[*at], twin, *sub);
+            if copied && keeps && *sub == WHOLE {
+                list.twin_gave(&read.copies[*at], twin);
+            }
+        }
+        // TENSOR: a twin that gave its texture what it holds needs it back
+        // only if the texture was written since: in some layouts the list
+        // would not know, in the others it notes it (`HostList::uses`).
+        if list.twins_gave() {
+            for (texture, &(at, _)) in read.textures.iter().zip(&read.says) {
+                let enters = read.twins.iter().any(|t| t.0 && t.1 == at);
+                let once = read.says.iter().filter(|s| s.0 == at).count() == 1;
+                if !(enters && once)
+                    && (texture.discards_contents() || !crate::twins::writes_noted(texture.layout[1]))
+                    && list.twin_differs(std::sync::Arc::as_ptr(&read.copies[at]) as usize)
+                {
+                    crate::twins::WRITABLE.store(texture.layout[1], std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        for OnePlane { at, resource, sub, mask } in &read.leaving {
+            list.leaves_unordered(&read.copies[*at], *resource as crate::object::This, *sub, *mask, read.opening);
+        }
+        for OnePlane { at, resource, mask, .. } in &read.dropping {
+            list.drops_unordered(&read.copies[*at], *resource as crate::object::This, *mask);
+        }
+        // TENSOR: none to copy out of as far as is known now.
+        for &(at, sub) in &read.unwritten {
+            list.leaves_twin(&read.copies[at], sub, None);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
@@ -1589,12 +1886,28 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.invalidate_twin_contents();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+            // TENSOR: (Asked last, and only once: shaders write the twin from
+            // here.)
+            if list.twin_still_holds(&read.copies[*at], twin) && keeps {
+                crate::twins::count(crate::twins::STILL_HELD);
+                continue;
+            }
             list.twin_in(&read.copies[*at], twin, *sub);
+        }
+        for OnePlane { at, resource, mask, .. } in &read.entering {
+            list.enters_unordered(&read.copies[*at], *resource as crate::object::This, *mask);
+        }
+        if !read.owed.is_empty() {
+            list.owes(&mut read.owed);
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.unwritten.clear();
+        read.entering.clear();
+        read.leaving.clear();
+        read.dropping.clear();
         read.orders_indirect
     })
 }
@@ -2153,6 +2466,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_shaders_that_draw_read_they_may_read_as_constants() {
+        let copied = |sync, access| Global { sync: [SYNC_COPY, sync], access: [ACCESS_COPY_DEST, access] };
+        let both = ACCESS_SHADER_RESOURCE | ACCESS_CONSTANT_BUFFER;
+        for (pixels, meshes) in [(false, false), (true, false), (false, true), (true, true)] {
+            let widened = |sync, access| {
+                let mut read = Read { kept: vec![copied(sync, access)], ..Default::default() };
+                read.widen_for(pixels, meshes);
+                (read.kept[0].sync[1], read.kept[0].access[1])
+            };
+            for (sync, wide) in [
+                (SYNC_ALL, pixels || meshes),
+                (SYNC_DRAW, pixels || meshes),
+                (SYNC_ALL_SHADING, pixels || meshes),
+                (SYNC_PIXEL_SHADING, pixels),
+                (SYNC_VERTEX_SHADING, meshes),
+            ] {
+                let access = if wide { both } else { ACCESS_SHADER_RESOURCE };
+                assert_eq!(widened(sync, ACCESS_SHADER_RESOURCE), (sync, access), "{sync:#x} {pixels} {meshes}");
+            }
+            let (sync, access) = if meshes { (SYNC_VERTEX_SHADING, both) } else { (0, ACCESS_SHADER_RESOURCE) };
+            assert_eq!(widened(SYNC_NON_PIXEL_SHADING, ACCESS_SHADER_RESOURCE), (SYNC_NON_PIXEL_SHADING | sync, access));
+            // Compute programs read constants as before, and what is not read by shaders stays.
+            for stays in [
+                (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE),
+                (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+                (SYNC_ALL, ACCESS_COMMON),
+            ] {
+                assert_eq!(widened(stays.0, stays.1), stays);
+            }
+        }
+    }
+
+    #[test]
     fn only_discard_or_undefined_layout_invalidates_twin_contents_at_a_barrier() {
         let barrier = Texture {
             sync: [SYNC_ALL; 2],
@@ -2194,6 +2540,120 @@ mod tests {
         // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV emits global.
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
         assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+    }
+
+    #[test]
+    fn an_entry_names_unordered_access_by_a_layout_or_an_access() {
+        let any = [ACCESS_COMMON; 2];
+        // Into it, out of it, and with nothing held before.
+        assert!(names_unordered([LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS], any, 0));
+        assert!(names_unordered([LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE], any, 0));
+        assert!(names_unordered([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], any, 0));
+        // What is thrown away on the way out needs none; what is entered does.
+        let discard = BARRIER_FLAG_DISCARD;
+        assert!(!names_unordered([LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE], any, discard));
+        assert!(!names_unordered([20, LAYOUT_DEPTH_STENCIL_WRITE], [ACCESS_UNORDERED_ACCESS, 0], discard));
+        assert!(names_unordered([LAYOUT_UNORDERED_ACCESS; 2], any, discard));
+        // The queues' own layouts, and the access in the common one.
+        assert!(names_unordered([20, LAYOUT_COMMON], any, 0));
+        assert!(names_unordered([LAYOUT_COMMON, 26], any, 0));
+        assert!(names_unordered([LAYOUT_COMMON; 2], [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], 0));
+        // Whatever takes a twin's copies names it.
+        for from in 0..=30 {
+            for to in 0..=30 {
+                for flags in [0, discard] {
+                    if twin_barrier_actions(from, to, flags).1.is_some() {
+                        assert!(names_unordered([from, to], any, flags), "{from} {to} {flags}");
+                    }
+                }
+            }
+        }
+        // Shadow maps drawn and then read: no twin.
+        let drawn = [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE];
+        assert!(!names_unordered([LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE], drawn, 0));
+        let read = [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE];
+        assert!(!names_unordered([LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE], read, 0));
+        let first = [ACCESS_NO_ACCESS, ACCESS_COMMON];
+        assert!(!names_unordered([LAYOUT_UNDEFINED, LAYOUT_COMMON], first, 0));
+    }
+
+    /// The entries a texture nobody used yet may go without
+    /// (`crate::unmade`): those out of UNORDERED_ACCESS, whole.
+    #[test]
+    fn only_a_plain_way_out_of_unordered_access_is_owed() {
+        let plain = |layout| TextureRecord {
+            sync: [SYNC_NONE, SYNC_ALL],
+            access: [ACCESS_NO_ACCESS, ACCESS_COMMON],
+            layout,
+            resource: 0,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        };
+        for to in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_READ] {
+            let out = plain([LAYOUT_UNORDERED_ACCESS, to]);
+            assert!(leaves_as_made(&out), "{to}");
+            // As the host has it: out of the layout the texture is made in, and nothing is dropped.
+            let host = Owed {
+                sync: [0, 1].map(|i| side(out.layout[i], out.access[i], out.sync[i], true).2),
+                access: [0, 1].map(|i| side(out.layout[i], out.access[i], out.sync[i], true).1),
+                layout: [0, 1].map(|i| side(out.layout[i], out.access[i], out.sync[i], true).0),
+                sub: out.sub,
+                flags: out.flags,
+            };
+            assert_eq!(host.layout[0], made_in(LAYOUT_UNORDERED_ACCESS, true));
+            assert_eq!(host.leaves(), made_in(to, true));
+            assert!(!leaves_as_made(&TextureRecord { flags: BARRIER_FLAG_DISCARD, ..plain([LAYOUT_UNORDERED_ACCESS, to]) }));
+            assert!(!leaves_as_made(&TextureRecord { sync: [SYNC_ALL, SYNC_SPLIT], ..plain([LAYOUT_UNORDERED_ACCESS, to]) }));
+            // What shaders may write behind it needs the texture and its twin.
+            let writes = TextureRecord { access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS], ..plain([LAYOUT_UNORDERED_ACCESS, to]) };
+            assert!(!leaves_as_made(&writes));
+        }
+        for layout in [
+            [LAYOUT_UNORDERED_ACCESS; 2],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED],
+            [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+            [LAYOUT_UNDEFINED, LAYOUT_DEPTH_STENCIL_WRITE],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE],
+            // A queue's own: the title was never seen to use them for a depth texture.
+            [20, LAYOUT_DEPTH_STENCIL_WRITE],
+            [LAYOUT_UNORDERED_ACCESS, 20],
+        ] {
+            assert!(!leaves_as_made(&plain(layout)), "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_only_leaves_unordered_access_needs_a_twin_only_for_what_was_written() {
+        let any = [ACCESS_COMMON; 2];
+        // A light's shadow map as the title first names it: made in
+        // unordered access, taken out to be read or drawn.
+        let read = [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE];
+        assert!(only_leaves_unordered([LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE], read));
+        assert!(only_leaves_unordered([LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE], any));
+        // By a queue's own layout, or by the access alone.
+        assert!(only_leaves_unordered([20, LAYOUT_COMMON], any));
+        assert!(only_leaves_unordered([LAYOUT_COMMON; 2], [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]));
+        // Shaders may write behind one that enters it or stays in it.
+        assert!(!only_leaves_unordered([LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS], any));
+        assert!(!only_leaves_unordered([LAYOUT_UNORDERED_ACCESS; 2], any));
+        assert!(!only_leaves_unordered([LAYOUT_COMMON; 2], [ACCESS_UNORDERED_ACCESS; 2]));
+        assert!(!only_leaves_unordered([LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON], [ACCESS_UNORDERED_ACCESS; 2]));
+        assert!(!only_leaves_unordered([LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE], any));
+        for from in 0..=30 {
+            for to in 0..=30 {
+                // Whatever copies into a twin makes it.
+                if twin_barrier_actions(from, to, 0).1 == Some(true) {
+                    assert!(names_unordered([from, to], any, 0), "{from} {to}");
+                    assert!(!only_leaves_unordered([from, to], any), "{from} {to}");
+                }
+                // Whatever copies out of one only leaves.
+                if twin_barrier_actions(from, to, 0).1 == Some(false) && !unordered_layout(to) {
+                    assert!(only_leaves_unordered([from, to], any), "{from} {to}");
+                }
+            }
+        }
     }
 
     #[test]

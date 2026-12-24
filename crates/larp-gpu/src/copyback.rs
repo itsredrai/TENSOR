@@ -49,6 +49,7 @@ use std::sync::Mutex;
 use crate::host::{Host, HostList, SubmissionTail};
 use crate::resource::HostTexture;
 
+pub(crate) mod beside;
 pub mod buffers;
 pub(crate) mod readbacks;
 
@@ -216,13 +217,15 @@ pub(crate) fn mapped(
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. Textures may go through a buffer on the card:
+/// `aways` gets what is then left to do beside the queue ([`beside`]).
 pub(crate) fn behind<'a>(
     host: &Host,
     runs: &[&'a HostList],
     number: u64,
     moved: &mut Vec<usize>,
     tail: &mut Option<SubmissionTail<'a>>,
+    aways: &mut beside::Aways,
 ) {
     let Some(&last) = runs.last() else { return };
     // The textures read through a buffer that the runs' lists wrote.
@@ -265,7 +268,7 @@ pub(crate) fn behind<'a>(
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
     crate::barriers::record_textures(list, &to);
-    buffers::record(list, &kept);
+    buffers::record(list, &kept, aways);
     crate::barriers::record_textures(list, &from);
     readbacks::record(list, &buffer_copies);
     tail.finish_mark();
