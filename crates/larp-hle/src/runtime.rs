@@ -121,6 +121,13 @@ impl Title {
         self.storage.with_file_name("saves")
     }
 
+    /// TENSOR: where the story's figures lie for the launcher
+    /// (`crate::character`): beside the saves, so that putting older saves
+    /// back leaves them alone.
+    pub fn character(&self) -> PathBuf {
+        self.storage.with_file_name("character")
+    }
+
     /// The layer's settings file for the title (`crate::settings`): beside
     /// the saves.
     pub fn settings_file(&self) -> PathBuf {

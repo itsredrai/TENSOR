@@ -446,6 +446,11 @@ fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
 
 /// The budget for a `w` x `h` output (`None` before the size is known).
 fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
+    budget_with(w, h, larp_hle::settings::ui_plane_asked())
+}
+
+/// [`backbuffer_budget_for`] with the UI plane's size `LARP_UI_PLANE` asks for (`(0, 0)`: off).
+fn budget_with(w: u32, h: u32, ui_asked: Option<(u32, u32)>) -> Option<u32> {
     if w == 0 || h == 0 {
         return None;
     }
@@ -458,7 +463,7 @@ fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
     let ui_plane = if (w, h) == (3840, 2160) {
         0
     } else {
-        let (ui_w, ui_h) = larp_game::settings::ui_plane(w, h);
+        let (ui_w, ui_h) = ui_asked.unwrap_or_else(|| larp_game::settings::ui_plane(w, h));
         2 * surface(ui_w, ui_h)
     };
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
@@ -1099,35 +1104,151 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
+/// TENSOR: where the title keeps its frame's number, if phases may be left out of some frames
+/// (`LARP_PHASE_EVERY`, `larp_hle::cadence::phase_every`).
+static PHASE_FRAME: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// What each phase's function returned last: the answer for one left out.
+static PHASE_RESULT: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// With the card's time summed: per phase the calls made, the ones left out, and the nanoseconds the
+/// title's threads took to record it.
+static PHASE_CALLS: [[AtomicU64; 3]; 256] = [const { [const { AtomicU64::new(0) }; 3] }; 256];
+
+/// `LARP_PHASE_EVERY`: `21:3,33:2` has phase 21 recorded in every third of the title's frames and phase
+/// 33 in every second (0: never). In the frames between, what reads their results finds those of the
+/// last time: only for work whose results stay good for some frames. For some frames after a camera cut or
+/// a load each is recorded (`larp_hle::cadence::began`).
+fn phase_every(text: &str) -> Option<[u8; 256]> {
+    larp_hle::cadence::phases_in(text, &[1; 256])
+}
+
+/// Whether phase `id`, recorded in every `every`-th frame, is left out of the title's frame `frame`: the
+/// phases of one cadence are spread over its frames.
+fn phase_left_out(every: u8, id: u32, frame: u64) -> bool {
+    match every {
+        1 => false,
+        0 => true,
+        n => !(frame + u64::from(id)).is_multiple_of(u64::from(n)),
+    }
+}
+
+/// Where the title keeps its frame's number, from the load of it `f` begins with (the address is four
+/// bytes at `f.rip_relative`, counted from behind them).
+fn frame_index_at(f: &larp_game::hooks::Function, base: usize) -> Option<usize> {
+    let at = *f.rip_relative.first()?;
+    let far = i32::from_le_bytes(f.entry.get(at..at + 4)?.try_into().ok()?);
+    (base + f.rva + at + 4).checked_add_signed(far as isize)
+}
+
+/// The phases' lines of the frame's CPU time, some twice a minute (`LARP_CARD_TIMES`).
+fn phase_report(frame: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    const EVERY: u64 = 256;
+    let now = frame / EVERY;
+    if LAST.swap(now, Ordering::Relaxed) == now {
+        return;
+    }
+    let mut lines: Vec<(u64, u64, u64, u32)> = Vec::new();
+    for (id, counts) in PHASE_CALLS.iter().enumerate() {
+        let [calls, left, ns] = [0, 1, 2].map(|k| counts[k].swap(0, Ordering::Relaxed));
+        if calls + left != 0 {
+            lines.push((ns, calls, left, id as u32));
+        }
+    }
+    lines.sort_unstable_by(|a, b| b.cmp(a));
+    let names = PHASE_NAMES.get();
+    for (ns, calls, left, id) in lines {
+        tracing::info!(
+            "{}: recorded {:.2} times a frame in {:.3} ms, left out {:.2} times",
+            names.and_then(|n| n.get(id as usize)).map_or("phase", |n| n.0),
+            calls as f64 / EVERY as f64,
+            ns as f64 / 1e6 / EVERY as f64,
+            left as f64 / EVERY as f64,
+        );
+    }
+}
+
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
-/// (`larp_hle::cardzones::title_records`), and a zone on this thread.
+/// (`larp_hle::cardzones::title_records`), and a zone on this thread; or no call at all, in a frame
+/// that goes without the phase ([`phase_every`]).
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    let summed = larp_hle::cardzones::names_phases();
+    let counts = PHASE_CALLS.get(id as usize).filter(|_| summed);
+    let last = PHASE_RESULT.get(id as usize);
+    let mut programs_frame = None;
+    if let Some(frame_at) = PHASE_FRAME.get() {
+        // SAFETY: the title's own count of its frames, in its image.
+        let frame = unsafe { (*frame_at as *const u64).read_volatile() };
+        if summed {
+            phase_report(frame);
+        }
+        let anew = larp_hle::cadence::began(frame);
+        if !anew && phase_left_out(larp_hle::cadence::phase_every(id), id, frame) {
+            if let Some(counts) = counts {
+                counts[1].fetch_add(1, Ordering::Relaxed);
+            }
+            return last.map_or(0, |last| last.load(Ordering::Relaxed));
+        }
+        programs_frame = larp_hle::cadence::on().then_some(if anew { 0 } else { frame });
+    }
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let began = counts.map(|_| std::time::Instant::now());
+    let frame_before = programs_frame.map(larp_hle::cadence::title_frame);
     let result = original(phase);
+    if let Some(before) = frame_before {
+        larp_hle::cadence::title_frame(before);
+    }
+    if let (Some(counts), Some(began)) = (counts, began) {
+        counts[0].fetch_add(1, Ordering::Relaxed);
+        counts[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     larp_hle::cardzones::title_records(before);
+    if let Some(last) = last {
+        last.store(result, Ordering::Relaxed);
+    }
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
+/// In a build that is a profiler's client, with the card's time summed (`LARP_CARD_TIMES`) or with some
+/// phases recorded or programs run only every few frames (`LARP_PHASE_EVERY`, `LARP_PROGRAM_EVERY`):
+/// detours the title's call of a
 /// render phase in the image at `base`, if it is a build we have it for,
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let asked = std::env::var("LARP_PHASE_EVERY").ok().filter(|text| !text.trim().is_empty());
+    let programs = larp_hle::cadence::on() || larp_hle::cadence::levers_wanted();
+    if !larp_hle::cardzones::names_phases() && asked.is_none() && !programs {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
-    let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
+    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases, and each is recorded every frame";
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let Some(phases) = hooks.as_ref().and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;
     };
+    let every = phase_every(asked.as_deref().unwrap_or(""));
+    if every.is_none() {
+        tracing::warn!("LARP_PHASE_EVERY={:?} is not a list of phase:frames (21:3,33:2): each is recorded every frame", asked);
+    }
+    match hooks.as_ref().and_then(|h| h.post_frame_token.as_ref()).and_then(|f| frame_index_at(f, base)) {
+        Some(frame_at) => {
+            let _ = PHASE_FRAME.set(frame_at);
+            larp_hle::cadence::settings_by(larp_hle::settings::lever);
+            larp_hle::cadence::phases_are(every.unwrap_or([1; 256]));
+            if let Some(asked) = &asked {
+                tracing::info!("render phases recorded only every few frames (phase:frames): {asked}");
+            }
+        }
+        None if asked.is_some() || programs => tracing::warn!("hook: the title's frame number is not known for this build: {WITHOUT}"),
+        None => {}
+    }
     PHASE_ID.store(phases.id, Ordering::Relaxed);
     let _ = PHASE_NAMES.set(
         (0..256u32)
@@ -1199,6 +1320,8 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
+    // TENSOR: the frame's jobs are done with the game's state: the launcher's figures, when due.
+    larp_hle::character::ticked();
     result
 }
 
@@ -1254,17 +1377,89 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// the locks one thread holds while a block's table is rewritten; rewrites,
+/// and binds that found another thread in one.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The gates this thread holds in a rewrite, a bit each: a block's setter
+    /// may bind other blocks.
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// TENSOR: `LARP_BLOCK_GATES` (on by default, live), after VODKA 0.8.0: a thread that finds a block's table being
+/// rewritten waits at that block's own gate, and all who wait there go on together once it is written, holding
+/// nothing. With it off they take the one lock in turn, each binding under it: in a trace of the town the title's
+/// eight recording threads stood there 5 ms a frame each.
+static BLOCK_GATES: larp_gpu::live::Live = larp_gpu::live::Live::new("LARP_BLOCK_GATES", true);
+
+/// A block's gate, on a cache line of its own.
+#[repr(align(64))]
+struct BlockGate(std::sync::RwLock<()>);
+
+/// Lets one thread rewrite a block's table and keeps the others that bind the block until it has.
+struct GlobalTableGate {
+    /// The one rewrite there is at a time: its setter may bind other blocks, and it takes the locks of the tables
+    /// it writes (`larp_hle::thin_drain`), in no order we know.
+    writer: std::sync::Mutex<()>,
+    /// By block; those 64 apart share one.
+    blocks: [BlockGate; 64],
+}
+
+impl GlobalTableGate {
+    const fn new() -> Self {
+        Self { writer: std::sync::Mutex::new(()), blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64] }
+    }
+
+    /// `bind` of block `index`, whose table was found not `written`: alone in it and behind `drain` if it is still
+    /// not written when this thread's turn comes, else with nothing held. `gates`: [`BLOCK_GATES`].
+    fn bind<D, R>(
+        &self,
+        index: usize,
+        gates: bool,
+        written: impl Fn() -> bool,
+        drain: impl FnOnce() -> D,
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        let stripe = index % self.blocks.len();
+        let gate = &self.blocks[stripe].0;
+        let bit = 1u64 << stripe;
+        let inside = GLOBAL_TABLE_INSIDE.get();
+        // Under the one lock a rewrite's own binds are part of it.
+        if inside & bit != 0 || (inside != 0 && !gates) {
+            return bind();
+        }
+        if gates {
+            if gate.try_read().is_err() {
+                GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                drop(gate.read().unwrap_or_else(|e| e.into_inner()));
+            }
+            if written() {
+                return bind();
+            }
+        }
+        // Never waited for with a gate held: the rewrite under way may need that gate for a block its setter binds.
+        let writer = (inside == 0).then(|| self.writer.lock().unwrap_or_else(|e| e.into_inner()));
+        if gates && written() {
+            drop(writer);
+            return bind();
+        }
+        let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
+        GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
+        // are kept from the draws being translated until it ends. Under the lock
+        // above: one rewrite at a time takes the tables' locks.
+        let drained = writer.as_ref().map(|_| drain());
+        GLOBAL_TABLE_INSIDE.set(inside | bit);
+        let result = bind();
+        GLOBAL_TABLE_INSIDE.set(inside);
+        drop(drained);
+        drop(exclusive);
+        drop(writer);
+        result
+    }
 }
 
 /// Where the title keeps the address of the first buffer of the frame heap
@@ -1328,39 +1523,100 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+    };
+    if written() {
         return original(context, block);
     }
     frame_heaps_laid();
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    GLOBAL_TABLE_GATE.bind(index, BLOCK_GATES.on(), written, larp_hle::thin_drain, || original(context, block))
+}
+
+#[cfg(test)]
+mod global_table_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// Eight threads bind one block a frame, some 60 frames: one of them rewrites it, and every one of them binds a
+    /// table that is written, whichever way they wait.
+    #[test]
+    fn a_block_is_rewritten_once_a_frame_and_bound_written() {
+        for gates in [true, false] {
+            let gate = GlobalTableGate::new();
+            let barrier = Barrier::new(8);
+            let written = AtomicBool::new(false);
+            let [payload, rewrites, unlike] = [const { AtomicUsize::new(0) }; 3];
+            let run = |worker: usize| {
+                for frame in 1..=60 {
+                    barrier.wait();
+                    if worker == 0 {
+                        written.store(false, Ordering::Relaxed);
+                        payload.store(0, Ordering::Relaxed);
+                    }
+                    barrier.wait();
+                    let bind = || {
+                        if !written.load(Ordering::Relaxed) {
+                            rewrites.fetch_add(1, Ordering::Relaxed);
+                            std::thread::yield_now();
+                            payload.store(frame, Ordering::Relaxed);
+                            written.store(true, Ordering::Release);
+                        }
+                        payload.load(Ordering::Relaxed)
+                    };
+                    if gate.bind(61, gates, || written.load(Ordering::Acquire), || (), bind) != frame {
+                        unlike.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            };
+            std::thread::scope(|scope| {
+                for worker in 0..8 {
+                    scope.spawn(move || run(worker));
+                }
+            });
+            assert_eq!([rewrites.load(Ordering::Relaxed), unlike.load(Ordering::Relaxed)], [60, 0], "gates {gates}");
         }
-    };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
-    // are kept from the draws being translated until it ends. Under the lock
-    // above: one rewrite at a time takes the tables' locks.
-    let drained = larp_hle::thin_drain();
-    GLOBAL_TABLE_INSIDE.set(true);
-    let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
-    drop(drained);
-    drop(held);
-    result
+    }
+
+    /// A rewrite whose setter binds another block holds both gates, takes the lists' tables once, and leaves a third
+    /// block's written table to who binds it.
+    #[test]
+    fn a_setter_that_binds_another_block_holds_both_gates() {
+        let gate = GlobalTableGate::new();
+        let never = || panic!("a second drain");
+        gate.bind(1, true, || false, || (), || {
+            gate.bind(2, true, || false, never, || {
+                assert!(gate.blocks[1].0.try_read().is_err());
+                assert!(gate.blocks[2].0.try_read().is_err());
+                gate.bind(1, true, || panic!("held already"), never, || ());
+                std::thread::scope(|scope| {
+                    scope.spawn(|| gate.bind(3, true, || true, never, || assert!(gate.blocks[3].0.try_write().is_ok())));
+                });
+            });
+            assert!(gate.blocks[2].0.try_write().is_ok());
+        });
+        assert_eq!(GLOBAL_TABLE_INSIDE.get(), 0);
+        assert!(gate.writer.try_lock().is_ok());
+        // With the one lock a setter's own binds are part of its rewrite.
+        gate.bind(1, false, || false, || (), || gate.bind(2, false, || false, never, || assert!(gate.blocks[2].0.try_write().is_ok())));
+    }
+
+    /// Who finds the table written once its turn comes neither rewrites nor drains, and binds with nothing held.
+    #[test]
+    fn who_comes_too_late_binds_with_nothing_held() {
+        let gate = GlobalTableGate::new();
+        let asked = AtomicUsize::new(0);
+        gate.bind(
+            5,
+            true,
+            || asked.fetch_add(1, Ordering::Relaxed) != 0,
+            || panic!("nothing is rewritten"),
+            || assert!(gate.writer.try_lock().is_ok() && gate.blocks[5].0.try_write().is_ok()),
+        );
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+    }
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -2970,6 +3226,62 @@ pub fn population(blake3_hex: &str, base: usize) {
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
 
+/// TENSOR: lets `larp_hle::character` read the story's figures for the launcher (strength, the
+/// relationship, progress, money) with the title's own readers of them in the image at `base`, whose
+/// first bytes are compared here. None of the figures is changed and nothing is detoured.
+/// `LARP_CHARACTER=0` leaves it out.
+pub fn character(blake3_hex: &str, base: usize) {
+    const SWITCH: &str = "LARP_CHARACTER";
+    if std::env::var_os(SWITCH).is_some() && !larp_core::switch::on(SWITCH) {
+        return;
+    }
+    let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.character) else {
+        tracing::warn!("hook: none for this build (character): the launcher gets no figures");
+        return;
+    };
+    let place = |name: &str, f: larp_game::hooks::Function| {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`; a read of
+        // its code.
+        let found = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) };
+        if found != f.entry {
+            tracing::warn!("hook: {name} at title+{:#x} is {found:02x?}, expected {:02x?}", f.rva, f.entry);
+            return None;
+        }
+        Some(base + f.rva)
+    };
+    let readers = [
+        ("the statistics' readiness", c.ready),
+        ("a statistic's type", c.kind),
+        ("a whole statistic", c.whole),
+        ("a real statistic", c.real),
+    ];
+    let [Some(ready), Some(kind), Some(whole), Some(real)] = readers.map(|(name, f)| place(name, f)) else {
+        tracing::warn!("hook: the story's figures are not read (character): the launcher gets none");
+        return;
+    };
+    let at = larp_hle::character::Addresses {
+        ready,
+        kind,
+        whole,
+        real,
+        // Without one of these only that sum is not known.
+        money: [
+            place("the cash", c.cash),
+            place("the money in the bank", c.bank),
+            place("the money in the stash", c.stash),
+            place("all the money", c.all_money),
+        ],
+        stats: base + c.stats,
+        player: base + c.player,
+        relationship: base + c.relationship,
+        percents: c.percents.map(|rva| base + rva),
+    };
+    let build = blake3_hex.get(..16).unwrap_or(blake3_hex);
+    // SAFETY: the table is for this exact image (its hash), which stays mapped at `base`, and each
+    // reader's first bytes were just compared.
+    unsafe { larp_hle::character::install(at, build, larp_hle::runtime::title().character()) };
+}
+
 #[cfg(test)]
 mod range_allocator_tests {
     use super::*;
@@ -3019,8 +3331,47 @@ mod range_allocator_tests {
 }
 
 #[cfg(test)]
+mod phase_every_tests {
+    use super::{frame_index_at, phase_every, phase_left_out};
+
+    #[test]
+    fn a_phase_is_recorded_every_frame_unless_the_list_names_it() {
+        let every = phase_every("21:3, 33:2,40:0").unwrap();
+        assert_eq!((every[21], every[33], every[40], every[22]), (3, 2, 0, 1));
+        assert_eq!(phase_every("").unwrap(), [1; 256]);
+        for text in ["21", "21:x", "x:3", "256:2", "21:3;22:2", "21:300"] {
+            assert_eq!(phase_every(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_named_phase_runs_once_in_its_cadence_and_an_unknown_one_always() {
+        let every = phase_every("21:3,33:2,40:0").unwrap();
+        let left = |id: u32, frame: u64| phase_left_out(every[id as usize], id, frame);
+        let runs = |id: u32| (0..12).filter(|&frame| !left(id, frame)).count();
+        assert_eq!((runs(21), runs(33), runs(40), runs(22)), (4, 6, 0, 12));
+        assert_eq!(larp_hle::cadence::phase_every(700), 1);
+        // Never two frames in a row without it past its cadence.
+        for from in 0..12 {
+            assert_eq!((from..from + 3).filter(|&frame| !left(21, frame)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_frame_number_is_where_the_load_at_the_entry_reads_it() {
+        let f = larp_game::hooks::Function {
+            rva: 0x1000,
+            entry: &[0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04],
+            rip_relative: &[7],
+        };
+        assert_eq!(frame_index_at(&f, 0x10_0000), Some(0x10_0000 + 0x1000 + 11 + 0x0486_9E2D));
+        assert_eq!(frame_index_at(&larp_game::hooks::Function { rip_relative: &[], ..f }, 0), None);
+    }
+}
+
+#[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, budget_now};
+    use super::{backbuffer_budget_for, budget_now, budget_with};
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
@@ -3043,6 +3394,15 @@ mod backbuffer_budget_tests {
         assert_eq!(backbuffer_budget_for(1664, 936), Some(0x04E0_0000));
         assert_eq!(backbuffer_budget_for(1280, 720), Some(0x0480_0000));
         assert_eq!(backbuffer_budget_for(0, 0), None);
+    }
+
+    #[test]
+    fn a_smaller_ui_plane_takes_a_smaller_budget() {
+        // 1080p: 15x9 tiles of 64 KiB a buffer. The UI plane's two at that size, then none.
+        assert_eq!(budget_with(1920, 1080, Some((1920, 1080))), Some(0x0220_0000));
+        assert_eq!(budget_with(1920, 1080, Some((0, 0))), Some(0x0120_0000));
+        assert_eq!(budget_with(1920, 1080, None), Some(0x0520_0000));
+        assert_eq!(budget_with(3840, 2160, Some((1920, 1080))), Some(0x0400_0000));
     }
 
     #[test]

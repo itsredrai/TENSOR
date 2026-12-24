@@ -4,6 +4,23 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// Writes the counters of a `-Cprofile-generate` build out while the title runs (as VODKA 0.8 does).
+#[cfg(feature = "pgo-flush")]
+fn start_pgo_flusher() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            // SAFETY: the profiler runtime is linked into every build with `-Cprofile-generate`,
+            // the only one this feature is for; the call takes nothing and may come from any thread.
+            let code = unsafe { __llvm_profile_write_file() };
+            tracing::info!(code, "profile written out");
+        }
+    });
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -14,6 +31,8 @@ pub fn run(
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
+    #[cfg(feature = "pgo-flush")]
+    start_pgo_flusher();
     use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
@@ -283,6 +302,7 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
+    crate::hooks::character(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
@@ -396,6 +416,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
         (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
+        (dlss::LIGHT, "TENSOR", larp_hle::light::prepare()),
     ] {
         match prepared {
             Ok(line) => {
@@ -410,7 +431,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     }
     if !ready {
         crate::hooks::upscaler_fallback(image.base(), &mode);
-        not_used("none of DLSS, FSR and XeSS is there");
+        not_used("no upscaler is there");
         return Ok(false);
     }
     // The imports first: only the FidelityFX path calls them, and it is not

@@ -53,10 +53,49 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 const DEFAULT_SENS: f32 = 0.0015;
 /// Counts older than this when the look runs again are dropped: the
 /// cameras did not run (a map, a cut-scene), and the camera must not jump.
-const STALE_US: u64 = 100_000;
+///
+/// TENSOR: half a second, where AURA has a tenth. Under ten frames a second every run of the
+/// look came "late" by that tenth, and the mouse did not move the camera at all. Maps and
+/// pauses let the mouse go themselves ([`set_captured`]), which drops their counts.
+const STALE_US: u64 = 500_000;
 /// If `look_pull` has not run for this long while captured in-world, the title
 /// has locked the gameplay camera (e.g. hotwiring, lockpicking, fishing).
-const MINIGAME_LOCK_US: u64 = 250_000;
+/// TENSOR: past [`STALE_US`], so that one slow frame does not hand the mouse to the stick.
+const MINIGAME_LOCK_US: u64 = 1_200_000;
+
+// Retain only the tail of a slow frame. Never replay a full second of motion.
+#[derive(Default)]
+struct RecentMotion {
+    start: u64,
+    dx: i32,
+    dy: i32,
+}
+impl RecentMotion {
+    fn push(&mut self, now: u64, dx: i32, dy: i32) {
+        if self.start == 0 || now.saturating_sub(self.start) >= 100_000 {
+            *self = Self { start: now, dx: 0, dy: 0 };
+        }
+        self.dx = self.dx.saturating_add(dx);
+        self.dy = self.dy.saturating_add(dy);
+    }
+    fn take(&mut self, now: u64) -> (i32, i32) {
+        let old = std::mem::take(self);
+        if now.saturating_sub(old.start) < 100_000 { (old.dx, old.dy) } else { (0, 0) }
+    }
+}
+static RECENT: std::sync::Mutex<RecentMotion> = std::sync::Mutex::new(RecentMotion { start: 0, dx: 0, dy: 0 });
+
+#[test]
+fn slow_frame_only_keeps_recent_input() {
+    let mut input = RecentMotion::default();
+    input.push(1, 100, 100);
+    input.push(800_000, 4, -1);
+    input.push(810_000, 1, 2);
+    assert_eq!(input.take(820_000), (5, 1));
+    assert_eq!(input.take(821_000), (0, 0));
+    input.push(830_000, 7, 2);
+    assert_eq!(input.take(960_000), (0, 0));
+}
 
 /// Two `i32` mouse counters packed into one `AtomicU64` so `(dx, dy)` are
 /// always accumulated and drained as an indivisible pair without diagonal tearing.
@@ -346,6 +385,11 @@ impl TickLock {
     }
 }
 
+/// Whether the look last ran so long ago that the counts since are not for it ([`STALE_US`]).
+fn stale(last: u64, now: u64) -> bool {
+    now.saturating_sub(last) > STALE_US
+}
+
 /// The counts for one run of the look on `block`.
 fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     let now = now_us();
@@ -354,7 +398,7 @@ fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
         || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
         || STICK_ROUTED.load(Ordering::Relaxed)
         || radial_wheel_active()
-        || now.saturating_sub(last) > STALE_US
+        || last == 0 || now.saturating_sub(last) >= MINIGAME_LOCK_US
     {
         discard_raw();
         return (0, 0);
@@ -364,7 +408,9 @@ fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
         return (last_dx, last_dy);
     }
-    let (dx, dy) = RAW_DELTA.take();
+    let raw = RAW_DELTA.take();
+    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner()).take(now);
+    let (dx, dy) = if stale(last, now) { recent } else { raw };
     // Only a fresh drain advances the watermark. A second camera can reuse
     // this latch while new raw packets are already queued for the next tick.
     larp_gpu::framewarp::mark_input_consumed(scale);
@@ -412,6 +458,7 @@ fn discard_raw() {
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
     *latch = (0, 0, 0, 0, 0);
     RAW_DELTA.clear();
+    *RECENT.lock().unwrap_or_else(|e| e.into_inner()) = RecentMotion::default();
     larp_gpu::framewarp::discard_mouse();
 }
 
@@ -814,8 +861,8 @@ fn raw_input(lparam: isize) {
             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
         } else {
             // Serialize the pair of writes with the drain in take_delta.
-            let _guard = larp_gpu::framewarp::active()
-                .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+            let _guard = LATCH.lock().unwrap_or_else(|e| e.into_inner());
+            RECENT.lock().unwrap_or_else(|e| e.into_inner()).push(now_us(), mouse.lLastX, mouse.lLastY);
             RAW_DELTA.add(mouse.lLastX, mouse.lLastY);
             larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
         }
@@ -1790,6 +1837,18 @@ unsafe fn install_menus(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+
+    #[test]
+    fn slow_frames_keep_the_mouse() {
+        // 60, 12, 9 and 3 frames a second, then a cut-scene.
+        for ms in [16, 83, 111, 333] {
+            assert!(!super::stale(5_000_000, 5_000_000 + ms * 1000), "{ms}");
+        }
+        assert!(super::stale(5_000_000, 6_000_000));
+        // The first run of all has nothing before it.
+        assert!(super::stale(0, 5_000_000));
+        assert!(super::MINIGAME_LOCK_US > super::STALE_US);
+    }
 
     #[test]
     fn mouse_owner_tells_ours_from_another_window_or_none() {

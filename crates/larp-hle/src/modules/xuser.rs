@@ -223,10 +223,11 @@ extern "system" fn token_async(
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    super::trophies::asked(&text(url).unwrap_or_default(), body, body_size);
     tracing::debug!(
         url = text(url).unwrap_or_default(),
         "token and signature: offline"

@@ -34,6 +34,23 @@ fn main() {
     }
     replacements();
     build_id();
+    identity();
+}
+
+/// The icon and the name Windows shows for the program.
+fn identity() {
+    const ICON: &str = "../../launcher/src-tauri/icons/icon.ico";
+    println!("cargo:rerun-if-changed={ICON}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    winresource::WindowsResource::new()
+        .set_icon_with_id(ICON, "1")
+        .set("ProductName", "TENSOR Engine")
+        .set("FileDescription", "Grand Theft Auto VI (TENSOR Engine)")
+        .set("LegalCopyright", "GPL-3.0-or-later. Based on AURA, VODKA and larp.")
+        .compile()
+        .expect("the program's icon and name");
 }
 
 /// Embeds `AURA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
@@ -145,7 +162,8 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str)>, failed: &mut Vec<String>) 
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    // At run time: two copies of the tree built into one folder share this script's program.
+    let repo = Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");

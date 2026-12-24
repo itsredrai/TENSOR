@@ -148,6 +148,28 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// Gives the title's window the program's icon (`apps/larp/build.rs`): the title sets none,
+/// and the taskbar then shows Windows' blank one.
+fn set_icon(hwnd: HWND) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    for (kind, size) in [(wm::ICON_BIG, 32), (wm::ICON_SMALL, 16)] {
+        // SAFETY: resource 1 of this executable, by number; a shared icon is never freed.
+        unsafe {
+            let icon = wm::LoadImageW(
+                GetModuleHandleW(std::ptr::null()),
+                1 as *const u16,
+                wm::IMAGE_ICON,
+                size,
+                size,
+                wm::LR_SHARED,
+            );
+            if !icon.is_null() {
+                wm::SendMessageW(hwnd, wm::WM_SETICON, kind as usize, icon as isize);
+            }
+        }
+    }
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
@@ -156,9 +178,9 @@ fn hook(hwnd: HWND) {
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
-        // No `|` in it: Aura Launcher rewrites a caption that has one.
         if wm::GetParent(hwnd).is_null() {
-            wm::SetWindowTextW(hwnd, w!("AURA-LAUNCHER"));
+            wm::SetWindowTextW(hwnd, w!("Grand Theft Auto VI"));
+            set_icon(hwnd);
         }
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);

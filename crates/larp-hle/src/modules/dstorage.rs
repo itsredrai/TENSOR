@@ -19,7 +19,11 @@
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
 //! there when not ([`store`]). Plain zlib reads may reuse decoded bytes in RAM.
-//! Diagnostics builds count the requests and their time ([`stats`]).
+//! Diagnostics builds count the requests and their time ([`stats`]), any
+//! build with `LARP_DSTORAGE_COUNT=1` ([`census`]). The one of the title's
+//! threads that submits them at idle priority is kept from starving
+//! ([`feed`]), and a read that has waited long can be run above normal
+//! priority ([`late`]: off unless asked for).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -30,11 +34,15 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod census;
+mod feed;
 mod inflate_cache;
+mod late;
 mod stats;
 mod store;
 
@@ -350,6 +358,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
+    census::looked();
     status_result(this, index) != E_PENDING
 }
 
@@ -432,7 +441,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Submitted, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -446,15 +455,25 @@ struct Lane {
 // references atomically.
 unsafe impl Send for Lane {}
 
+/// When the title submitted a read: for the diagnostics' counts, and for how
+/// long it has waited ([`late`]).
+#[derive(Clone, Copy)]
+struct Submitted {
+    stamp: Stamp,
+    at: Instant,
+}
+
 /// A read a worker runs.
 struct Job {
     lane: u64,
+    /// The lane's ([`Lane::class`]).
+    class: usize,
     seq: u64,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
-    queued: Stamp,
+    queued: Submitted,
 }
 
 // SAFETY: as for `Lane`.
@@ -607,11 +626,17 @@ fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            lanes = census::timed(census::ASLEEP, || {
+                scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner())
+            });
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
+        feed::look();
+        stats::started(job.queued.stamp);
+        // (Until its status entry may be written: the title has nothing of the
+        // read before.)
+        let raised = late::raise(job.class, job.queued.at.elapsed());
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -629,12 +654,14 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            census::timed(census::LANDING, || larp_gpu::mips::landed(into, result.is_ok()));
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        census::finished(&job.request, result.is_ok(), job.queued.at);
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
+        drop(raised);
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -732,6 +759,7 @@ impl Lanes {
         lane.clock += size;
         Some(Job {
             lane: id,
+            class,
             seq,
             request,
             into,
@@ -776,14 +804,14 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        let now = Stamp::now();
+        let now = Submitted { stamp: Stamp::now(), at: Instant::now() };
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
-                    status.submitted = now;
+                    status.submitted = now.stamp;
                     lane.statuses.push_back((seq, status));
                 }
             }
@@ -1138,6 +1166,8 @@ fn queue(this: QueueRef, command: Command) {
 
 extern "system" fn submit(this: QueueRef) {
     let _zone = larp_tracy::zone!("dstorage: the title submits");
+    feed::ahead();
+    census::submitted();
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -1304,7 +1334,7 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let n = inflate(request, &source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
     }
@@ -1318,16 +1348,42 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => inflate(request, source, out).map_err(|hr| fail(request, hr, "zlib")),
     }
 }
 
-/// Inflates a zlib stream into `out`, returning the bytes written. A stream
-/// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
-fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+/// Inflates a request's zlib stream into `out`, returning the bytes written. A
+/// stream that ends short of `out` passes: the title's chunks fill it exactly,
+/// and nothing says that is required.
+fn inflate(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    // (What BCPack makes of it is kept on the disk and served in later runs.)
+    let summed = request.options & (MEMORY_SOURCE | BCPACK) != 0 || !unsummed();
+    stats::timed(Phase::Inflate, || inflate_into(source, out, summed))
+}
+
+/// TENSOR: whether a stream from a file that fills its destination to the byte
+/// passes without its Adler-32 (default on; `LARP_INFLATE_UNSUMMED=0` checks
+/// every one). The sum went over all that the title streams, 3 to 5 % of the
+/// workers' time, to tell whether the game's own files are whole on the disk;
+/// damaged ones break off or end at another length more often than not, and
+/// those still fail.
+fn unsummed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_INFLATE_UNSUMMED").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "dstorage: streams from files inflated without their Adler-32 (LARP_INFLATE_UNSUMMED)");
+        on
+    })
+}
+
+/// TENSOR: a 64-bit name for `what`, the same all through a run: what
+/// [`inflate_cache`] and [`census`] remember of a request.
+fn fingerprint(what: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::hash::DefaultHasher::new();
+    what.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Whether `libdeflate` is used for whole-buffer zlib decompression (default ON;
@@ -1346,14 +1402,14 @@ fn use_libdeflate() -> bool {
     })
 }
 
-fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn inflate_into(source: &[u8], out: &mut [u8], summed: bool) -> Result<usize, HRESULT> {
     if use_libdeflate() {
-        return inflate_libdeflate(source, out);
+        return inflate_libdeflate(source, out, summed);
     }
     inflate_zlib(source, out)
 }
 
-fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn inflate_libdeflate(source: &[u8], out: &mut [u8], summed: bool) -> Result<usize, HRESULT> {
     thread_local! {
         static DECOMP: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
             std::cell::RefCell::new(larp_deflate::Decompressor::new());
@@ -1365,7 +1421,8 @@ fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         let out_len = out.len();
         let mut scratch = [0u8; 1];
         let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        match d.zlib(source, dest) {
+        let result = if summed { d.zlib(source, dest) } else { d.zlib_unsummed(source, dest) };
+        match result {
             Ok(written) if written <= out_len => Ok(written),
             other => {
                 tracing::debug!(?other, "dstorage: libdeflate zlib stream");
@@ -1591,6 +1648,22 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
     }
 
+    /// TENSOR: a stream whose Adler-32 is wrong passes from a file to the
+    /// title, but not where the disk store keeps what becomes of it, nor from
+    /// the title's memory.
+    #[test]
+    fn a_wrong_sum_fails_what_is_kept_and_what_comes_from_memory() {
+        // 4096 times `A`, with the sum's last byte changed.
+        let source = [
+            120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0,
+            160, 115, 3, 255, 173, 16, 60,
+        ];
+        let passes = |options: u64| inflate(&test_req(28, options), &source, &mut [0; 4096]).is_ok();
+        assert_eq!(passes(ZLIB), use_libdeflate() && unsummed());
+        assert!(!passes(ZLIB | (1 << 1)));
+        assert!(!passes(ZLIB | MEMORY_SOURCE));
+    }
+
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
         assert_eq!(streaming_workers(12, 12, 0), 4);
@@ -1656,6 +1729,25 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn a_job_knows_its_class_and_when_the_title_submitted_it() {
+        let mut lanes = test_lanes(16 << 20);
+        for (id, priority) in [(1, -1), (2, 0), (3, 1), (4, 2)] {
+            lanes.lanes.insert(id, Lane::new(priority, 8));
+        }
+        let before = Instant::now();
+        for id in 1..=4 {
+            push_read(&mut lanes, id, 1 << 20);
+        }
+        let after = Instant::now();
+        for _ in 0..4 {
+            let job = lanes.start().expect("all fit");
+            assert_eq!(job.class, job.lane as usize - 1);
+            assert!((before..=after).contains(&job.queued.at));
+        }
+        assert!(lanes.start().is_none());
     }
 
     #[test]

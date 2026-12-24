@@ -24,6 +24,7 @@ pub mod placement;
 pub mod speech;
 pub mod storage;
 pub mod waits;
+mod trophies;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;

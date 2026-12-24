@@ -66,8 +66,11 @@ pub fn init() {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    // TENSOR: `LARP_LOG_DEEP=1` lets a release build log what `LARP_LOG` asks for past [`CAP`]: the
+    // frame line's detailed reports are debug lines, for measuring runs.
+    let cap = if std::env::var("LARP_LOG_DEEP").is_ok_and(|v| v == "1") { LevelFilter::DEBUG } else { CAP };
     let _ = tracing_subscriber::registry()
-        .with(CAP)
+        .with(cap)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()

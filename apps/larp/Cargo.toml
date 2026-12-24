@@ -30,6 +30,10 @@ larp-tracy.workspace = true
 larp-ultrawide.workspace = true
 tracing.workspace = true
 
+[build-dependencies]
+# The icon and name in the executable (MIT).
+winresource = "0.1"
+
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
@@ -47,6 +51,9 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# For the build a profile of the running title is taken with (`-Cprofile-generate`): the counters are
+# written out every half minute, as the bench ends the title without an exit of its own. As VODKA does.
+pgo-flush = []
 
 [lints]
 workspace = true

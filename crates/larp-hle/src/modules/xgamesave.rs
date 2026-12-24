@@ -493,6 +493,8 @@ impl Update {
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
         }
+        // TENSOR: the story's figures are kept for this save now.
+        crate::character::saved(&self.name, &self.changes);
         S_OK
     }
 }
@@ -546,14 +548,17 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
+    let blobs: Vec<(String, Vec<u8>)> = names
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
             let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
-        .collect()
+        .collect::<Result<_, HRESULT>>()?;
+    // TENSOR: from here on the story's figures may be those of this save.
+    crate::character::loaded(&c.name, &blobs);
+    Ok(blobs)
 }
 
 /// One blob as the public API lays it out: name, size, data.

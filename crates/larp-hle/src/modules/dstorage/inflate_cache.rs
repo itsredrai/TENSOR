@@ -1,7 +1,14 @@
 //! Short-lived working set for ordinary zlib requests. Changing the camera can
 //! repeatedly request the same compressed blocks, even when the file data is
 //! already in the OS cache. BCPack uses the separate persistent store.
-use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB};
+//!
+//! TENSOR: a block asked for once is not kept ([`direct`]): it is inflated
+//! straight into its destination, with no buffer of its own and no copy. On
+//! the road the title asks for 130 to 215 MB of blocks a second (an estimate
+//! from the workers' time), and each went through this memory, which had
+//! forgotten it half a second later. What is asked for again is decoded into
+//! it as before.
+use super::{HRESULT, MEMORY_SOURCE, Request, ZLIB, fingerprint};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -9,6 +16,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
+/// Blocks a shard remembers as asked for, 8 bytes each: over all shards the
+/// last minute or so on the road.
+const ASKED: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -31,6 +41,8 @@ struct Shard {
     used: usize,
     order: VecDeque<Key>,
     data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
+    /// TENSOR: the last blocks asked for ([`Self::asked_before`]).
+    asked: Vec<u64>,
 }
 
 impl Shard {
@@ -38,6 +50,19 @@ impl Shard {
         let (value, used) = self.data.get_mut(key)?;
         *used = true;
         Some(value.clone())
+    }
+
+    /// TENSOR: whether `key` was asked for lately, and that it is now. One place
+    /// for each key's fingerprint, where the last key takes it: one forgotten
+    /// for another is inflated into its destination once more, no worse.
+    fn asked_before(&mut self, key: &Key) -> bool {
+        if self.asked.is_empty() {
+            self.asked = vec![0; ASKED];
+        }
+        // (Never 0, an empty place's.)
+        let print = fingerprint(key) | 1;
+        let place = (print >> 1) as usize % ASKED;
+        std::mem::replace(&mut self.asked[place], print) == print
     }
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
@@ -132,11 +157,28 @@ fn count(hit: bool, size: usize, memory: bool) {
 /// File reads are stable for the life of the open, read-only, FILE_SHARE_READ
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
+///
+/// None is a request to run straight into its destination.
 pub(super) fn serve(request: &Request) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
-    serve_with_limit(request, budget())
+    serve_with_limit(request, budget(), direct())
 }
 
-fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
+/// TENSOR: `LARP_INFLATE_DIRECT` (default on): only blocks asked for again are
+/// decoded into memory; with 0 every block is, from its first request on.
+fn direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_INFLATE_DIRECT").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "dstorage: zlib blocks go straight into their destination at first (LARP_INFLATE_DIRECT)");
+        on
+    })
+}
+
+fn serve_with_limit(
+    request: &Request,
+    limit: usize,
+    direct: bool,
+) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return None;
     }
@@ -166,17 +208,25 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
     };
     let key = Key { source, size };
     let bucket = shard(&key);
-    let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+    let (hit, once) = {
+        let mut shard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = shard.get(&key);
+        let once = direct && hit.is_none() && !shard.asked_before(&key);
+        (hit, once)
+    };
     count(hit.is_some(), size as usize, memory);
     if let Some(data) = hit {
         return Some(Ok(data));
+    }
+    if once {
+        return None;
     }
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
         let mut data = vec![0; size as usize];
-        let n = super::inflate(&compressed, &mut data)
+        let n = super::inflate(request, &compressed, &mut data)
             .map_err(|hr| super::fail(request, hr, "zlib"))?;
         data.truncate(n);
 
@@ -252,9 +302,9 @@ mod tests {
             tag: 0,
             name: std::ptr::null(),
         };
-        assert!(serve_with_limit(&req, 0).is_none());
-        let first = serve_with_limit(&req, MIB).unwrap().unwrap();
-        let again = serve_with_limit(&req, MIB).unwrap().unwrap();
+        assert!(serve_with_limit(&req, 0, false).is_none());
+        let first = serve_with_limit(&req, MIB, false).unwrap().unwrap();
+        let again = serve_with_limit(&req, MIB, false).unwrap().unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(first.as_slice(), &[0x41; 4096]);
         src.copy_from_slice(&[
@@ -262,10 +312,35 @@ mod tests {
             160, 115, 3, 15, 60, 32, 61,
         ]);
         req.source = src.as_ptr().cast();
-        let changed = serve_with_limit(&req, MIB).unwrap().unwrap();
+        let changed = serve_with_limit(&req, MIB, false).unwrap().unwrap();
         assert_eq!(changed.as_slice(), &[0x42; 4096]);
+        // The first request for a block is left to its destination, the next
+        // is decoded into memory, and those after it are served from there.
+        req.destination_size = 4096;
+        assert!(serve_with_limit(&req, MIB, true).is_none());
+        let second = serve_with_limit(&req, MIB, true).unwrap().unwrap();
+        let third = serve_with_limit(&req, MIB, true).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&second, &third));
+        assert_eq!(second.as_slice(), &[0x42; 4096]);
         req.options |= super::super::BCPACK;
-        assert!(serve_with_limit(&req, MIB).is_none());
+        assert!(serve_with_limit(&req, MIB, false).is_none());
+    }
+
+    #[test]
+    fn a_shard_knows_what_it_was_asked_for() {
+        let mut shard = Shard::default();
+        assert!(!shard.asked_before(&key(1)));
+        assert!(!shard.asked_before(&key(2)));
+        assert!(shard.asked_before(&key(1)));
+        assert!(shard.asked_before(&key(1)));
+        assert!(!shard.asked_before(&Key { size: 7, ..key(1) }));
+        // It has a place for the last few thousand, and older ones make way.
+        for i in 10..100_010 {
+            assert!(!shard.asked_before(&key(i)));
+        }
+        assert!(shard.asked_before(&key(100_009)));
+        assert!(!shard.asked_before(&key(1)));
+        assert_eq!(shard.asked.len(), ASKED);
     }
 
     #[test]

@@ -1062,6 +1062,10 @@ pub fn prepare_shaders(
         pipe_count.load(Ordering::Relaxed),
         skip_count.load(Ordering::Relaxed),
     );
+    let [taken, compared, unlike] = larp_hle::modules::d3d12x::shader_cache_taken_over();
+    if taken + compared > 0 {
+        println!("taken over   {taken} of an earlier translator, {compared} translated and compared, {unlike} unlike");
+    }
     Ok(())
 }
 

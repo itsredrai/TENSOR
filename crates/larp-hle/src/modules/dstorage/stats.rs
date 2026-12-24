@@ -45,6 +45,7 @@ pub(super) use off::*;
 
 #[cfg(not(feature = "diagnostics"))]
 mod off {
+    use super::super::census;
     use super::{Phase, Served};
 
     /// When a request or status entry was submitted (nothing kept).
@@ -57,8 +58,9 @@ mod off {
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        // TENSOR: `LARP_DSTORAGE_COUNT`, in any build.
+        census::timed(phase as usize, f)
     }
     pub(crate) fn started(_: Stamp) {}
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
@@ -74,7 +76,7 @@ mod on {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
+    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, census, store};
     use super::{Phase, Served};
 
     /// When a request or status entry was submitted.
@@ -138,7 +140,7 @@ mod on {
     /// Runs `f` in `phase`; a phase inside it takes its own stretch.
     pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
         let outer = boundary(Some(phase));
-        let result = f();
+        let result = census::timed(phase as usize, f);
         boundary(outer);
         result
     }

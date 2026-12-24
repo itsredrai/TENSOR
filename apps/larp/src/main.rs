@@ -7,6 +7,7 @@ mod agility;
 mod census;
 mod copyback;
 mod heap_events;
+mod heapprofile;
 mod hooks;
 mod inspect;
 mod mips;
@@ -30,7 +31,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// driver keep the system's heaps and `VirtualAlloc`.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: heapprofile::Sampled<mimalloc::MiMalloc> = heapprofile::Sampled(mimalloc::MiMalloc);
 
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
@@ -214,6 +215,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    heapprofile::start();
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "aura build");
     larp_tracy::thread_name("larp-main");

@@ -354,10 +354,11 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
+/// Then its bytes, which of its places hold a page, whether it is the
 /// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+/// committed when it is mapped; and whether it was made committed whole,
+/// the only kind D3D12 opens as a heap ([`section_shown`]).
+struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool, bool);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -697,7 +698,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool, whole));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -875,6 +876,59 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
         }
     }
     true
+}
+
+/// The views around `address` that show one section's pages in their order,
+/// as one stretch: the section, title memory from and to, and the page of
+/// the section shown first. None where no view shows the address.
+fn stretch(views: &BTreeMap<usize, (usize, Slice)>, address: usize) -> Option<(Arc<Section>, usize, usize, usize)> {
+    let (&base, (len, slice)) = views.range(..=address).next_back().filter(|(base, (len, _))| address < **base + len)?;
+    let (mut from, mut to, mut first) = (base, base + len, slice.index);
+    let same = |other: &Slice| Arc::ptr_eq(&other.section, &slice.section);
+    for (&at, (len, before)) in views.range(..base).rev() {
+        if at + len != from || !same(before) || before.index + len / PAGE != first {
+            break;
+        }
+        (from, first) = (at, before.index);
+    }
+    for (&at, (len, behind)) in views.range(base + len..) {
+        if at != to || !same(behind) || behind.index != first + (to - from) / PAGE {
+            break;
+        }
+        to += len;
+    }
+    Some((slice.section.clone(), from, to, first))
+}
+
+/// TENSOR: for the copy queue's reads of the title's graphics heap in place
+/// (`larp_gpu::heapfeed` `section_from`): the section that shows title memory
+/// at `address`, by a handle of the caller's own, and the stretch over which
+/// views show it page after page. The graphics heap is an allocation of 2,960
+/// pages, mapped over its whole reservation in the order of the addresses
+/// ([`Physical::slice`]). Only a section committed whole: a reserved one, the
+/// alias pool's or one made where the commit limit is short, D3D12 does not
+/// open (0x80070057, also with every page of it committed).
+fn section_shown(address: usize) -> Result<larp_gpu::heapfeed::TitleSection, &'static str> {
+    let (section, from, to, first) =
+        stretch(&physical().views, address).ok_or("no view of the title's physical pages shows them")?;
+    if !section.5 {
+        return Err("their section was not committed whole");
+    }
+    // SAFETY: the section's handle, open while `section` is held here.
+    let handle = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(section.0) };
+    Ok(larp_gpu::heapfeed::TitleSection {
+        handle: handle.try_clone_to_owned().map_err(|_| "their section's handle could not be duplicated")?,
+        bytes: section.2 as u64,
+        from,
+        to,
+        offset: (first * PAGE) as u64,
+    })
+}
+
+/// Title memory `[at, at + len)` shows other pages from here on, or none.
+fn told_remapped(at: usize, len: usize) {
+    larp_gpu::title_memory_remapped(at, len);
+    larp_gpu::heapfeed::remapped(at, len);
 }
 
 /// Whether every page of `pages` is shown at `base` on, page after page, by
@@ -1212,7 +1266,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     // New contents, read-write: the GPU side's copies no longer guard it.
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
     if from < to {
-        larp_gpu::title_memory_remapped(from, to - from);
+        told_remapped(from, to - from);
     }
     // What the range shows now: what the GPU side reads in place, and the
     // addresses that show the same bytes (`larp_gpu` `titleviews`).
@@ -1336,7 +1390,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         // and is told nothing else, so that no page the title still uses
         // reads as gone for a moment (a placed texture looked at again).
         let (gone, gone_end) = (at.max(base), (at + size).min(end));
-        larp_gpu::title_memory_remapped(gone, gone_end - gone);
+        told_remapped(gone, gone_end - gone);
         if at < gone {
             larp_gpu::title_memory_view_again(at, gone - at);
         }
@@ -1461,6 +1515,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    larp_gpu::heapfeed::section_from(section_shown);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -1479,6 +1534,97 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile, UnmapViewOfFile};
+
+    /// A reserved section of `pages` pages.
+    fn reserved(pages: usize) -> Arc<Section> {
+        // SAFETY: a plain section creation; dropping the section closes it.
+        let handle = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, (pages * PAGE) as u32, std::ptr::null())
+        };
+        assert!(!handle.is_null());
+        let committed = (0..pages.div_ceil(64)).map(|_| Default::default()).collect();
+        Arc::new(Section(handle, committed, pages * PAGE, Mutex::default(), false, false))
+    }
+
+    /// Views side by side that show a section's pages in their order are one
+    /// stretch, from any address in it; another section, a gap in the
+    /// addresses or a page out of its turn ends it.
+    #[test]
+    fn a_stretch_goes_as_far_as_the_pages_follow() {
+        let (heap, other) = (reserved(32), reserved(4));
+        let views: BTreeMap<usize, (usize, Slice)> = [
+            (10, 4, &other, 0),
+            (14, 2, &heap, 5),
+            (16, 3, &heap, 7),
+            (19, 1, &heap, 10),
+            (20, 2, &heap, 12),
+            (23, 2, &heap, 14),
+        ]
+        .into_iter()
+        .map(|(at, len, section, index)| (at * PAGE, (len * PAGE, Slice { section: section.clone(), index })))
+        .collect();
+        let shown = |page: usize| {
+            stretch(&views, page * PAGE + 9).map(|(s, from, to, first)| (Arc::ptr_eq(&s, &heap), from / PAGE, to / PAGE, first))
+        };
+        for page in 14..20 {
+            assert_eq!(shown(page), Some((true, 14, 20, 5)), "page {page}");
+        }
+        assert_eq!(shown(9), None);
+        assert_eq!(shown(13), Some((false, 10, 14, 0)));
+        assert_eq!(shown(20), Some((true, 20, 22, 12)));
+        assert_eq!(shown(22), None);
+        assert_eq!(shown(24), Some((true, 23, 25, 14)));
+        assert_eq!(shown(25), None);
+    }
+
+    /// The section handed out for title memory holds from its offset on what
+    /// the title wrote, however the title mapped it. None is handed out where
+    /// nothing is mapped any more, nor a reserved one.
+    #[test]
+    fn the_section_handed_out_holds_what_the_title_wrote() {
+        const N: usize = 8;
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_NOACCESS) as usize;
+        assert_ne!(at, 0);
+        let (mut n, mut pages) = (N, [0; N]);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        // The last part first, as the title maps its graphics heap.
+        for part in [5..8, 0..2, 2..5] {
+            let to = (at + part.start * PAGE) as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(to, part.len(), pages[part].as_ptr()), to);
+        }
+        // SAFETY: the pages just mapped, read-write, and nobody else's.
+        let written = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, N * PAGE) };
+        for (i, byte) in written.iter_mut().step_by(4096).enumerate() {
+            *byte = i as u8 + 1;
+        }
+        let shown = section_shown(at + 5 * PAGE + 77).unwrap();
+        assert_eq!((shown.from, shown.to, shown.offset, shown.bytes), (at, at + N * PAGE, 0, (N * PAGE) as u64));
+        // SAFETY: a view of the whole section, read and taken away here.
+        unsafe {
+            let view = MapViewOfFile(shown.handle.as_raw_handle(), FILE_MAP_READ, 0, 0, 0);
+            assert!(!view.Value.is_null());
+            assert_eq!(std::slice::from_raw_parts(view.Value as *const u8, N * PAGE), &*written);
+            assert_ne!(UnmapViewOfFile(view), 0);
+        }
+        // A page unmapped in the middle cuts the stretch.
+        XMemMapPhysicalPages((at + 3 * PAGE) as *mut c_void, 1, std::ptr::null());
+        let shown = section_shown(at + 5 * PAGE).unwrap();
+        assert_eq!((shown.from, shown.to, shown.offset), (at + 4 * PAGE, at + N * PAGE, 4 * PAGE as u64));
+        assert!(section_shown(at + 3 * PAGE).is_err());
+        XMemMapPhysicalPages(at as *mut c_void, N, std::ptr::null());
+        assert!(section_shown(at).is_err());
+        XMemFreePhysicalPages(N, pages.as_ptr());
+        physical().views.insert(at, (PAGE, Slice { section: reserved(1), index: 0 }));
+        assert!(section_shown(at).is_err());
+        physical().views.remove(&at);
     }
 }
 
