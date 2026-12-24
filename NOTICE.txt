@@ -1,0 +1,31 @@
+TENSOR Engine is free software under the GNU GPL v3 or later (LICENSE.txt).
+
+Built from:
+  AURA 1.1.2    https://github.com/nogueiraaaabb/aura         (the engine)
+  VODKA 0.8.1   https://github.com/skuza-oss/vodka            (the drawing library of the panels, redrawn)
+  AURA itself grew out of VODKA 0.6.3 and larp, with parts of Darner, clancy-larp and tequila,
+  as their sources say. Geist, the panels' typeface, is under the SIL Open Font License 1.1.
+
+Taken over from newer VODKA releases, by their authors:
+  water program for local lights and its shared code        Elijah-J, vodka#2585
+  records of a descriptor table read together; textures of
+  one list unpacked together                                 VODKA 0.7.6 and 0.7.7
+  buffer copies that lie in small heaps and use them again   VGLALALA, vodka#1634; likecrank-dotcom, vodka#2008;
+                                                             qwe4559999, larpcity/larp#5400
+  finished texture levels announced once, compaction apart
+  from the frame                                             MrHumanRebel, vodka#947 and larpcity/larp#5698
+  a gate for each block of the global table, bounded copies
+  of title memory, gates of the fed heap                     VODKA 0.8.0
+  legacy products exact only where a test of NaN or infinity
+  reads them                                                 VODKA 0.8 (relax_class_products)
+  build with a profile of the running game                   the way VODKA 0.8 is built
+  a tile of the memory pool holds one page of the title's:
+  no violet outlines before water                            recompdev, tequila (seen in levdrummond's LEVVodka)
+  HDR textures of two formats kept apart in the pool         rison1337, vodka#443; adwen-007, vodka#729
+  the water's search keeps to the rays it found              TibixDev, iceboerg00/larp-amd#720
+
+Changes of TENSOR: less card memory and PCIe traffic on 4 GB cards; compute, shadow and plant programs
+written anew for cards that run 32 threads a wave; an upscaler of its own; panels of its own on F9 and F10; frame rate caps of 90
+and 120; more compile threads when memory is short; achievements told in the log; the window's name and icon.
+Whoever received this program may ask its sender for its source.
+Not affiliated with Rockstar Games, Take-Two, Microsoft or Sony.
