@@ -337,6 +337,48 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// built one texel off on NVIDIA (dark 16x16 squares under soft shadows). From clancy-larp
 /// 5b8d3c9 (ka1qux, larp #4426), GPL-3.0.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+/// TENSOR: programs that draw and keep the heap view for every read of the title's graphics heap
+/// (`shader::root_records`): on a GTX 1650 three of the 15 mesh programs measured were slower with
+/// the root view, by up to a fifth, and one of the 23 dearest pixel programs gained nothing.
+const HEAP_VIEW_RECORDS: &[u64] = include!("by_hash/heap_view_records.rs");
+
+/// TENSOR: programs with a test for NaN or infinity (`v_cmp_class_f32`) whose legacy products (0 times anything
+/// is 0) are exact only where they reach such a test (`lower::legacy_mul`, `Module::plain_products`). Without the
+/// list one test makes every such product of a program two compares and a select beside the product; the rest are
+/// then what they are in a program without a test: plain where neither factor comes straight from a reciprocal
+/// root, a logarithm, an exponent or a constant that is not finite. No sum is fused with one that was exact
+/// before, so the results stay the same bits. What the tests ask: with the entries.
+/// Besides the list, the programs a timed run saw at work ([`TIMED`]). VODKA 0.8 does the same in every program;
+/// here the others keep their code, and with it the translations and the driver's code the user has.
+/// `LARP_CLASS_CONES=all` takes every program for one of the list, `LARP_CLASS_CONES=none` none.
+const CLASS_CONES: &[u64] = include!("by_hash/class_cones.rs");
+
+fn class_cones_of(h: u64) -> bool {
+    static ALL: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let all = *ALL.get_or_init(|| match std::env::var("LARP_CLASS_CONES").ok()?.trim() {
+        "all" => Some(true),
+        "none" => Some(false),
+        _ => None,
+    });
+    all.unwrap_or_else(|| CLASS_CONES.contains(&h) || timed_of(h))
+}
+
+/// TENSOR: programs with [`CLASS_CONES`] whose picture with all these products plain is the same bits on a GTX 1650
+/// as with none of them: streets made for them at night, by day and in a room, with lights of radius zero and on a
+/// surface, black surfaces and grazing normals. In every other program a product stays exact too where a factor is
+/// made of a reciprocal, a reciprocal root, a logarithm or an exponent by products and sums
+/// (`Module::scaled_non_finite`): with all constants 0 94d281151ca58b4f and ee8a444586dfe30d drew other targets
+/// without that. In these seven that holds for the reciprocal of a value as it was read alone: the 13 to 17 products
+/// under the second channel of the specular lookup, which were NaN on every pixel where that texture read as 0.
+const CONES_COMPARED: &[u64] = &[
+    0x0199_9631_eaaf_e981, // TL_PS_PBR_MATERIAL_SKIN
+    0x0d95_a0ce_b34f_c6f1, // TL_PS_PBR_MATERIAL_TRANSLUCENCY_UNDERWATER
+    0x1cd9_bc63_4417_a981, // TL_PS_PBR_MATERIAL_STANDARD
+    0x21e7_1a82_55a2_3fba, // TL_PS_NoDir_PBR_MATERIAL_SHEEN
+    0x48e7_4d16_cbfa_45e3, // TL_PS_NoDir_PBR_MATERIAL_STANDARD
+    0x78a7_a69c_077e_cfdc, // TL_PS_PBR_MATERIAL_SHEEN
+    0xa9a0_b814_cd93_8ec0, // TL_PS_PBR_MATERIAL_TRANSLUCENCY
+];
 
 /// AURA: under `LARP_SOFT_RT_MISS` every walk answers a miss, so a ray that only asks
 /// whether the sun reaches a point says yes everywhere, indoors too. For the irradiance
@@ -370,6 +412,30 @@ const VOXEL_WALKS: &[u64] = &[
     0x32ed_072b_9f84_5048, // CS_LaserLightShadowRaytracing
 ];
 
+/// TENSOR: the programs that draw which timed runs on a GTX 1650 saw at work, in order. They take the forms
+/// of code that are faster there and give the same picture: the title's constants through windows
+/// (`super::shader::WINDOWS`), no mesh outputs that nobody reads (`super::translate_read_by`). Every other
+/// program keeps the code it had, and with it the pipelines a driver has built already: were all changed,
+/// the first start would build some 107,000 anew, for hours, and nearly all of them are never drawn.
+const TIMED: &[u64] = include!("by_hash/timed.rs");
+
+/// Whether program `h` is one of [`TIMED`]. `LARP_TIMED=all` takes every program for one of them,
+/// `LARP_TIMED=none` none.
+fn timed_of(h: u64) -> bool {
+    static ALL: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let all = *ALL.get_or_init(|| match std::env::var("LARP_TIMED").ok()?.trim() {
+        "all" => Some(true),
+        "none" => Some(false),
+        _ => None,
+    });
+    all.unwrap_or_else(|| TIMED.binary_search(&h).is_ok())
+}
+
+/// [`timed_of`] of the program in `container`, for who changes its code outside the translator.
+pub fn timed(container: &[u8]) -> bool {
+    Container::parse(container).is_ok_and(|c| timed_of(hash(&c)))
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -397,6 +463,14 @@ pub(super) struct Lowering {
     pub occluded_walks: bool,
     /// [`VOXEL_WALKS`].
     pub voxel_walks: bool,
+    /// [`TIMED`].
+    pub timed: bool,
+    /// [`HEAP_VIEW_RECORDS`].
+    pub heap_view_records: bool,
+    /// [`CLASS_CONES`].
+    pub class_cones: bool,
+    /// [`CONES_COMPARED`].
+    pub cones_compared: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -420,6 +494,10 @@ fn lowering_of(h: u64) -> Lowering {
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         occluded_walks: occluded_walks_of(h),
         voxel_walks: crate::soft_rt_miss() && crate::soft_rt_voxels() && VOXEL_WALKS.contains(&h),
+        timed: timed_of(h),
+        heap_view_records: HEAP_VIEW_RECORDS.contains(&h),
+        class_cones: class_cones_of(h),
+        cones_compared: class_cones_of(h) && CONES_COMPARED.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -452,6 +530,10 @@ thread_local! {
             rounded_points: false,
             occluded_walks: false,
             voxel_walks: false,
+            timed: false,
+            heap_view_records: false,
+            class_cones: false,
+            cones_compared: false,
             uint_buffer: None,
         }) };
 }
@@ -534,6 +616,69 @@ fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+// CS_TemporalResolve2_Water, the last smoothing of the water's reflections. TibixDev's cure
+// (iceboerg00/larp-amd#720, by way of LEVVodka), adapted.
+//
+// A pixel whose ray hit nothing has no radiance: the pass before leaves its texel as it was, and
+// the texture shares its memory with others, so what stands there is what another pass left. The
+// program reads the ray's word (bit 29: no radiance here) for the pixel and for each of the
+// neighbours it weighs by depth. The two searches it falls back on, five reads each, take the first
+// neighbour that is not black without looking at the word. On the console the memory holds an older
+// image of the same texture; here it holds anything, and it showed as violet dots in the water
+// between leaves and along every edge in front of it.
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+/// The ten reads, by their offset in the program.
+const WATER_SEARCH_READS: [usize; 10] = [
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c, 0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+/// Where the radiance and the rays' words are bound: (table, dword in it).
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_WORD: (u8, u32) = (1, 6 * 8);
+/// Set in a ray's word when its pixel has no radiance (the word of a pixel without a ray has it too).
+pub(super) const WATER_NO_RADIANCE: u32 = 1 << 29;
+
+/// Whether `place` is the rays' words of [`WATER_RESOLVE`]: read as integers wherever it is read,
+/// so that one view is not declared both ways.
+pub(super) fn water_ray_word(hash: u64, place: Option<(u8, u32)>) -> bool {
+    hash == WATER_RESOLVE && place == Some(WATER_RAY_WORD)
+}
+
+/// Whether the read at `offset` is one of the searches' ([`WATER_SEARCH_READS`]).
+pub(super) fn water_search_read(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_SEARCH_READS.contains(&offset)
+}
+
+/// Where the ray's word stands for a read of the radiance at `radiance`, when the program itself
+/// reads both from one table (whose user data starts at `user_data`).
+pub(super) fn water_ray_word_beside(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<(u8, u32)> {
+    let bound = used.iter().any(|u| {
+        u.root == crate::RootType::Table
+            && u.kind == crate::ResourceType::Srv
+            && u.user_data == user_data
+            && (u.slot, u.table_offset_dwords) == WATER_RAY_WORD
+            && u.dwords == 8
+    });
+    (radiance == Some(WATER_RADIANCE) && bound).then_some(WATER_RAY_WORD)
+}
+
+fn feed_water_search(f: &mut Feed, hash: u64) -> bool {
+    if hash != WATER_RESOLVE {
+        return false;
+    }
+    f.u64(17);
+    f.u32(WATER_NO_RADIANCE);
+    for (table, dword) in [WATER_RADIANCE, WATER_RAY_WORD] {
+        f.u8(table);
+        f.u32(dword);
+    }
+    f.list(&WATER_SEARCH_READS, |f, &offset| f.usize(offset));
+    true
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -598,7 +743,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, occluded_walks, voxel_walks, uint_buffer,
+            bounded_scalar_reads, rounded_points, occluded_walks, voxel_walks, timed, heap_view_records,
+            class_cones, cones_compared, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -632,6 +778,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if voxel_walks {
             f.u64(12);
         }
+        if heap_view_records {
+            f.u64(13);
+        }
+        if timed {
+            f.u64(14);
+        }
+        if class_cones {
+            f.u64(15);
+        }
+        if cones_compared {
+            f.u64(16);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -644,6 +802,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    any |= feed_water_search(&mut f, h);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -695,6 +854,66 @@ impl Feed {
 }
 
 #[cfg(test)]
+mod water_search_tests {
+    use super::*;
+    use crate::{ResourceType, RootType, UsedResource};
+
+    #[test]
+    fn only_the_two_searches_of_one_program_are_guarded() {
+        for base in [0x12244, 0x1246c] {
+            for later in [0, 0x50, 0x8c, 0xd0, 0x128] {
+                assert!(water_search_read(WATER_RESOLVE, base + later));
+                assert!(!water_search_read(WATER_RESOLVE ^ 1, base + later));
+            }
+        }
+        // a neighbour weighed by depth, whose word the program reads itself, and the past
+        assert!(!water_search_read(WATER_RESOLVE, 0x112bc));
+        assert!(!water_search_read(WATER_RESOLVE, 0x127b8));
+        // the rule is part of the program's key in the shader cache, and of no other's
+        let none = Feed(blake3::Hasher::new()).0.finalize();
+        let mut fed = Feed(blake3::Hasher::new());
+        assert!(!feed_water_search(&mut fed, WATER_RESOLVE ^ 1));
+        assert_eq!(fed.0.finalize(), none);
+        assert!(feed_water_search(&mut fed, WATER_RESOLVE));
+        assert_ne!(fed.0.finalize(), none);
+    }
+
+    #[test]
+    fn the_ray_word_is_taken_from_the_radiances_own_table_only() {
+        let word = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 48,
+            lower_bound: 6,
+            stride: 0,
+            dwords: 8,
+            user_data: 4,
+            slot: 1,
+        };
+        assert!(water_ray_word(WATER_RESOLVE, Some((1, 48))));
+        assert!(!water_ray_word(WATER_RESOLVE ^ 1, Some((1, 48))));
+        for other in [None, Some((2, 48)), Some((1, 40)), Some((1, 104))] {
+            assert!(!water_ray_word(WATER_RESOLVE, other));
+        }
+        assert_eq!(water_ray_word_beside(Some((1, 104)), 4, &[word]), Some((1, 48)));
+        for other in [None, Some((2, 104)), Some((1, 96))] {
+            assert_eq!(water_ray_word_beside(other, 4, &[word]), None);
+        }
+        assert_eq!(water_ray_word_beside(Some((1, 104)), 4, &[]), None);
+        for other in [
+            UsedResource { slot: 2, ..word },
+            UsedResource { user_data: 5, ..word },
+            UsedResource { table_offset_dwords: 56, ..word },
+            UsedResource { root: RootType::Descriptor, ..word },
+            UsedResource { kind: ResourceType::Uav, ..word },
+            UsedResource { dwords: 4, ..word },
+        ] {
+            assert_eq!(water_ray_word_beside(Some((1, 104)), 4, &[other]), None);
+        }
+    }
+}
+
+#[cfg(test)]
 mod loops_open_tests {
     use super::*;
 
@@ -740,7 +959,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -755,6 +974,8 @@ mod loops_open_tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
+            ("TIMED", TIMED.to_vec()),
+            ("CLASS_CONES", CLASS_CONES.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -767,15 +988,68 @@ mod loops_open_tests {
         }
     }
 
+    /// [`timed_of`] looks a program up by halves.
+    #[test]
+    fn the_timed_programs_stand_in_order() {
+        assert!(TIMED.is_sorted());
+    }
+
     /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
     #[test]
     fn bounded_scalar_reads_name_the_decoration_blur_only() {
         for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
-            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            let on = Lowering { bounded_scalar_reads: true, timed: timed_of(h), ..Lowering::default() };
             assert_eq!(lowering_of(h), on, "{h:016x}");
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+}
+
+/// What [`CLASS_CONES`] would do for the title's programs.
+#[cfg(test)]
+mod class_cone_tests {
+    /// `LARP_CLASS_CONES=all LARP_KNOWN_PIPELINES=<folder> cargo test -p larp-shader class_cones_of_the_local_list
+    /// -- --ignored --nocapture`: of every program of a run's list that tests for NaN or infinity, how many of its
+    /// legacy products no tested value is made of.
+    #[test]
+    #[ignore = "reads a local list of the title's programs (LARP_KNOWN_PIPELINES=<its folder>)"]
+    fn class_cones_of_the_local_list() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_KNOWN_PIPELINES").expect("LARP_KNOWN_PIPELINES names the folder"));
+        crate::emit::set_view_heap_limit(999_999);
+        crate::emit::set_view_title_limit(606_782);
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_max_wave(32);
+        let b = std::fs::read(dir.join("created-shaders.bin")).unwrap();
+        let (mut at, mut all) = (8, Vec::new());
+        while at + 4 <= b.len() {
+            let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+            if at + 4 + len > b.len() {
+                break;
+            }
+            all.push(&b[at + 4..at + 4 + len]);
+            at += 4 + len;
+        }
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1)) {
+                s.spawn(|| {
+                    while let Some(c) = all.get(next.fetch_add(1, Relaxed)) {
+                        if !crate::Container::parse(c).is_ok_and(|c| super::class_cones_of(super::hash(&c))) {
+                            continue;
+                        }
+                        crate::emit::lower::HELD_PRODUCTS.set([0; 3]);
+                        let Ok(made) = crate::emit::translate(c) else { continue };
+                        let [held, plain, tested] = crate::emit::lower::HELD_PRODUCTS.get();
+                        if held != 0 {
+                            let h = crate::Container::parse(c).map_or(0, |c| super::hash(&c));
+                            println!("cone {h:016x} {:?} held {held} plain {plain} tested {tested} timed {}", made.stage, super::timed_of(h));
+                        }
+                    }
+                });
+            }
+        });
     }
 }
 

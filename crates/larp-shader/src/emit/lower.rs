@@ -1062,6 +1062,9 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
+    /// TENSOR: the constant buffer window and first row of the same
+    /// ([`Self::constants_window`]).
+    windows: HashMap<(usize, Site, u8), (V, V)>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -1260,6 +1263,10 @@ struct Lower<'a> {
     /// Whether this shader explicitly classifies NaN/Inf (`v_cmp*_class_f32/f16`),
     /// requiring exact `0 * anything = 0` legacy multiplication semantics.
     has_class_check: bool,
+    /// TENSOR: the values those tests ask about, and the legacy products that are exact for them alone:
+    /// the others of a program of the list are plain again ([`Module::plain_products`]).
+    classed: Vec<V>,
+    held_products: Vec<V>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1769,6 +1776,13 @@ pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
 /// (its "... where not every lane runs" refusals), which it forgets.
 pub(super) fn take_needs() -> Vec<usize> {
     NEEDS.take()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Of the last program lowered on this thread with [`super::by_hash::Lowering::class_cones`]: the legacy
+    /// products its tests for NaN and infinity held, how many of them are plain again, the values tested.
+    pub(super) static HELD_PRODUCTS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
 thread_local! {
@@ -3008,6 +3022,31 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_read_outputs`].
+    static READ_OUTPUTS: std::cell::RefCell<Option<Vec<super::ReadOutput>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// TENSOR: runs `f` with mesh programs storing of their vertices' outputs only those `read` names, and
+/// their system values ([`super::translate_read_by`]). Every other translation is as before.
+pub(super) fn with_read_outputs<R>(read: &[super::ReadOutput], f: impl FnOnce() -> R) -> R {
+    let was = READ_OUTPUTS.replace(Some(read.to_vec()));
+    let r = f();
+    READ_OUTPUTS.set(was);
+    r
+}
+
+/// TENSOR: whether component `col` of vertex output `output` is one nothing reads ([`with_read_outputs`]).
+fn unread_output(output: &SigElement, col: u8) -> bool {
+    READ_OUTPUTS.with_borrow(|read| {
+        output.kind == 0
+            && read.as_ref().is_some_and(|read| {
+                !read.iter().any(|r| {
+                    r.index == output.index
+                        && r.name.eq_ignore_ascii_case(&output.name)
+                        && r.mask >> (output.col + col) & 1 != 0
+                })
+            })
+    })
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -3679,6 +3718,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
+            windows: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -3771,6 +3811,8 @@ impl<'a> Lower<'a> {
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
             has_class_check,
+            classed: Vec::new(),
+            held_products: Vec::new(),
         }
     }
 
@@ -4494,12 +4536,22 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        if !self.held_products.is_empty() {
+            self.s.name_strict_outputs();
+            let compared = super::by_hash::current_lowering().cones_compared;
+            let made = self.s.m.plain_products(&self.held_products, &self.classed, compared);
+            #[cfg(test)]
+            HELD_PRODUCTS.set([self.held_products.len(), made, self.classed.len()]);
+            let _ = made;
+        }
         let mesh_shape = self.mesh_shape_now();
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
+        // (The clean-up's last pass may read a root view the lowering did not.)
+        self.s.tidy();
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
@@ -6182,11 +6234,14 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
-            && !self.has_class_check
+        let plain = super::shader_opt() & super::FAST_MUL_LEGACY != 0
             && !self.s.m.may_be_non_finite(a, 3)
             && !self.s.m.may_be_non_finite(b, 3);
-        legacy_product(&mut self.s.m, c, a, b, fast)
+        let product = legacy_product(&mut self.s.m, c, a, b, plain && !self.has_class_check);
+        if plain && self.has_class_check && super::by_hash::current_lowering().class_cones {
+            self.held_products.push(product);
+        }
+        product
     }
 
     // ---- lane booleans ----
@@ -9248,6 +9303,11 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+            // TENSOR: rows a window is sure to hold are read through it.
+            let window = match constant {
+                Some(base) if base.saturating_add(4 * count) <= super::shader::WINDOW_ROWS * 16 => self.constants_window(src)?,
+                _ => None,
+            };
             let mut rows: HashMap<u32, V> = HashMap::new();
             for k in 0..count {
                 let x = match constant {
@@ -9256,13 +9316,16 @@ impl<'a> Lower<'a> {
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
                             None => {
-                                let r = self.constants_row(h, at, byte >> 4);
+                                let r = match window {
+                                    Some((h, first)) => self.window_row(h, first, byte >> 4),
+                                    None => self.constants_row(h, at, byte >> 4),
+                                };
                                 rows.insert(byte >> 4, r);
                                 r
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+                        if window.is_some() { x } else { self.as_int(x) }
                     }
                     None => {
                         let off = self.s.m.i32(4 * k);
@@ -10332,6 +10395,80 @@ impl<'a> Lower<'a> {
             self.constants.insert((c, *load, *first), (h, at));
         }
         Ok(Some((h, at)))
+    }
+
+    /// TENSOR: the constants of the constant view `src` names in a descriptor
+    /// table once more, for a program that draws: a constant buffer that shows
+    /// them and the row they begin at. The same bytes as
+    /// [`Self::table_constants`]'s, through the kind of view these stages read
+    /// five times cheaper on a GeForce ([`super::shader::WINDOWS`]). None where
+    /// they are not taken so: a compute program, a view each lane picks for
+    /// itself, one chosen by control flow.
+    ///
+    /// With the top bit of the list's dword set the bytes lie in the heap view,
+    /// and the window that begins in the same 32 KiB of it holds the
+    /// [`super::shader::WINDOW_ROWS`] rows behind them. Otherwise the dword is
+    /// the slot of a raw view, and the slot after it holds the same bytes as a
+    /// constant buffer where the table of view shifts says so
+    /// ([`super::shader::TWIN_MARK`]); where it does not, the null view does:
+    /// a view of another kind read as a constant buffer is undefined.
+    fn constants_window(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+        use super::shader::{
+            TWIN_MARK, WINDOW_ROWS, WINDOW_STEP, mesh_windows, pixel_windows, view_heap_limit, window_null_slot, window_slot,
+        };
+        let wanted = if self.s.pixel {
+            pixel_windows()
+        } else {
+            (self.s.threads.is_none() || self.s.mesh.is_some()) && mesh_windows()
+        };
+        if !wanted || view_heap_limit() == 0 || !super::by_hash::current_lowering().timed {
+            return Ok(None);
+        }
+        let Source::Loaded { load, first } = src else {
+            return Ok(None);
+        };
+        if self.x.res.waterfall.loads.contains(load) {
+            return Ok(None);
+        }
+        let key = (self.cur, *load, *first);
+        if let Some(&found) = self.windows.get(&key) {
+            return Ok(Some(found));
+        }
+        let entry = self.heap_index(*load, *first, false)?;
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
+        // (The dword counts sixteen bytes, as a constant buffer's rows do.)
+        let place = self.s.m.i32(0x0fff_ffff);
+        let place = self.s.m.bin(c, Bin::And, entry, place);
+        let rows = self.s.m.i32((WINDOW_STEP / 16).trailing_zeros());
+        let nth = self.s.m.bin(c, Bin::LShr, place, rows);
+        let windows = self.s.m.i32(window_slot());
+        let window = self.s.m.bin(c, Bin::Add, nth, windows);
+        let inside = self.s.m.i32(WINDOW_ROWS - 1);
+        let row = self.s.m.bin(c, Bin::And, entry, inside);
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, entry, one);
+        let mark = self.shift_at(next);
+        let twin = self.s.m.i32(TWIN_MARK);
+        let twin = self.s.m.cmp(c, pred::EQ, mark, twin);
+        let null = self.s.m.i32(window_null_slot());
+        let apart = self.s.m.select(c, twin, next, null);
+        let slot = self.s.m.select(c, in_heap, window, apart);
+        let row = self.s.m.select(c, in_heap, row, zero);
+        let h = self.s.heap_handle(c, slot, false, false, (13, 0x1_0000));
+        self.windows.insert(key, (h, row));
+        Ok(Some((h, row)))
+    }
+
+    /// TENSOR: row `row` of the constants that begin at row `first` of
+    /// constant buffer `h` ([`Self::constants_window`]), as the load's result:
+    /// four integers.
+    fn window_row(&mut self, h: V, first: V, row: u32) -> V {
+        let c = self.cur;
+        let k = self.s.m.i32(row);
+        let at = self.s.m.bin(c, Bin::Add, first, k);
+        self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, at])
     }
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
@@ -13223,6 +13360,7 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
+                self.classed.push(x);
                 emit_float_class(&mut self.s, c, x, mask, f16, native)
             }
             "f32" | "f16" => {
@@ -13945,7 +14083,13 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let int_load = !sample && !*d16 && self.image_load_read_as_int(inst);
+        let int_load = !sample
+            && !*d16
+            && (self.image_load_read_as_int(inst)
+                || kind == 2
+                    && !uav
+                    && *dmask == 1
+                    && super::by_hash::water_ray_word(super::by_hash::current_hash(), self.table_place(src)));
         let load_props = if int_load {
             (kind | if uav { 0x1000 } else { 0 }, 0x405)
         } else {
@@ -13956,6 +14100,8 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
+        // Whether the texel read holds anything, where that has to be asked (`water_has_radiance`).
+        let mut has_radiance = None;
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
@@ -14472,6 +14618,13 @@ impl<'a> Lower<'a> {
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
             } else {
+                if kind == 2
+                    && !uav
+                    && !*d16
+                    && super::by_hash::water_search_read(super::by_hash::current_hash(), inst.machine.offset)
+                {
+                    has_radiance = self.water_has_radiance(src, args.clone());
+                }
                 vec![self.s.op(
                     c,
                     "textureLoad.f32",
@@ -14509,6 +14662,14 @@ impl<'a> Lower<'a> {
                     x
                 }
             };
+            // (black is what the search goes on from to the next neighbour)
+            let x = match has_radiance {
+                Some(holds) => {
+                    let black = self.s.m.f32(0);
+                    self.s.m.select(c, holds, x, black)
+                }
+                None => x,
+            };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
@@ -14537,6 +14698,39 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Whether the texel of the water's reflections that a read with `args` takes was written this
+    /// frame: the word of its ray, at the same place and level, says so
+    /// ([`super::by_hash::WATER_NO_RADIANCE`]). `None` when the program does not bind the words
+    /// beside `radiance` as expected.
+    fn water_has_radiance(&mut self, radiance: &Source, mut args: Vec<V>) -> Option<V> {
+        let Source::Loaded { load, .. } = radiance else {
+            return None;
+        };
+        let param = self.scalar.get(load)?.param;
+        let (table, dword) = super::by_hash::water_ray_word_beside(
+            self.table_place(radiance),
+            self.x.native.layout.get(param)?.user_data,
+            &self.x.native.used,
+        )?;
+        let Val::I32(base) = self.user(param, 0) else {
+            return None;
+        };
+        // (as `note_slot`: the host follows a texture by its entry of 32 bytes)
+        self.slot_entries.insert((table, dword / 8));
+        let c = self.cur;
+        let offset = self.s.m.i32(dword * 4);
+        let address = self.s.m.bin(c, Bin::Add, base, offset);
+        let index = self.heap_slot(RootType::Table, address, false);
+        args[0] = self.s.heap_handle(c, index, false, false, (2, 0x405));
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+        let read = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
+        let word = self.s.m.extract(c, read, 0);
+        let mask = self.s.m.i32(super::by_hash::WATER_NO_RADIANCE);
+        let gone = self.s.m.bin(c, Bin::And, word, mask);
+        let zero = self.s.m.i32(0);
+        Some(self.s.m.cmp(c, pred::EQ, gone, zero))
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
@@ -15381,6 +15575,10 @@ impl<'a> Lower<'a> {
             .any(|s| s.3.is_none() && elements(self, primitive)[s.0].half)
         {
             return Err("a 16-bit output the stage data does not mark");
+        }
+        // TENSOR: nothing is stored that the pipeline's pixel program does not read.
+        if mesh && !primitive {
+            stores.retain(|&(id, col, ..)| !unread_output(&self.s.outputs[id], col));
         }
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {

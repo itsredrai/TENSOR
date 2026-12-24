@@ -306,6 +306,9 @@ pub(crate) struct Module {
     allow_fmad_contract: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
+    /// TENSOR: the products [`Module::plain_products`] made plain. Each is rounded before a sum takes it, as it was
+    /// with the select in between (and as the console does it), never fused with the sum: the same bits.
+    unfused: HashSet<u32>,
 }
 
 impl Module {
@@ -631,7 +634,125 @@ impl Module {
                 mark(v, &mut strict, &mut work);
             });
         }
+        for &i in &self.unfused {
+            strict[i as usize] = true;
+        }
         strict
+    }
+
+    /// TENSOR: makes plain products of the legacy products `held` (as `lower::legacy_product` writes one: 0
+    /// where a factor is 0, else the product) that none of the values `tested` is made of. A value is made
+    /// of its operands, a join's of every edge, one read from the group's memory of everything written there.
+    /// The results stay the same bits but for 0 times infinity or NaN and the sign of a zero: `unfused`.
+    /// What has to be exact for another reason stays so too ([`Self::strict_fp_insts`]: positions and depths,
+    /// ordered compares), as VODKA 0.8 has it (`CLASS_CONE_MUL` there, for every program), and a product with a
+    /// factor that is [`Self::scaled_non_finite`], of which a program `compared` on a card asks less. Returns how
+    /// many it made plain.
+    pub(super) fn plain_products(&mut self, held: &[V], tested: &[V], compared: bool) -> usize {
+        let strict = self.strict_fp_insts();
+        let mut reaches = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, reaches: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(i) = v
+                && !std::mem::replace(&mut reaches[i as usize], true)
+            {
+                work.push(i);
+            }
+        };
+        for &v in tested {
+            mark(v, &mut reaches, &mut work);
+        }
+        let mut stores_seen = false;
+        while let Some(i) = work.pop() {
+            let op = &self.insts[i as usize].op;
+            if matches!(op, Op::Load(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) && !stores_seen {
+                stores_seen = true;
+                for inst in &self.insts {
+                    if matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+                        for_each_operand(&inst.op, |v| mark(v, &mut reaches, &mut work));
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| mark(v, &mut reaches, &mut work));
+        }
+        let never = self.bool(false);
+        let mut made = 0;
+        for &v in held {
+            let V::Inst(i) = v else { continue };
+            let Op::Select(_, _, V::Inst(product)) = self.insts[i as usize].op else { continue };
+            let Op::Bin(Bin::Mul, a, b) = self.insts[product as usize].op else { continue };
+            if reaches[i as usize]
+                || strict[i as usize]
+                || self.scaled_non_finite(a, compared)
+                || self.scaled_non_finite(b, compared)
+            {
+                continue;
+            }
+            if let Op::Select(either_zero, _, _) = &mut self.insts[i as usize].op {
+                *either_zero = never;
+            }
+            self.unfused.insert(product);
+            made += 1;
+        }
+        made
+    }
+
+    /// TENSOR: whether `v` can be an infinity times others: a quotient, a reciprocal root, a logarithm or an exponent
+    /// through products, sums, choices and joins. `scale * rsq(x * x + y * y)` is infinite where x and y are 0, and
+    /// the product that takes it times x is 0 on the console, NaN as a plain product. Of a program `compared` on a
+    /// card only a quotient by a value as it was read counts ([`Self::quotient_by_a_read`]): its lengths and
+    /// distances are not 0, but a texture that is not there reads as 0.
+    fn scaled_non_finite(&self, v: V, compared: bool) -> bool {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut work = vec![v];
+        while let Some(v) = work.pop() {
+            let infinite = if compared { self.quotient_by_a_read(v) } else { self.may_be_non_finite(v, 1) };
+            if infinite {
+                return true;
+            }
+            let V::Inst(i) = v else { continue };
+            if !seen.insert(i) {
+                continue;
+            }
+            match &self.insts[i as usize].op {
+                Op::Bin(Bin::Mul | Bin::Add | Bin::Sub, a, b) => work.extend([*a, *b]),
+                Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.tertiary.f32" => {
+                    work.extend_from_slice(&args[1..]);
+                }
+                Op::Select(_, a, b) => work.extend([*a, *b]),
+                Op::Phi(arms) => work.extend(arms.iter().map(|&(a, _)| a)),
+                Op::Cast(Cast::Bitcast, x) => work.push(*x),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// TENSOR: whether `v` is a quotient by a channel of a texture's or a buffer's value as the program read it.
+    fn quotient_by_a_read(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        let inst = &self.insts[i as usize];
+        let Op::Bin(Bin::SDiv, _, by) = inst.op else { return false };
+        if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+            return false;
+        }
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut work = vec![by];
+        while let Some(v) = work.pop() {
+            let V::Inst(i) = v else { continue };
+            if !seen.insert(i) {
+                continue;
+            }
+            match &self.insts[i as usize].op {
+                Op::Extract(..) => return true,
+                // (a read under an inline guard is a choice until the clean-up)
+                Op::Select(_, a, b) => work.extend([*a, *b]),
+                Op::Phi(arms) => work.extend(arms.iter().map(|&(a, _)| a)),
+                Op::Cast(Cast::Bitcast, x) => work.push(*x),
+                _ => {}
+            }
+        }
+        false
     }
 
     pub fn mark_whole_quad(&mut self, block: usize) {

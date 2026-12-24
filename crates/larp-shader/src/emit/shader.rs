@@ -118,6 +118,97 @@ pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
 }
 
+/// TENSOR: the view-heap slots past the staged views that show the bytes of
+/// the heap view ([`heap_view_slot`]) once more, as constant buffers. A
+/// GeForce reads a constant buffer's row in a pixel program for a fifth of
+/// what the same sixteen bytes cost through a raw view, and a constant buffer
+/// shows 64 KiB at most: so there is one of them every [`WINDOW_STEP`] bytes,
+/// each [`WINDOW_BYTES`] long, and constants that begin anywhere in the heap
+/// view have the 32 KiB behind their start in the window their start picks.
+/// The last of the slots is a null constant buffer ([`window_null_slot`]).
+pub const WINDOWS: u32 = 1 << 13;
+/// The bytes a window shows, the most a constant buffer view does.
+pub const WINDOW_BYTES: u64 = 1 << 16;
+/// How far apart two windows begin.
+pub const WINDOW_STEP: u64 = 1 << 15;
+/// The rows of sixteen bytes past a constant view's start that its window is
+/// sure to hold: a row past them is read through the raw view.
+pub const WINDOW_ROWS: u32 = (WINDOW_STEP / 16) as u32;
+/// What the table of raw view shifts ([`SLOT_SHIFTS`]) holds for a slot with
+/// a constant buffer view that shows what the raw view of the slot before it
+/// shows: constants outside the heap view are read through it. No shift is as
+/// long, and no raw view lies at such a slot.
+pub const TWIN_MARK: u32 = 0xc0b7_5107;
+
+/// Whether pixel programs read the constants of their tables through the
+/// windows ([`WINDOWS`]): `LARP_PIXEL_WINDOWS=0` leaves them the raw view.
+/// Compute programs always keep the raw view: there the driver takes reads at
+/// one address for all lanes out of the program, and the windows were slower.
+pub fn pixel_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PIXEL_WINDOWS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// TENSOR: whether mesh and vertex programs read the constants of their tables
+/// through the windows ([`WINDOWS`]) too: with `LARP_MESH_WINDOWS=1`. Not by
+/// itself: the root view ([`SLOT_RECORDS`]) takes the reads of those constants
+/// too, and the windows in their place made 10 of 13 mesh programs slower, the
+/// dearest by 30 in 100 (GTX 1650).
+pub fn mesh_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_WINDOWS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// TENSOR: the root SRV `t<SLOT_RECORDS>` in [`ROOT_CBV_SPACE`], a raw buffer: the
+/// bytes of the heap view ([`heap_view_slot`]) once more, from the same byte on.
+/// The programs that draw read through it what is the same for a whole draw
+/// (`bitcode/rooted.rs`). A root view has no end: behind the heap's bytes, from
+/// [`RECORDS_END`] on, the host's buffer goes on with [`RECORDS_ZEROS`] bytes of
+/// zeros. A program reads it only at a word that says its bytes lie in the heap view
+/// ([`BYTES_IN_HEAP`]), so where the host has no such view it may put anything here.
+pub const SLOT_RECORDS: u8 = 246;
+/// The most bytes of title memory the heap view may show with [`SLOT_RECORDS`] in
+/// use: the length of the title's graphics heap (0xae00000 in every run). The host
+/// makes no heap view of a longer one, and keeps zeros behind a shorter one up to
+/// here.
+pub const RECORDS_END: u32 = 0x0ae0_0000;
+/// The bytes of zeros behind [`RECORDS_END`].
+pub const RECORDS_ZEROS: u32 = 1 << 16;
+
+/// Whether the programs that draw read what is the same for a whole draw through the
+/// root view of the heap's bytes ([`SLOT_RECORDS`]): `LARP_ROOT_RECORDS=0` leaves
+/// them the heap view.
+pub fn root_records() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ROOT_RECORDS").map_or(true, |v| v.trim() != "0"))
+}
+
+thread_local! {
+    /// See [`without_root_records`].
+    static NO_RECORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with programs translated as with `LARP_ROOT_RECORDS=0`, on this thread: for a
+/// pipeline whose root signature has no room for [`SLOT_RECORDS`].
+pub fn without_root_records<R>(f: impl FnOnce() -> R) -> R {
+    let was = NO_RECORDS.replace(true);
+    let r = f();
+    NO_RECORDS.set(was);
+    r
+}
+
+/// The first slot of the windows ([`WINDOWS`]), the same in every shader
+/// translated under one limit.
+pub fn window_slot() -> u32 {
+    view_heap_limit() - WINDOWS
+}
+
+/// The slot of a null constant buffer view: what constants with no view are
+/// read through.
+pub fn window_null_slot() -> u32 {
+    view_heap_limit() - 1
+}
+
 /// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
 /// two; an entry is four dwords.
 pub const LOOP_REPORT_ENTRIES: u32 = 1 << 16;
@@ -396,6 +487,8 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Whether [`Shader::tidy`] has run.
+    tidied: bool,
 }
 
 impl Shader {
@@ -482,6 +575,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            tidied: false,
         }
     }
 
@@ -866,15 +960,13 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
-    /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
-        let ud_size = (self.user_data * 4).next_multiple_of(16);
-        self.fix_user_data_size(ud_size);
-        // The clean-up, before anything is declared about the code: a
-        // feature whose last use it removed must not be declared (the
-        // validator compares the flags with what the code uses).
-        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
-        self.m.set_fast_fp(fast_fp);
+    /// The size of the user-data buffer, in bytes.
+    fn user_data_size(&self) -> u32 {
+        (self.user_data * 4).next_multiple_of(16)
+    }
+
+    /// Tells the module which outputs are positions, distances and depths.
+    pub fn name_strict_outputs(&mut self) {
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()
@@ -883,10 +975,29 @@ impl Shader {
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);
+    }
+
+    /// The code as it goes out: cleaned up, and with the reads of the heap view that are the same
+    /// for a whole draw through the root view of its bytes. [`Shader::finish`] does it if nobody
+    /// has: it is asked for before by who needs the root views the finished code reads
+    /// ([`Shader::root_srvs`]).
+    pub fn tidy(&mut self) {
+        if std::mem::replace(&mut self.tidied, true) {
+            return;
+        }
+        let ud_size = self.user_data_size();
+        self.fix_user_data_size(ud_size);
+        // The clean-up, before anything is declared about the code: a
+        // feature whose last use it removed must not be declared (the
+        // validator compares the flags with what the code uses).
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        self.m.set_fast_fp(fast_fp);
+        self.name_strict_outputs();
         self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            self.read_records_by_root();
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -905,6 +1016,37 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+    }
+
+    /// TENSOR: the last pass over the code ([`super::bitcode::opt::rooted`]), in the programs that
+    /// draw: a compute program keeps the heap view, and so do the programs no timed run saw at work
+    /// (`by_hash::timed_of`: their pipelines stay as the driver has them).
+    fn read_records_by_root(&mut self) {
+        use super::bitcode::opt::rooted::{LEAST_OF_MESHES, LEAST_OF_PIXELS, MOST_OF_PIXELS, Records};
+        let draws = self.threads.is_none() || self.mesh.is_some();
+        if !draws
+            || !root_records()
+            || view_heap_limit() == 0
+            || NO_RECORDS.get()
+            || !super::by_hash::current_lowering().timed
+            || super::by_hash::current_lowering().heap_view_records
+        {
+            return;
+        }
+        let (least, most) = if self.pixel { (LEAST_OF_PIXELS, MOST_OF_PIXELS) } else { (LEAST_OF_MESHES, usize::MAX) };
+        let records = Records { view: heap_view_slot(), end: RECORDS_END, zeros: RECORDS_ZEROS, least, most };
+        let groups = self.m.plan_records(records);
+        if groups.is_empty() {
+            return;
+        }
+        let root = self.root_srv_handle(SLOT_RECORDS);
+        self.m.make_records(groups, root, records);
+    }
+
+    /// The finished container.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.tidy();
+        let ud_size = self.user_data_size();
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1219,6 +1361,8 @@ impl Shader {
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
         let bitcode = self.m.write();
+        #[cfg(test)]
+        super::bitcode::opt::rooted::tests::keep(std::mem::take(&mut self.m));
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());

@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rules_for, timed};
 pub mod sites;
 mod container;
 mod counted;
@@ -135,6 +135,8 @@ pub use shader::{
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
+pub use shader::{TWIN_MARK, WINDOW_BYTES, WINDOW_ROWS, WINDOW_STEP, WINDOWS, mesh_windows, pixel_windows, window_null_slot, window_slot};
+pub use shader::{RECORDS_END, RECORDS_ZEROS, SLOT_RECORDS, root_records, without_root_records};
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{
@@ -409,6 +411,24 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// TENSOR: one of a mesh program's vertex outputs and the components of it, bits of its register's
+/// four, that the pixel program of its pipeline reads ([`translate_read_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOutput {
+    pub name: String,
+    pub index: u32,
+    pub mask: u8,
+}
+
+/// TENSOR: [`translate`] of a mesh program's container for a pipeline whose pixel program reads of its
+/// vertex outputs only `read`: nothing is stored to the others, system values excepted. They stay
+/// declared, so the interface is the same, and so is every pixel; but a GeForce holds each stored
+/// component of every declared vertex as long as the group lives, and in the memory left free it runs
+/// more groups at once.
+pub fn translate_read_by(container: &[u8], read: &[ReadOutput]) -> Result<HostShader, ShaderError> {
+    lower::with_read_outputs(read, || translate(container))
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or

@@ -62,6 +62,9 @@ use crate::emit::shader::{
     SLOT_TABLES, USER_DATA_SPACE,
 };
 
+#[path = "rooted.rs"]
+pub(crate) mod rooted;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -4465,6 +4468,9 @@ impl Module {
                         Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
+                                if self.unfused.contains(&i) {
+                                    self.unfused.insert(f);
+                                }
                             }
                             repl[i as usize] = Some(first);
                             changed = true;
@@ -9544,6 +9550,132 @@ mod tests {
         }
         let last = *m.blocks[b].body.last().unwrap();
         assert!(matches!(m.insts[last as usize].op, Op::Store(_, v) if v == x));
+    }
+
+    /// A test for infinity keeps exact the legacy products its value is made of, through a join and
+    /// through the group's memory too; the others are the plain product after the clean-up.
+    #[test]
+    fn a_class_test_holds_only_the_products_it_is_made_of() {
+        let legacy = |m: &mut Module, b: usize, x: V, y: V| {
+            let zero = m.f32(0);
+            let product = m.bin(b, Bin::Mul, x, y);
+            let x_zero = m.cmp(b, pred::OEQ, x, zero);
+            let y_zero = m.cmp(b, pred::OEQ, y, zero);
+            let either = m.bin(b, Bin::Or, x_zero, y_zero);
+            (product, m.select(b, either, zero, product))
+        };
+        for through_memory in [false, true] {
+            let mut m = Module::default();
+            let (f32t, void) = (m.float(), m.void());
+            let (first, left, right, join) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            let [x, y, z] = [0, 1, 2].map(|n| {
+                let n = m.i32(n);
+                m.emit_dx_op(first, "loadInput.f32", Attr::ReadNone, f32t, 4, &[n])
+            });
+            let (_, held) = legacy(&mut m, first, x, y);
+            let (product, free) = legacy(&mut m, first, x, z);
+            let one = m.f32(1.0f32.to_bits());
+            let go = m.cmp(first, pred::OLT, x, one);
+            m.terminate(first, Term::CondBr(go, left, right));
+            let sum = m.bin(left, Bin::Add, held, one);
+            m.terminate(left, Term::Br(join));
+            m.terminate(right, Term::Br(join));
+            let joined = m.phi(join, f32t);
+            m.set_phi(joined, vec![(sum, left), (one, right)]);
+            let tested = if through_memory {
+                let shared = m.global("shared", f32t, 3);
+                m.store(join, shared, joined);
+                m.load(join, shared)
+            } else {
+                joined
+            };
+            let k = m.i32(0);
+            m.emit_dx_op(join, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k, tested]);
+            m.emit_dx_op(join, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k, free]);
+            let after = m.bin(join, Bin::Add, free, one);
+            m.emit_dx_op(join, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k, after]);
+            m.terminate(join, Term::Ret);
+
+            assert_eq!(m.plain_products(&[held, free], &[tested], false), 1);
+            let strict = m.strict_fp_insts();
+            for (v, exact) in [(product, true), (after, false), (sum, false)] {
+                let V::Inst(i) = v else { unreachable!() };
+                assert_eq!(strict[i as usize], exact);
+            }
+            m.optimise(FOLD | DEAD);
+            assert!(matches!(instruction(&m, held), Op::Select(V::Inst(_), ..)));
+            let last = m.blocks.iter().flat_map(|b| &b.body).rev().find_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(_, args) if args.len() == 3 => Some(args[2]),
+                _ => None,
+            });
+            assert_eq!(last, Some(after));
+            assert!(matches!(instruction(&m, after), Op::Bin(Bin::Add, a, b) if [*a, *b].contains(&product)));
+        }
+    }
+
+    /// `scale * rsq(length)` is infinite where the length is 0: the product that takes it times another value stays
+    /// exact, unless the program's picture was compared.
+    #[test]
+    fn a_product_of_a_scaled_reciprocal_root_stays_exact() {
+        for compared in [false, true] {
+            let mut m = Module::default();
+            let (f32t, void) = (m.float(), m.void());
+            let b = m.new_block();
+            let [length, scale, x] = [0, 1, 2].map(|n| {
+                let n = m.i32(n);
+                m.emit_dx_op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[n])
+            });
+            let root = m.emit_dx_op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[length]);
+            let zero = m.f32(0);
+            let held = [(root, scale), (scale, x)].map(|(p, q)| {
+                let product = m.bin(b, Bin::Mul, p, q);
+                let p_zero = m.cmp(b, pred::OEQ, p, zero);
+                let q_zero = m.cmp(b, pred::OEQ, q, zero);
+                let either = m.bin(b, Bin::Or, p_zero, q_zero);
+                m.select(b, either, zero, product)
+            });
+            let product = m.bin(b, Bin::Mul, held[0], x);
+            let x_zero = m.cmp(b, pred::OEQ, x, zero);
+            let last = m.select(b, x_zero, zero, product);
+            let k = m.i32(0);
+            m.emit_dx_op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k, last]);
+            m.emit_dx_op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k, held[1]]);
+            m.terminate(b, Term::Ret);
+
+            assert_eq!(m.plain_products(&[held[1], last], &[], compared), 1 + usize::from(compared));
+        }
+    }
+
+    /// A lookup that is not there reads as 0, and what its reciprocal scales is 0 on the console where the other
+    /// factor is 0: such a product stays exact in a compared program too, one of a length's reciprocal does not.
+    #[test]
+    fn a_product_of_a_reads_reciprocal_stays_exact_in_a_compared_program() {
+        for read in [false, true] {
+            let mut m = Module::default();
+            let (f32t, void) = (m.float(), m.void());
+            let b = m.new_block();
+            let [x, y] = [0, 1].map(|n| {
+                let n = m.i32(n);
+                m.emit_dx_op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[n])
+            });
+            let texel = m.named_struct("dx.types.ResRet.f32", vec![f32t; 4]);
+            let sample = m.emit_dx_op(b, "sampleLevel.f32", Attr::ReadOnly, texel, 62, &[x, y]);
+            let lookup = m.extract(b, sample, 1);
+            let length = m.bin(b, Bin::Mul, x, x);
+            let (one, zero) = (m.f32(1.0f32.to_bits()), m.f32(0));
+            let reciprocal = m.bin(b, Bin::SDiv, one, if read { lookup } else { length });
+            let sum = m.bin(b, Bin::Add, reciprocal, one);
+            let product = m.bin(b, Bin::Mul, sum, y);
+            let sum_zero = m.cmp(b, pred::OEQ, sum, zero);
+            let y_zero = m.cmp(b, pred::OEQ, y, zero);
+            let either = m.bin(b, Bin::Or, sum_zero, y_zero);
+            let held = m.select(b, either, zero, product);
+            let k = m.i32(0);
+            m.emit_dx_op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k, held]);
+            m.terminate(b, Term::Ret);
+
+            assert_eq!(m.plain_products(&[held], &[], true), usize::from(!read));
+        }
     }
 
     #[test]
