@@ -196,7 +196,7 @@ fn reset_bindings(
 fn start_process(
     app: AppHandle,
     state: State<'_, Launcher>,
-    config: Config,
+    mut config: Config,
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
@@ -206,7 +206,7 @@ fn start_process(
         .map_err(|_| "Runtime installation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
     if !state.runner.busy() {
-        reply(versions::refresh(&state.base, &config))?;
+        reply(versions::refresh(&state.base, &mut config))?;
     }
     reply(state.runner.start(app, &state.base, config, kind, changes))
 }
@@ -479,7 +479,7 @@ const LINKS: &[(&str, &str)] = &[
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
 
-/// The folder aura.exe runs from (its runtimes, the MFG ini), or the
+/// The folder the engine runs from (its runtimes, the MFG ini), or the
 /// launcher's own folder when it is not chosen yet.
 fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
     process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())

@@ -1,4 +1,4 @@
-use crate::{Config, Launcher};
+use crate::{Config, Launcher, versions};
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use ring::signature::{ED25519, UnparsedPublicKey};
@@ -159,7 +159,7 @@ fn unpack(file: File, to: &Path) -> Result<()> {
         }
     }
     ensure!(
-        to.join(LAUNCHER).is_file() && to.join(ENGINE).join("aura.exe").is_file() && to.join(ENGINE).join("TENSOR.txt").is_file(),
+        to.join(LAUNCHER).is_file() && versions::build_in(&to.join(ENGINE)).is_some(),
         "The update is incomplete"
     );
     Ok(())
@@ -246,10 +246,26 @@ mod tests {
         assert_eq!((read("home/My TENSOR.exe"), read("home/TENSOR Engine/aura.exe")), ("1".into(), "1".into()));
         for version in ["2", "3"] {
             put("new/TENSOR Launcher.exe", version);
-            put("new/TENSOR Engine/aura.exe", version);
+            put("new/TENSOR Engine/tensor.exe", version);
             swap(&exe, &temp.path().join("new")).unwrap();
-            assert_eq!((read("home/My TENSOR.exe"), read("home/TENSOR Engine/aura.exe")), (version.into(), version.into()));
+            assert_eq!((read("home/My TENSOR.exe"), read("home/TENSOR Engine/tensor.exe")), (version.into(), version.into()));
+            assert!(!temp.path().join("home/TENSOR Engine/aura.exe").exists());
         }
-        assert_eq!((read("home/My TENSOR.exe.old"), read("home/TENSOR Engine.old/aura.exe")), ("2".into(), "2".into()));
+        assert_eq!((read("home/My TENSOR.exe.old"), read("home/TENSOR Engine.old/tensor.exe")), ("2".into(), "2".into()));
+    }
+
+    #[test]
+    fn a_package_has_the_engine_by_its_new_name_or_the_old_one() {
+        let unpacked = |engine: &str| {
+            let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            for name in [LAUNCHER, "TENSOR Engine/TENSOR.txt", engine] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(b"1.8.2\n").unwrap();
+            }
+            unpack(zip.finish().unwrap(), tempfile::tempdir().unwrap().path())
+        };
+        unpacked("TENSOR Engine/tensor.exe").unwrap();
+        unpacked("TENSOR Engine/aura.exe").unwrap();
+        assert_eq!(unpacked("TENSOR Engine/larp.exe").unwrap_err().to_string(), "The update is incomplete");
     }
 }

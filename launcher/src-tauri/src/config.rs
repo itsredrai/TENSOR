@@ -6,13 +6,18 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{self, DEFAULT};
+use crate::{
+    settings::{self, DEFAULT},
+    versions,
+};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Paths {
     pub game_dir: PathBuf,
+    /// The engine that runs.
+    #[serde(deserialize_with = "engine_path")]
     pub larp_exe: PathBuf,
     /// The player's own AURA while TENSOR's engine is the chosen one (`versions`).
     pub aura_exe: PathBuf,
@@ -20,6 +25,11 @@ pub struct Paths {
     pub cache_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
+}
+
+/// From the file and from the page alike ([`versions::renamed`]).
+fn engine_path<'de, D: serde::Deserializer<'de>>(path: D) -> std::result::Result<PathBuf, D::Error> {
+    PathBuf::deserialize(path).map(versions::renamed)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -55,7 +65,8 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
-    /// "auto" (by the card), "hardware", or without RT cores "light" and "full".
+    /// "auto" (by the card), "hardware", "light", "safe" or "full": what was chosen. On a GTX all but "full" run as
+    /// "safe" (`process::ray_mode`).
     pub ray_tracing: String,
     /// Ambient light for interiors when rays are not traced in hardware.
     pub interior_light: bool,
@@ -159,7 +170,7 @@ pub struct Config {
     pub appearance: String,
     #[serde(default = "default_language")]
     pub language: String,
-    /// Which starting settings this player was given ([`PRESET`]); 0: none yet.
+    /// Which starting settings this player was given ([`PRESET`]); 0: none.
     pub preset: u32,
     /// Set OptiScaler up by itself; off once the player has removed it.
     #[serde(rename = "autoOptiscaler")]
@@ -170,7 +181,7 @@ pub struct Config {
     pub update_key: String,
 }
 
-/// Raised when the starting settings change and everyone should get them once.
+/// Of the starting settings, which only a new installation gets.
 const PRESET: u32 = 1;
 
 impl Default for Config {
@@ -189,27 +200,41 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Gives the player the starting settings, once: from then on their own changes stay.
+    /// Gives a new installation the starting settings: whoever has settings or a configuration already keeps them as they are.
     /// Returns whether it did.
     pub fn start_with_preset(&mut self, base: &Path) -> Result<bool> {
-        if self.preset >= PRESET {
+        if self.preset >= PRESET || base.join("launcher-config.json").exists() {
             return Ok(false);
         }
-        settings::start_with_preset(&data_dir(&self.paths.data_dir)?)?;
+        let data = data_dir(&self.paths.data_dir)?;
+        let card = crate::hardware::detect();
+        if settings::load(&data)?.is_empty() {
+            settings::start_with_preset(&data, card.is_rtx())?;
+        }
+        self.start_by_card(&card);
+        self.preset = PRESET;
+        self.save(base)?;
+        Ok(true)
+    }
+
+    /// The launch options a new installation has on this card. `defaultProfile` in src/profiles.ts is the same.
+    fn start_by_card(&mut self, card: &crate::hardware::Hardware) {
+        let under = |most: f64| card.vram_gb().is_some_and(|gb| gb < most);
         let launch = &mut self.launch;
-        launch.stream_budget = Some(1700);
-        launch.kept_mips_mb = Some(64);
-        // As AURA starts the game; a card that traces in hardware does so.
+        // 1700 MB of streaming do not fit in what Windows leaves the game of 4 GB.
+        launch.stream_budget = if under(5.0) { Some(1024) } else { under(7.0).then_some(1700) };
+        launch.kept_mips_mb = under(7.0).then_some(64);
+        launch.vram_guard = under(7.0);
+        // A card that traces in hardware does so.
         launch.ray_tracing = "auto".into();
         launch.interior_light = true;
         launch.auto_detail = true;
         launch.detail_target = 30;
         launch.keep_small = true;
+        launch.high_power = true;
+        launch.smooth_gtx = card.needs_software_rt();
         // OptiScaler brings its own.
         launch.use_mfg_unlocker = false;
-        self.preset = PRESET;
-        self.save(base)?;
-        Ok(true)
     }
 
     /// A first configuration: what lies beside the launcher, tuned to the card's memory.
@@ -358,7 +383,7 @@ impl Config {
             matches!(options.ray_tracing.as_str(), "auto" | "hardware" | "light" | "safe" | "full"),
             "Choose a ray tracing mode"
         );
-        ensure!([crate::versions::AURA, "tensor"].contains(&options.engine.as_str()), "Unknown engine version");
+        ensure!([versions::AURA, "tensor"].contains(&options.engine.as_str()), "Unknown engine version");
         ensure!((15..=60).contains(&options.detail_target), "Detail must aim at 15 to 60 FPS");
         ensure!(
             SUPPORTED_LANGUAGES.contains(&self.language.as_str()),
@@ -454,15 +479,17 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
             );
         }
         "larpExe" | "auraExe" => {
+            let path = versions::renamed(path.to_owned());
+            let ours = path.file_name().is_some_and(|name| name == versions::EXE);
             ensure!(
-                absolute(path)?.is_file()
+                absolute(&path)?.is_file()
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the AURA executable (aura.exe)"
+                if ours { versions::MISSING } else { "Select the AURA executable (aura.exe)" }
             );
             ensure!(
-                !is_launcher_exe(path),
+                !is_launcher_exe(&path),
                 "That is a launcher, not the engine. Select aura.exe instead."
             );
         }
@@ -548,18 +575,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_preset_comes_once_and_changes_stay() {
+    fn a_new_installation_starts_with_the_preset_and_changes_stay() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("launcher-config.json"), r#"{"launch": {"detailTarget": 40}}"#).unwrap();
-        let mut config = Config::load(dir.path()).unwrap();
+        let mut config = Config::default();
         config.paths.data_dir = dir.path().join("data");
         assert!(config.auto_optiscaler && config.start_with_preset(dir.path()).unwrap());
+        assert_eq!(settings::load(&config.paths.data_dir).unwrap()["resolution"], "1920x1080");
         assert_eq!(config.launch.detail_target, 30);
         config.launch.detail_target = 35;
         config.save(dir.path()).unwrap();
         let mut again = Config::load(dir.path()).unwrap();
         assert!(!again.start_with_preset(dir.path()).unwrap());
         assert_eq!(again.launch.detail_target, 35);
+    }
+
+    #[test]
+    fn whoever_plays_already_keeps_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let (file, played) = (dir.path().join("launcher-config.json"), settings::path(&data));
+        settings::atomic_write(&played, b"frame_rate = 30").unwrap();
+        // Settings without a configuration: only the launch options are new.
+        let mut config = Config::default();
+        config.paths.data_dir = data.clone();
+        assert!(config.start_with_preset(dir.path()).unwrap());
+        assert_eq!(config.launch.detail_target, 30);
+        assert_eq!(fs::read_to_string(&played).unwrap(), "frame_rate = 30");
+        // A configuration from before there were starting settings, with settings and without.
+        let theirs = r#"{"launch": {"detailTarget": 40}}"#;
+        fs::write(&file, theirs).unwrap();
+        for has_settings in [true, false] {
+            if !has_settings {
+                fs::remove_file(&played).unwrap();
+            }
+            let mut config = Config::load(dir.path()).unwrap();
+            config.paths.data_dir = data.clone();
+            assert!(!config.start_with_preset(dir.path()).unwrap());
+            assert_eq!(config.launch.detail_target, 40);
+            assert_eq!((fs::read_to_string(&file).unwrap().as_str(), played.exists()), (theirs, has_settings));
+        }
+    }
+
+    #[test]
+    fn a_new_installation_starts_by_its_card() {
+        let page = include_str!("../../src/profiles.ts");
+        for rule in [
+            "streamBudget: under(5) ? 1024 : under(7) ? 1700 : null, keptMipsMb: under(7) ? 64 : null, vramGuard: under(7)",
+            "rayTracing: 'auto', interiorLight: true, autoDetail: true, detailTarget: 30, keepSmall: true, highPower: true",
+            "useMfgUnlocker: false, smoothGtx: gtx",
+        ] {
+            assert!(page.contains(rule), "the page has another rule than {rule}");
+        }
+        let mut starts = Vec::new();
+        for (gpu, gb, budget, small) in [
+            ("NVIDIA GeForce GTX 1650", 4, Some(1024), true),
+            ("NVIDIA GeForce GTX 1660 SUPER", 6, Some(1700), true),
+            ("NVIDIA GeForce GTX 1080", 8, None, false),
+            ("NVIDIA GeForce RTX 2060", 6, Some(1700), true),
+            ("NVIDIA GeForce RTX 3070", 8, None, false),
+            ("AMD Radeon RX 6600", 8, None, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let card = crate::hardware::Hardware::with_card(gpu, gb);
+            let mut config = Config::default();
+            config.start_by_card(&card);
+            settings::start_with_preset(dir.path(), card.is_rtx()).unwrap();
+            let (launch, values) = (&config.launch, settings::load(dir.path()).unwrap());
+            assert_eq!((launch.stream_budget, launch.kept_mips_mb, launch.vram_guard), (budget, small.then_some(64), small), "{gpu}");
+            assert_eq!((launch.ray_tracing.as_str(), launch.detail_target), ("auto", 30), "{gpu}");
+            assert_eq!((launch.high_power, launch.use_mfg_unlocker, launch.smooth_gtx), (true, false, gpu.contains("GTX")), "{gpu}");
+            let rays = if gpu.contains("RTX") { ["high", "high", "on"] } else { ["low", "low", "off"] };
+            assert_eq!(["bvh_quality", "rt_local_shadows", "rt_dynamic_shadows"].map(|key| values[key].as_str()), rays, "{gpu}");
+            starts.push(serde_json::json!({ "gpu": gpu, "gb": gb, "launch": launch, "values": values }));
+        }
+        // For a comparison with what the page makes of the same cards.
+        if let Some(file) = env::var_os("TENSOR_STARTS") {
+            let all = serde_json::json!({ "before": LaunchOptions::default(), "starts": starts });
+            fs::write(file, serde_json::to_vec_pretty(&all).unwrap()).unwrap();
+        }
     }
 
     #[test]

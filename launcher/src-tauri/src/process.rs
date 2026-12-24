@@ -125,14 +125,17 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
     } else {
         ""
     };
+    // (That is not offered for a folder the player chose.)
+    let ours = config.paths.shader_replace.as_os_str().is_empty();
+    let clean = if ours { " Open PC Setup -> Remove foreign shaders to clean it." } else { "" };
     output.note(&format!(
-        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open PC Setup -> Remove foreign shaders to clean it.",
+        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world.{clean}",
         audit.foreign_files.len(),
     ));
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `aura.exe` before launching Play; prompts UAC once only when exit code 2
+/// the engine before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let is_nvidia = crate::hardware::detect()
@@ -248,6 +251,18 @@ const COMPACT_MEMORY: &[(&str, &str)] =
     &[("LARP_TEX_BLOCK_MB", "16"), ("LARP_ARENA_KEEP", "64"), ("LARP_INFLATE_CACHE_MB", "64")];
 const RELEASE_DEFAULTS: &[(&str, &str)] = &[(PIPELINE_WORKERS, "8"), ("LARP_COMPILE_RAM_LOW_MB", "1024")];
 
+/// The ray mode the game runs with where `asked` is saved. A GTX (`gtx`) has no RT cores and refuses the programs of
+/// "light", which need ray queries (DXR 1.1): there all is "safe" but "full", which only the player chooses. The walks
+/// of "full" cost a GTX 1660 a third of its frames (27 to 17 fps).
+fn ray_mode(asked: &str, gtx: bool) -> &str {
+    match asked {
+        "full" => "full",
+        _ if gtx => "safe",
+        "auto" => "hardware",
+        _ => asked,
+    }
+}
+
 /// Ray tracing without RT cores, as AURA's launch script sets it.
 fn software_rt_env(mode: &str, interior_light: bool) -> Vec<(&'static str, &'static str)> {
     let mut env = vec![("LARP_SOFT_RT_MISS", "1")];
@@ -274,6 +289,9 @@ fn software_rt_env(mode: &str, interior_light: bool) -> Vec<(&'static str, &'sta
             ("LARP_AMBIENT_CHROMA_SCRUB", "1"),
             ("LARP_MIRROR_AMBIENT", "1"),
         ]);
+    } else {
+        // (Left unset, the engine takes 0.8 and 1 by itself.)
+        env.extend([("LARP_AMBIENT", "0"), ("LARP_MIRROR_AMBIENT", "0")]);
     }
     env
 }
@@ -348,6 +366,13 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    command_on(config, root, kind, &crate::hardware::detect())
+}
+
+/// [`prepare_command`] on a PC with this `hardware`. Preparing shaders gets every variable the game gets: their values
+/// are part of what the engine finds a prepared shader by (on a GTX those of the software rays), so with others the game
+/// would ask for none of them. Left out there are the player's keys and the command line of `run`.
+fn command_on(config: &Config, root: &Path, kind: Kind, hardware: &crate::hardware::Hardware) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
@@ -386,7 +411,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
             anyhow::bail!(
-                "The configured shader-replace folder does not exist: {}. Extract the full AURA release zip archive or fix Shader Replacements in Settings -> Advanced.",
+                "The configured shader-replace folder does not exist: {}. Extract the whole TENSOR archive or fix Shader Replacements in Settings -> Advanced.",
                 paths.shader_replace.display()
             );
         }
@@ -397,19 +422,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .find(|path| path.is_dir())
     };
     let Some(dir) = shader_replace else {
-        anyhow::bail!(
-            "Missing 'shader-replace' folder next to aura.exe ({}). Extract the full AURA release zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
-            root.join("shader-replace").display()
-        );
+        anyhow::bail!(crate::pcsetup::NO_SHADERS);
     };
     child.env("LARP_SHADER_REPLACE", dir);
-    if kind == Kind::Shaders {
-        return Ok(child);
-    }
 
     // A moved game folder can leave a stale, automatically saved path (#311).
     // Only a missing file should fall back. Keep reporting invalid or inaccessible paths.
-    let saved_bindings = !paths.bindings.as_os_str().is_empty()
+    let saved_bindings = kind == Kind::Play
+        && !paths.bindings.as_os_str().is_empty()
         && paths
             .bindings
             .try_exists()
@@ -441,7 +461,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    let bindings_file = if saved_bindings {
+    let bindings_file = if kind != Kind::Play {
+        None
+    } else if saved_bindings {
         Some(paths.bindings.clone())
     } else {
         let candidate = paths.game_dir.join("bindings.ini");
@@ -524,7 +546,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_OWNED", owned.join(","));
     }
 
-    let hardware = crate::hardware::detect();
     let smooth = launch.smooth_gtx && launch.engine == "tensor" && hardware.needs_software_rt();
     if smooth {
         // As with RELEASE_DEFAULTS, preserve explicit environment overrides.
@@ -535,12 +556,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         }
     }
-    let mode = match launch.ray_tracing.as_str() {
-        // The walks of "full" cost a GTX 1660 a third of its frames (27 to 17 fps).
-        "auto" if hardware.needs_software_rt() => "safe",
-        "auto" => "hardware",
-        mode => mode,
-    };
+    let mode = ray_mode(&launch.ray_tracing, hardware.needs_software_rt());
     if mode == "hardware" {
         child.env("LARP_RT", "hardware");
     } else {
@@ -628,6 +644,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
 
+    if kind == Kind::Shaders {
+        return Ok(child);
+    }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -671,6 +691,75 @@ fn progress(text: &str) -> Option<(u64, u64)> {
     None
 }
 
+/// What the button says while the engine makes the title's shaders.
+const MAKING: &str = "Preparing shaders";
+/// And while it makes everything the title draws its map with (`pipelines    …`).
+const WHOLE_MAP: &str = "Preparing everything the map is drawn with";
+/// And before that, on a PC where the title has not run to the end of its start: its shaders are taken from its files.
+const LOOKING: &str = "Looking for the map's shaders in the game's files";
+
+/// Why not all of the shaders could be made, in the engine's words at its end: `Error: …`, or one of these without it.
+fn failure(text: &str) -> Option<&str> {
+    let text = text.trim();
+    text.strip_prefix("Error: ").or_else(|| {
+        let files = text.split_once(" files could not be written. ").map(|(files, _)| files);
+        let starts = [
+            "No Direct3D 12 device could be made ",
+            "The graphics card was reset or ",
+            "The disk is nearly full, ",
+            "The PC ran out of memory for ",
+        ];
+        let known = starts.iter().any(|start| text.starts_with(start))
+            || files.is_some_and(|files| files.trim_start_matches("The disk is full: ").parse::<u64>().is_ok());
+        known.then_some(text)
+    })
+}
+
+/// What the lines of the shaders run have told so far.
+#[derive(Default)]
+struct Preparing {
+    whole_map: bool,
+    /// How many pipelines the whole map has ready, and how many of them were made now.
+    ready: Option<(u64, u64)>,
+    /// The last [`failure`].
+    failure: Option<String>,
+}
+
+impl Preparing {
+    /// The message and the bar's numbers for this line, if it has something to show.
+    fn line(&mut self, text: &str) -> Option<(String, Option<(u64, u64)>)> {
+        if let Some(failure) = failure(text) {
+            self.failure = Some(failure.to_owned());
+            return None;
+        }
+        if let Some((done, total)) = progress(text) {
+            let making = if self.whole_map { WHOLE_MAP } else { MAKING };
+            return Some((format!("{making}: {done} of {total}"), Some((done, total))));
+        }
+        if let Some(looked) = text.strip_prefix("containers ").map(str::trim_start) {
+            // `<n> of <all> shaders found`, with or without the files behind it.
+            let counted = looked.split_once(" shaders found").and_then(|(counted, _)| counted.split_once(" of "));
+            if let Some((found, all)) = counted {
+                return Some((LOOKING.into(), Some((found.parse().ok()?, all.parse().ok()?))));
+            }
+            if looked.starts_with("looking for ") {
+                return Some((LOOKING.into(), None));
+            }
+        }
+        let begins = |word: &str| text.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word));
+        if !begins("pipelines ") {
+            return (begins("containers ") || begins("programs ")).then(|| (MAKING.into(), None));
+        }
+        // The last of them: `pipelines    <n> ready, <m> new`, with or without `, <k> refused by the driver`.
+        if let Some((ready, new)) = text["pipelines ".len()..].split_once(" ready, ") {
+            self.ready = Some((ready.trim().parse().ok()?, new.split(' ').next()?.parse().ok()?));
+            return None;
+        }
+        self.whole_map = true;
+        Some((WHOLE_MAP.into(), None))
+    }
+}
+
 fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line>) {
     let mut reader = BufReader::new(stream);
     let mut bytes = Vec::new();
@@ -709,6 +798,10 @@ struct RunReport {
     fault: Vec<String>,
     /// The frame rates the engine gave while the world was drawn.
     fps: Vec<f32>,
+    /// [`Preparing::ready`].
+    pipelines: Option<(u64, u64)>,
+    /// [`Preparing::failure`].
+    failure: Option<String>,
 }
 
 struct Output {
@@ -756,7 +849,7 @@ impl Runner {
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                child.kill().context("Stopping aura.exe")?;
+                child.kill().context("Stopping tensor.exe")?;
             }
         }
         Ok(())
@@ -831,7 +924,8 @@ impl Runner {
                     resolution: value("resolution"),
                     upscaler: value("upscaler"),
                     upscaler_mode: value("upscaler_mode"),
-                    ray_tracing: config.launch.ray_tracing.clone(),
+                    // What it ran with, not what was asked for.
+                    ray_tracing: ray_mode(&config.launch.ray_tracing, crate::hardware::detect().needs_software_rt()).into(),
                     started: report.started,
                     seconds: extras::now().saturating_sub(report.started),
                     failed: !report.exit.success() && !runner.active.lock().unwrap().cancelled,
@@ -863,6 +957,9 @@ impl Runner {
                     Ok(report) if report.exit.success() && report.compatibility_mode => {
                         "Shader translation finished in compatibility mode".into()
                     }
+                    Ok(RunReport { exit, pipelines: Some((ready, new)), .. }) if exit.success() => {
+                        format!("Shaders for the whole map are ready: {ready}, new: {new}")
+                    }
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
                     Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
@@ -872,7 +969,7 @@ impl Runner {
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
-                            diagnose_exit(kind, &report, &root, &config.paths.data_dir)
+                            why(kind, &report, &root, &config.paths.data_dir)
                         }
                     }
                     Err(error) => {
@@ -967,7 +1064,7 @@ impl Runner {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let mut child = command.spawn().context("Starting aura.exe")?;
+        let mut child = command.spawn().context("Starting tensor.exe")?;
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -997,6 +1094,7 @@ impl Runner {
         let mut fault: Vec<String> = Vec::new();
         let mut exit = None;
         let mut fps = Vec::new();
+        let mut preparing = Preparing::default();
         let mut disconnected = false;
         let mut exited_at = None;
         while exit.is_none() || !disconnected {
@@ -1049,14 +1147,11 @@ impl Runner {
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")
                         || lower.contains("unknown subcommand"));
-                if output.status.kind == Kind::Shaders {
-                    if let Some((done, total)) = progress(&line.text) {
-                        output.status.done = Some(done);
-                        output.status.total = Some(total);
-                        update = Some(line.text.clone());
-                    } else if lower.starts_with("containers ") || lower.starts_with("programs ") {
-                        update = Some(line.text.clone());
-                    }
+                if output.status.kind == Kind::Shaders
+                    && let Some((message, bar)) = preparing.line(&line.text)
+                {
+                    (output.status.done, output.status.total) = bar.unzip();
+                    update = Some(message);
                 }
             }
             if !lines.is_empty() {
@@ -1095,6 +1190,8 @@ impl Runner {
             panic,
             fault,
             fps,
+            pipelines: preparing.ready,
+            failure: preparing.failure,
         })
     }
 }
@@ -1108,6 +1205,18 @@ fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
         (process.parse::<u32>().ok()? == pid && time.parse::<u64>().ok()? >= started)
             .then_some(body.trim())
     })
+}
+
+/// What the engine made is kept, so the next run has only the rest to do.
+const AGAIN: &str = "Press the button again: it goes on where it stopped.";
+
+/// All there is to say of a code nothing is known of.
+const BARE_CODE: &str = " ended with exit code ";
+
+/// Why a run failed: in the engine's own words where there is only a number to tell.
+fn why(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+    let told = diagnose_exit(kind, report, root, data_dir);
+    report.failure.clone().filter(|_| told.contains(BARE_CODE)).unwrap_or(told)
 }
 
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
@@ -1131,19 +1240,23 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     diagnose_run(kind, report.exit.code(), report.panic.as_deref(), &tail)
 }
 
-/// AURA stopped on an internal error of its own (a Rust panic). Those also
+/// The engine stopped on an internal error of its own (a Rust panic). Those also
 /// end with 0xC0000409 (a panic on a thread that cannot unwind) or exit code
 /// 101, which must not be reported as a VRAM, pagefile or GPU problem.
 fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
     let code = code.map(|raw| format!(" ({:#010x})", raw as u32)).unwrap_or_default();
+    // (The line ends with a colon: the message is in the next.)
+    let panic = panic.trim_end_matches(':');
     let mut at: String = panic.chars().take(160).collect();
     if at.len() < panic.len() {
         at.push('…');
     }
-    format!(
-        "{} stopped on an internal AURA error{code}: {at}. Update the engine to the latest version; if it still happens, report it on GitHub with your logs (Console → Open Logs Folder).",
-        kind.label()
-    )
+    let then = if kind == Kind::Shaders {
+        AGAIN
+    } else {
+        "Update the engine to the latest version; if it still happens, report it on GitHub with your logs (Console → Open Logs Folder)."
+    };
+    format!("{} stopped on an internal TENSOR error{code}: {at}. {then}", kind.label())
 }
 
 /// Match only the last unhandled exception header, never a caller or a
@@ -1253,7 +1366,8 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
         }
-        _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
+        101 if kind == Kind::Shaders => format!("Preparing the shaders broke off. {AGAIN}"),
+        _ => format!("{}{BARE_CODE}{raw} ({hex:#010x})", kind.label()),
     }
 }
 
@@ -1286,7 +1400,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
         "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Advanced, use Series S on 8 GB cards, and close browsers and overlays."
     } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
-        "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set aura.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
+        "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set tensor.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
@@ -1421,13 +1535,13 @@ mod tests {
         let code = Some(0xC000_0409_u32 as i32);
         for exit in [code, Some(101)] {
             let text = diagnose_run(Kind::Play, exit, panic, "");
-            assert!(text.contains("internal AURA error") && text.contains("mips.rs:42"));
+            assert!(text.contains("internal TENSOR error") && text.contains("mips.rs:42"));
             let pagefile = diagnose_run(Kind::Play, exit, panic, "The paging file is too small (os error 1455)");
             assert!(pagefile.contains("os error 1455"));
             let memory = diagnose_run(Kind::Play, exit, panic, "LLVM ERROR: out of memory");
             assert!(memory.contains("LLVM") && !memory.contains("1455"));
             let gpu = diagnose_run(Kind::Play, exit, panic, "larp: host GPU failure: device removed");
-            assert!(gpu.contains("GPU failure") && !gpu.contains("internal AURA error"));
+            assert!(gpu.contains("GPU failure") && !gpu.contains("internal TENSOR error"));
         }
         let fault = "unhandled exception 0xc0000409 at other.dll+0x1234";
         for text in [
@@ -1435,7 +1549,7 @@ mod tests {
             diagnose_run(Kind::Play, code, panic, fault),
             diagnose_run(Kind::Play, Some(0xC000_0005_u32 as i32), panic, ""),
         ] {
-            assert!(!text.contains("internal AURA error") && !text.contains("VRAM"), "{text}");
+            assert!(!text.contains("internal TENSOR error") && !text.contains("VRAM"), "{text}");
         }
     }
 
@@ -1464,7 +1578,7 @@ mod tests {
             Some(101),
             "panicked at crates\\larp-shader\\src\\emit\\bitcode\\opt.rs:4211:27:",
         );
-        assert!(text.contains("internal AURA error (0x00000065)"));
+        assert!(text.contains("internal TENSOR error (0x00000065)"));
         assert!(text.contains("opt.rs:4211"));
         assert!(!text.contains("VRAM"));
     }
@@ -1478,6 +1592,75 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+
+    #[test]
+    fn preparing_shaders_tells_of_the_whole_map_after_them() {
+        let mut preparing = Preparing::default();
+        let mut said = |text: &str| preparing.line(text);
+        assert_eq!(said("cache_dir    C:\\cache"), None);
+        assert_eq!(said("containers   scanning for shaders"), Some((MAKING.into(), None)));
+        assert_eq!(said("PROGRESS 64/25753"), Some((format!("{MAKING}: 64 of 25753"), Some((64, 25753)))));
+        assert_eq!(said("containers   looking for 19534 shaders in the game's files"), Some((LOOKING.into(), None)));
+        let found = |n| Some((LOOKING.into(), Some((n, 19534))));
+        assert_eq!(said("containers   812 of 19534 shaders found (files scanned: 31)"), found(812));
+        assert_eq!(said("containers   19534 of 19534 shaders found"), found(19534));
+        assert_eq!(said("pipelines    everything the title draws its map with"), Some((WHOLE_MAP.into(), None)));
+        assert_eq!(said("PROGRESS 0/112143"), Some((format!("{WHOLE_MAP}: 0 of 112143"), Some((0, 112143)))));
+        assert_eq!(said("pipelines    112143 ready, 5021 new (98304 translations from the cache, 12 new)"), None);
+        assert_eq!(preparing.ready, Some((112143, 5021)));
+        assert_eq!(preparing.line("pipelines    112143 ready, 40 new, 12 refused by the driver"), None);
+        assert_eq!((preparing.ready, preparing.failure), (Some((112143, 40)), None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preparing_shaders_that_failed_says_why() {
+        use std::os::windows::process::ExitStatusExt;
+        let ended = |code: u32, panic: Option<&str>, lines: &[&str]| {
+            let fault = lines.iter().filter(|line| line.contains("commit limit")).map(|line| line.to_string()).collect();
+            let mut preparing = Preparing::default();
+            for line in lines {
+                preparing.line(line);
+            }
+            let report = RunReport {
+                exit: ExitStatus::from_raw(code),
+                pid: 0,
+                started: 0,
+                unknown_prepare: false,
+                compatibility_mode: false,
+                panic: panic.map(str::to_owned),
+                fault,
+                fps: Vec::new(),
+                pipelines: preparing.ready,
+                failure: preparing.failure,
+            };
+            why(Kind::Shaders, &report, Path::new(""), Path::new(""))
+        };
+        let last = "pipelines    112143 ready, 5021 new, 12 refused by the driver";
+        for reason in [
+            "No Direct3D 12 device could be made with this PC's graphics card, so nothing can be prepared. Restart the PC; if it stays so, install the card's driver again.",
+            "The disk is full: 3120 files could not be written. The whole map takes about 12 GB. Free some space and press the button again.",
+            "17 files could not be written. Check the disk and press the button again.",
+            "The graphics card was reset or its driver was replaced, so the rest could not be prepared. What is done is kept: press the button again.",
+            "The disk is nearly full, so the rest was not prepared. The whole map takes about 12 GB. Free some space and press the button again.",
+            "The PC ran out of memory for 7 pipelines. Close other programs and press the button again.",
+        ] {
+            assert_eq!(ended(1, None, &[last, reason]), reason);
+            // (The two come from two pipes, in any order. An earlier panic was caught.)
+            let caught = Some("panicked at mips.rs:42");
+            assert_eq!(ended(1, caught, &[&format!("Error: {reason}"), last, "PROGRESS 5/10"]), reason);
+        }
+        let another = ["Error: no paths given and LARP_GAME_DIR is not set", "", "Caused by:", "    0: a file"];
+        assert_eq!(ended(1, None, &another), "no paths given and LARP_GAME_DIR is not set");
+        assert_eq!(ended(1, None, &[last]), "Prepare Shaders ended with exit code 1 (0x00000001)");
+        // What the launcher explains better.
+        assert!(ended(0xC000_0005, None, &another).contains("Prepare Shaders again"));
+        assert!(ended(1, None, &["windows commit limit reached", another[0]]).contains("pagefile"));
+        // It broke off.
+        assert_eq!(ended(101, None, &another), format!("Preparing the shaders broke off. {AGAIN}"));
+        let text = ended(101, Some("panicked at crates\\larp-gpu\\src\\pipeline.rs:42:7:"), &[]);
+        assert!(text.contains("pipeline.rs:42:7. ") && text.ends_with(AGAIN), "{text}");
     }
 
     #[test]
@@ -1608,7 +1791,7 @@ mod tests {
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
     fn prepare_command_literal_keys() -> Vec<String> {
         let source = include_str!("process.rs");
-        let start = source.find("fn prepare_command(").expect("prepare_command in process.rs");
+        let start = source.find("fn command_on(").expect("command_on in process.rs");
         // (up to its closing brace, the first line that is only `}`, whatever the line endings)
         let mut keys = Vec::new();
         let mut closed = false;
@@ -1629,6 +1812,40 @@ mod tests {
         keys
     }
 
+    /// A launch with every optional key turned on, and the engine's folder.
+    fn every_option(temp: &Path) -> (Config, PathBuf) {
+        let root = temp.join("launcher");
+        let game = temp.join("game");
+        let runtime = game.join("bin").join("dlss-int8");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("aura.exe"),
+                data_dir: temp.join("data"),
+                cache_dir: temp.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let launch = &mut config.launch;
+        launch.ray_tracing = "full".into();
+        launch.dlss_preset = "k".into();
+        launch.dlss_int8 = "m-int8".into();
+        launch.ultimate_edition = true;
+        launch.allow_tearing = false;
+        launch.ds_triggers = false;
+        launch.ds_haptics = false;
+        launch.ds_trigger_strength = "weak".into();
+        launch.ds_lightbar = "off".into();
+        launch.mip_bias = Some(-0.5);
+        launch.kept_mips_mb = Some(1024);
+        launch.dstorage_cache_gb = Some(4);
+        (config, root)
+    }
+
     #[test]
     fn every_key_prepare_command_sets_is_managed() {
         let literals = prepare_command_literal_keys();
@@ -1647,35 +1864,7 @@ mod tests {
 
         // And what a launch with every optional key turned on really sets.
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("launcher");
-        let game = temp.path().join("game");
-        let runtime = game.join("bin").join("dlss-int8");
-        fs::create_dir_all(&runtime).unwrap();
-        fs::write(runtime.join("dlssg_sm86.dll"), b"marker").unwrap();
-        fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
-            paths: config::Paths {
-                game_dir: game,
-                larp_exe: root.join("aura.exe"),
-                data_dir: temp.path().join("data"),
-                cache_dir: temp.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let launch = &mut config.launch;
-        launch.ray_tracing = "full".into();
-        launch.dlss_preset = "k".into();
-        launch.dlss_int8 = "m-int8".into();
-        launch.ultimate_edition = true;
-        launch.allow_tearing = false;
-        launch.ds_triggers = false;
-        launch.ds_haptics = false;
-        launch.ds_trigger_strength = "weak".into();
-        launch.ds_lightbar = "off".into();
-        launch.mip_bias = Some(-0.5);
-        launch.kept_mips_mb = Some(1024);
-        launch.dstorage_cache_gb = Some(4);
+        let (config, root) = every_option(temp.path());
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -1690,6 +1879,93 @@ mod tests {
         }
         for key in &set {
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        }
+    }
+
+    /// What was prepared is found again only by a game with the same variables: the engine puts their values into the names
+    /// of its translations and into the identity of its list of pipelines.
+    #[test]
+    fn shaders_are_prepared_with_the_variables_of_the_game() {
+        // The engine counts neither: the player's keys, and the fewer workers beside a game that has to run evenly.
+        const THE_GAMES_ALONE: [&str; 2] = ["LARP_MNK_BINDINGS", PIPELINE_WORKERS];
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = every_option(temp.path());
+        let launch = &mut config.launch;
+        launch.engine = "tensor".into();
+        launch.smooth_gtx = true;
+        launch.vram_guard = true;
+        launch.submit_ahead = true;
+        launch.vsync = true;
+        launch.weather_fix = true;
+        launch.async_compute = false;
+        for (gpu, gb) in [("NVIDIA GeForce GTX 1650", 4), ("NVIDIA GeForce RTX 4070", 12)] {
+            let card = crate::hardware::Hardware::with_card(gpu, gb);
+            for mode in ["auto", "light", "safe", "full"] {
+                config.launch.ray_tracing = mode.into();
+                let variables = |kind| -> std::collections::BTreeMap<String, String> {
+                    let child = command_on(&config, &root, kind, &card).unwrap();
+                    let set = child.get_envs().filter_map(|(key, value)| Some((key.to_str()?, value?.to_str()?)));
+                    set.filter(|(key, _)| !THE_GAMES_ALONE.contains(key)).map(|(key, value)| (key.into(), value.into())).collect()
+                };
+                let shaders = variables(Kind::Shaders);
+                assert_eq!(shaders, variables(Kind::Play), "{mode} on {gpu}");
+                let rays = if card.needs_software_rt() || mode != "auto" { "LARP_SOFT_RT_MISS" } else { "LARP_RT" };
+                assert!(shaders.contains_key(rays), "{rays} for {mode} on {gpu}");
+            }
+        }
+    }
+
+    /// Where the engine is told nothing it lights the rooms by itself, so the switch has to say it both ways.
+    #[test]
+    fn rooms_are_lit_only_with_the_interior_light_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = every_option(temp.path());
+        for (gpu, gb, mode) in [
+            ("NVIDIA GeForce GTX 1650", 4, "auto"),
+            ("NVIDIA GeForce GTX 1650", 4, "full"),
+            ("NVIDIA GeForce RTX 4070", 12, "light"),
+        ] {
+            let card = crate::hardware::Hardware::with_card(gpu, gb);
+            config.launch.ray_tracing = mode.into();
+            for kind in [Kind::Play, Kind::Shaders] {
+                let mut light = |on: bool| -> std::collections::BTreeMap<String, String> {
+                    config.launch.interior_light = on;
+                    let child = command_on(&config, &root, kind, &card).unwrap();
+                    let set = child.get_envs().filter_map(|(key, value)| Some((key.to_str()?, value?.to_str()?)));
+                    set.filter(|(key, _)| key.contains("_AMBIENT")).map(|(key, value)| (key.into(), value.into())).collect()
+                };
+                let on = light(true);
+                assert_eq!((on["LARP_AMBIENT"].as_str(), on["LARP_MIRROR_AMBIENT"].as_str()), ("0.8", "1"), "{mode} on {gpu}");
+                // Nothing else of it, and these two at nothing.
+                let off = [("LARP_AMBIENT", "0"), ("LARP_MIRROR_AMBIENT", "0")].map(|(key, value)| (key.to_owned(), value.to_owned()));
+                assert_eq!(light(false), std::collections::BTreeMap::from(off), "{mode} on {gpu}");
+            }
+        }
+    }
+
+    #[test]
+    fn preparing_shaders_leaves_the_players_keys_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = every_option(temp.path());
+        // (a file no game would start with)
+        config.paths.bindings = temp.path().join("keys.txt");
+        fs::write(&config.paths.bindings, b"").unwrap();
+        assert!(prepare_command(&config, &root, Kind::Play).is_err());
+        let child = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        assert_eq!(child.get_args().count(), 0);
+        assert!(!config.paths.game_dir.join("bindings.ini").exists());
+    }
+
+    #[test]
+    fn a_gtx_runs_with_the_rays_off_unless_full_was_chosen() {
+        for (asked, gtx, other) in [
+            ("auto", "safe", "hardware"),
+            ("hardware", "safe", "hardware"),
+            ("light", "safe", "light"),
+            ("safe", "safe", "safe"),
+            ("full", "full", "full"),
+        ] {
+            assert_eq!((ray_mode(asked, true), ray_mode(asked, false)), (gtx, other), "{asked}");
         }
     }
 

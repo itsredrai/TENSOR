@@ -33,7 +33,7 @@ const INI: &str = "OptiScaler.ini";
 const CORE: &str = "OptiScaler.dll";
 const BACKUP: &str = ".tensor-backup";
 const VERSION: &str = "10.0.0-dev";
-/// aura.exe imports them all, so Windows loads any of them from the engine folder.
+/// The engine imports them all, so Windows loads any of them from the engine folder.
 const PROXIES: &[&str] = &["d3d12.dll", "dxgi.dll", "winmm.dll"];
 
 const FILES: &[(&str, &str)] = &[

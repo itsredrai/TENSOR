@@ -30,7 +30,7 @@ pub struct VideoMemory {
 const KEEP: &[&str] = &[
     "applicationframehost", "aura", "csrss", "ctfmon", "dwm", "explorer", "lockapp", "msedgewebview2",
     "searchapp", "searchhost", "shellexperiencehost", "shellhost", "startmenuexperiencehost", "svchost",
-    "system", "systemsettings", "taskmgr", "tensor launcher", "tensor-launcher", "textinputhost",
+    "system", "systemsettings", "taskmgr", "tensor", "tensor launcher", "tensor-launcher", "textinputhost",
     "widgetboard", "widgets", "winlogon",
 ];
 const LEAST: u64 = 40 << 20;
@@ -92,8 +92,9 @@ fn counter(path: windows::core::PCWSTR) -> Result<Vec<(String, u64)>> {
     }
 }
 
+/// The file a running program was started from.
 #[cfg(windows)]
-fn program(pid: u32) -> Option<String> {
+pub fn program(pid: u32) -> Option<PathBuf> {
     use windows::{
         Win32::{
             Foundation::CloseHandle,
@@ -113,7 +114,12 @@ fn program(pid: u32) -> Option<String> {
         named
     };
     named.ok()?;
-    Some(Path::new(&String::from_utf16_lossy(&path[..len as usize])).file_stem()?.to_string_lossy().into_owned())
+    Some(String::from_utf16_lossy(&path[..len as usize]).into())
+}
+
+#[cfg(not(windows))]
+pub fn program(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(windows)]
@@ -126,7 +132,9 @@ pub fn video_memory() -> Result<VideoMemory> {
         processes
             .into_iter()
             .filter(|(_, bytes)| *bytes > 0)
-            .filter_map(|(instance, bytes)| Some((program(pid(&instance)?)?, bytes))),
+            .filter_map(|(instance, bytes)| {
+                Some((program(pid(&instance)?)?.file_stem()?.to_string_lossy().into_owned(), bytes))
+            }),
     );
     Ok(VideoMemory { used, apps })
 }
@@ -235,6 +243,7 @@ mod tests {
             ("msedge".into(), mb(306)),
             ("Tiny".into(), mb(3)),
             ("aura".into(), mb(1400)),
+            ("tensor".into(), mb(1500)),
         ]);
         assert_eq!(apps, [App { name: "msedge".into(), bytes: mb(306) }, App { name: "Discord".into(), bytes: mb(299) }]);
         assert_eq!(pid("pid_1560_luid_0x00000000_0x0000B8F3_phys_0"), Some(1560));
