@@ -9,7 +9,8 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied by one `rep movsb`, only where the source is
+//! Here the bytes are copied by a routine of ours ([`bounded`]; by two of
+//! `rep movs` and vectors with its switch off), only where the source is
 //! known readable from our own notes, decided before the copy
 //! (`crate::watch::read_only_why`): every 64 KiB block of the range is
 //! view memory we made read-only ourselves and the runtime has not remapped
@@ -35,10 +36,13 @@
 //!   every reader ([`read`] says why such a view is readable).
 //!
 //! A vectored handler stays as a backstop: an access violation or in-page
-//! error at the routine's one copy instruction sends the thread to the
+//! error at a load or store of the routine sends the thread to its
 //! failure return, and the kernel then reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
+
+#[cfg(target_arch = "x86_64")]
+mod bounded;
 
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
@@ -173,7 +177,9 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
         }
     };
     // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
-    if avx2 && len >= 64 {
+    if avx2 && bounded::on() {
+        unsafe { bounded::copy(dst, src, len) }
+    } else if avx2 && len >= 64 {
         unsafe { larp_read_in_place_avx2(dst, src, len) }
     } else {
         unsafe { larp_read_in_place(dst, src, len) }
@@ -207,6 +213,10 @@ fn install() {
             }
             if rip >= avx2_at && rip < avx2_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if let Some(on) = bounded::caught(rip) {
+                context.Rip = on as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH

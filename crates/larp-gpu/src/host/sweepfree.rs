@@ -67,20 +67,18 @@ pub(super) fn sweep() {
     HAS_PENDING.store(true, Release);
 }
 
-/// Take fence-complete batches under the lock and release them outside it.
-pub(super) fn bury(finished: u64) {
+/// Takes the objects of fence-complete batches, for the caller to release with
+/// no lock held ([`super::bury`]).
+pub(super) fn due(finished: u64) -> Vec<Retired> {
     if !HAS_PENDING.load(Acquire) {
-        return;
+        return Vec::new();
     }
-    let due = {
-        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let count = pending
-            .iter()
-            .take_while(|batch| batch.tag <= finished)
-            .count();
-        let due: Vec<_> = pending.drain(..count).collect();
-        HAS_PENDING.store(!pending.is_empty(), Release);
-        due
-    };
-    super::drop_retired(due.into_iter().flat_map(|batch| batch.objects));
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let count = pending
+        .iter()
+        .take_while(|batch| batch.tag <= finished)
+        .count();
+    let due = pending.drain(..count).flat_map(|batch| batch.objects).collect();
+    HAS_PENDING.store(!pending.is_empty(), Release);
+    due
 }

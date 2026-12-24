@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    USER_GROUP_BASE, USER_ZERO, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -296,19 +296,10 @@ fn folder() -> Result<PathBuf, String> {
 /// an installed folder; skipping them by name keeps the translation in use.
 /// Take a name out of this list when a fixed replacement comes back.
 const RETIRED: &[&str] = &[
-    // Issue #16: vertex explosions on palms, plants and ground cover (v0.4.6–v0.4.8).
-    "adc5c689b0552cc2.mesh",
-    "89a622617919c92a.mesh",
-    "a6a6702e5c2a8ba9.mesh",
-    "b7a81f5b96f4ca93.mesh",
-    // Issue #109 / #123 / #31 / #63 / #80: orphaned foliage pixel replacements (paired with the
-    // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
+    // Issue #109 / #123 / #31 / #63 / #80: hand-written graphics-stage replacements whose constant-row
     // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
-    // flicker, and tree model swapping on NVIDIA).
-    "64ea0f3428db6a24.pixel",
-    "6539386abadf88c7.pixel",
-    "43e24028d4a1faef.pixel",
-    "43fc2af1f70920f1.pixel",
+    // flicker, and tree model swapping on NVIDIA). TENSOR: the ones that cover the card's time are
+    // back with the reads cured (RETURNED, RETURNED_FOLIAGE); these are not worth it.
     "456f02b52910aabc.pixel",
     "2d0cace65bc05bb2.pixel",
     "e732a8b4bea4c0dd.vertex",
@@ -316,15 +307,155 @@ const RETIRED: &[&str] = &[
     "23f70fe3863757dc.vertex",
     "25ebc92075b62822.vertex",
     "72c739b61097456d.vertex",
-    "f841ad74ec6e7367.mesh",
-    "5bd95fdec765c0d6.mesh",
     // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
     "6697dff15287e544.compute",
+    // TENSOR: the shallow water beside the islands came out dark with it (R107 G118 B112 where the
+    // translation gives R115 G143 B136), and it gained no time.
+    "6f225b641c5b0708.compute",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
-    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+    RETIRED.iter().any(|r| belongs(name, r))
+}
+
+/// Whether the file `name` is one of the replacement `<hash>.<stage>`.
+fn belongs(name: &str, replacement: &str) -> bool {
+    name.strip_prefix(replacement).is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// TENSOR: retired replacements that are back. They now read their user data as the translations do on
+/// NVIDIA, at rows the driver cannot know (`shaders/replace/user_data.hlsli`); the stale values it gave
+/// for the rows they named had drawn objects black and swapped the models of trees.
+/// `LARP_GRAPHICS_REPLACEMENTS=0` leaves them out: their programs run translated.
+const RETURNED: &[&str] = &[
+    "b7a81f5b96f4ca93.mesh",
+    "43e24028d4a1faef.pixel",
+    "5bd95fdec765c0d6.mesh",
+    "f841ad74ec6e7367.mesh",
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
+    "43fc2af1f70920f1.pixel",
+];
+
+/// TENSOR: the two foliage mesh programs, back in the same way (`LARP_FOLIAGE_REPLACEMENTS=0` leaves them
+/// out). They were retired for plants that exploded (issue #16). Their code does what the console's does,
+/// packed meshlets included; what it did not do was these reads, which could give a draw the tables and
+/// the pack size of another.
+/// Each with the file that finds the wind once a plant instead of at every vertex. That one has the
+/// program's hash but for the last digit, which no program has, and is loaded in place of the program's
+/// own file unless `LARP_FOLIAGE_WIND_ONCE=0`.
+const RETURNED_FOLIAGE: &[(&str, &str)] = &[
+    ("adc5c689b0552cc2.mesh", "adc5c689b0552cc3.mesh"),
+    ("89a622617919c92a.mesh", "89a622617919c92b.mesh"),
+];
+
+/// TENSOR: the foliage's mesh programs of the shadow cascades, with the wind once a plant
+/// (`shaders/replace/foliage_mesh_fast.hlsli`). They have no file that finds it at every vertex: with
+/// `LARP_FOLIAGE_REPLACEMENTS=0` or `LARP_FOLIAGE_WIND_ONCE=0` the translations run.
+const FOLIAGE_SHADOWS: &[&str] = &["ff2afa5e9a460ff0.mesh", "9b330a4c15bc3e97.mesh", "93b71ecaee341239.mesh"];
+
+/// TENSOR: our own mesh programs of the ground cover (`shaders/replace/ground_mesh.hlsli`): the plants the
+/// wind bends, whose first replacement was retired for vertices that exploded (issue #16; most likely its
+/// reads of root constants, as with the foliage) and is written anew, and those that also give way to what
+/// walks through them, 1.2 ms of a heavy view on a GTX 1650. The wind is found at every vertex, as the
+/// console's code does; what is saved (a sixth to two fifths of a group's time) is going through it once
+/// for this frame and the one before together. `LARP_GROUND_REPLACEMENTS=0` leaves them out: the
+/// translations run.
+const GROUND: &[&str] = &["a6a6702e5c2a8ba9.mesh", "df4b2c7798c14c90.mesh"];
+
+/// TENSOR: which of the returned replacements are used, read once with the folder. The programs a run
+/// uses are part of what its pipelines are known by ([`identity`]), so a switch needs no more than that.
+#[derive(Debug, Clone, Copy)]
+struct Returned {
+    graphics: bool,
+    foliage: bool,
+    wind_once: bool,
+    ground: bool,
+}
+
+impl Returned {
+    fn wanted() -> Returned {
+        static ON: [OnceLock<bool>; 4] = [const { OnceLock::new() }; 4];
+        let on = |k: usize, var: &str, label: &str| crate::perf_flags::env_bool(&ON[k], var, label);
+        Returned {
+            graphics: on(0, "LARP_GRAPHICS_REPLACEMENTS", "our own PBR, ped, terrain and foliage pixel programs"),
+            foliage: on(1, "LARP_FOLIAGE_REPLACEMENTS", "our own foliage mesh programs"),
+            wind_once: on(2, "LARP_FOLIAGE_WIND_ONCE", "foliage wind found once a plant"),
+            ground: on(3, "LARP_GROUND_REPLACEMENTS", "our own ground cover mesh programs"),
+        }
+    }
+
+    /// The program (`<hash>.<stage>`) the folder's file `name` stands in for, if not the one its name says;
+    /// or the switch that leaves the file out.
+    fn place(self, name: &str) -> Result<Option<&'static str>, &'static str> {
+        if !self.graphics && RETURNED.iter().any(|r| belongs(name, r)) {
+            return Err("LARP_GRAPHICS_REPLACEMENTS");
+        }
+        if !self.ground && GROUND.iter().any(|r| belongs(name, r)) {
+            return Err("LARP_GROUND_REPLACEMENTS");
+        }
+        if FOLIAGE_SHADOWS.iter().any(|r| belongs(name, r)) {
+            return match (self.foliage, self.wind_once) {
+                (false, _) => Err("LARP_FOLIAGE_REPLACEMENTS"),
+                (true, false) => Err("LARP_FOLIAGE_WIND_ONCE"),
+                (true, true) => Ok(None),
+            };
+        }
+        for &(own, once) in RETURNED_FOLIAGE {
+            let second = belongs(name, once);
+            if !second && !belongs(name, own) {
+                continue;
+            }
+            return match (self.foliage, second, self.wind_once) {
+                (false, ..) => Err("LARP_FOLIAGE_REPLACEMENTS"),
+                (true, false, _) => Ok(None),
+                (true, true, true) => Ok(Some(own)),
+                (true, true, false) => Err("LARP_FOLIAGE_WIND_ONCE"),
+            };
+        }
+        Ok(None)
+    }
+}
+
+/// TENSOR: whether the replacement for program `hash` of `stage` is one of the returned.
+pub(crate) fn returned(hash: &str, stage: &str) -> bool {
+    let foliage = RETURNED_FOLIAGE.iter().map(|&(own, _)| own).chain(FOLIAGE_SHADOWS.iter().copied());
+    RETURNED.iter().chain(GROUND).copied().chain(foliage).any(|r| r.split_once('.') == Some((hash, stage)))
+}
+
+/// TENSOR: the replacements that read and write typed buffers of 16-bit floats as their translations do, as
+/// unsigned integers. Each keeps its translation's list of those places (`HostShader::half_views`), so that it
+/// is shown their views in the unsigned format of the same layout (`crate::halves`): in the title's own format
+/// the numbers it reads there would not be the halves.
+const HALVES: &[&str] = &["7de0f9db96ddd295.compute", "b22a16a178976e1b.compute"];
+
+/// TENSOR: whether the replacement for program `hash` of `stage` is one of [`HALVES`].
+fn moves_halves(hash: &str, stage: &str) -> bool {
+    HALVES.iter().any(|r| r.split_once('.') == Some((hash, stage)))
+}
+
+/// TENSOR: the user-data dword the returned replacements add to every row they read (`ud[4].y` of
+/// `shaders/replace/user_data.hlsli`): the first after the last of their console layouts.
+const ZERO_DWORD: u32 = 17;
+
+/// TENSOR: `host` with the host's 0 (`larp_shader::emit::USER_ZERO`) at [`ZERO_DWORD`]. On NVIDIA the
+/// translation asks for it at that very dword; on another card it is added. Why not, if the translation
+/// has something else there.
+fn with_zero(mut host: HostShader) -> Result<HostShader, String> {
+    let zero = UserData { index: ZERO_DWORD, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 };
+    let there = host.user_data.iter().copied().find(|u| u.index == ZERO_DWORD);
+    match there {
+        None => host.user_data.push(zero),
+        Some(u) if u == zero => {}
+        Some(u) => {
+            return Err(format!(
+                "it reads user-data dword {ZERO_DWORD} as the host's 0, and the translation has {}/{:?}/{} there",
+                u.slot, u.root, u.dword
+            ));
+        }
+    }
+    Ok(host)
 }
 
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
@@ -338,14 +469,25 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let returned = Returned::wanted();
     for path in paths {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
             tracing::info!(file = %path.display(), "shader replacement {name} is retired; the translation is used");
             continue;
         }
+        // TENSOR: a foliage program's second file comes after its own (the folder's order), so it takes
+        // the place, and the program's own stays if the second is missing or refused.
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let program = match returned.place(name) {
+            Ok(program) => program.and_then(|p| key(p, "")).map(|(hash, stage, _)| (hash, stage)),
+            Err(switch) => {
+                tracing::info!(file = %path.display(), "shader replacement {name} is left out by {switch}");
+                continue;
+            }
+        };
         match load(&path) {
             Ok((key, file)) => {
-                files.insert(key, file);
+                files.insert(program.unwrap_or(key), file);
             }
             Err(why) => {
                 refused += 1;
@@ -774,7 +916,9 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let returned = returned(hash, stage);
+    let with = with_views(host, &file.views).and_then(|with| if returned { with_zero(with) } else { Ok(with) });
+    let with = match with {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -805,21 +949,35 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     }
     *host = with;
     host.dxil = file.bytes.clone();
+    // TENSOR: nor does it read the title's heap through the root view the translation may have for that
+    // (`larp_shader::emit::root_records`): a pipeline without it needs no parameter for one.
+    let records = u32::from(larp_shader::emit::SLOT_RECORDS);
+    if !file.bindings.iter().any(|b| b.kind == 4 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&records)) {
+        host.root_srvs.retain(|&slot| u32::from(slot) != records);
+    }
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
-    host.half_views.clear();
-    host.half_accesses = 0;
+    // TENSOR: but for one that moves halves as its translation does.
+    if !moves_halves(hash, stage) {
+        host.half_views.clear();
+        host.half_accesses = 0;
+    }
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
     // (`larp_shader::emit::BYTES_IN_HEAP`).
-    host.slot_views = host
-        .user_data
-        .iter()
-        .filter(|u| u.root == RootType::Table)
-        .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    // TENSOR: but for a returned one. It takes an entry in either form and reads the size of just the
+    // view the translation does, so it keeps the translation's list: with every entry a view, each of its
+    // several hundred draws a frame would have its own copy of its tables' lists, and views made for it.
+    if !returned {
+        host.slot_views = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
@@ -845,6 +1003,87 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// TENSOR: for the bench. `LARP_SHADER_AB=<folder>` holds other code for some programs, in files named as
+/// replacements are (`<hash>.<stage>.dxil`). A pipeline with such a program gets a second state, made with
+/// that code in place of what the program runs, and binds as before; while [`SECOND`] is on (the lever
+/// `switch LARP_SHADER_AB_NOW:1`, `crate::live`) the card runs the second ones. So two versions of a program
+/// are timed in one place, seconds apart. The other code must bind no more than the program's own does:
+/// the host refuses the state otherwise, and the pipeline has none.
+pub(crate) static SECOND: crate::live::Live = crate::live::Live::new("LARP_SHADER_AB_NOW", false);
+
+fn second_files() -> &'static HashMap<ReplacementKey, std::sync::Arc<[u8]>> {
+    static FILES: OnceLock<HashMap<ReplacementKey, std::sync::Arc<[u8]>>> = OnceLock::new();
+    FILES.get_or_init(|| {
+        let Some(dir) = std::env::var_os("LARP_SHADER_AB").filter(|dir| !dir.is_empty()) else { return HashMap::new() };
+        let files = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path());
+        let files = files.filter(|path| path.extension().is_some_and(|e| e == "dxil"));
+        let files: HashMap<_, _> = files
+            .filter_map(|path| match load(&path) {
+                Ok((key, file)) => Some((key, file.bytes.into())),
+                Err(why) => {
+                    tracing::warn!(file = %path.display(), "second code of a program refused: {why}");
+                    None
+                }
+            })
+            .collect();
+        tracing::info!("second code to compare with: {} programs from {}", files.len(), Path::new(&dir).display());
+        files
+    })
+}
+
+thread_local! {
+    /// Whether the state being made on this thread is a pipeline's second one.
+    static MAKING_SECOND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether there is second code for program `hash` of `stage`.
+pub(crate) fn has_second(hash: &str, stage: &str) -> bool {
+    !second_files().is_empty() && second_of(hash, stage).is_some()
+}
+
+fn second_of(hash: &str, stage: &str) -> Option<std::sync::Arc<[u8]>> {
+    let (hash, stage, _) = key(&format!("{hash}.{stage}"), "")?;
+    second_files().get(&(hash, stage)).cloned()
+}
+
+/// Makes a pipeline's second state: [`second_code`] answers on this thread while `make` runs.
+pub(crate) fn making_second<T>(make: impl FnOnce() -> T) -> T {
+    MAKING_SECOND.set(true);
+    let made = make();
+    MAKING_SECOND.set(false);
+    made
+}
+
+/// The second code of program `hash` of `stage`, while a second state is made.
+pub(crate) fn second_code(hash: &str, stage: &str) -> Option<std::sync::Arc<[u8]>> {
+    MAKING_SECOND.get().then(|| second_of(hash, stage)).flatten()
+}
+
+/// TENSOR: the replacement, by the name its file has, for program `hash` of `stage` translated with just
+/// the screen effects `strips` left out ([`edgeless`]), if the folder has it. Turning the vignette and
+/// the screen gradient off had taken the final composite's replacement away, and the pass over the whole
+/// output ran longer than with them.
+pub(crate) fn without_edges(hash: &str, stage: &str, strips: larp_shader::emit::Strips) -> Option<&'static str> {
+    edgeless(hash, stage, strips).filter(|name| has(name, stage))
+}
+
+/// The name of the replacement written for program `hash` of `stage` without the screen effects `strips`:
+/// the final composite's without the vignette and the screen gradient, and the local-exposure grid's
+/// (`CS_ComputeLuminanceBilateralGrid`) without the gradient. The grid's was written from the translation
+/// without it and has no other form: with the gradient left in the composite the grid must have it too
+/// (`larp_shader::emit`'s `find_grid_gradient_muls`), so the translation runs then.
+fn edgeless(hash: &str, stage: &str, strips: larp_shader::emit::Strips) -> Option<&'static str> {
+    let gradient = larp_shader::emit::Strips { gradient: true, ..Default::default() };
+    let (written_without, name) = match (hash, stage) {
+        ("7c649c422f6208e4", "pixel") => {
+            (larp_shader::emit::Strips { vignette: true, ..gradient }, "7c649c422f6208e5")
+        }
+        ("fd46520032208bed", "compute") => (gradient, "fd46520032208bee"),
+        _ => return None,
+    };
+    (strips == written_without).then_some(name)
 }
 
 /// Whether the folder has a usable replacement for program `hash` of `stage`.
@@ -1012,17 +1251,144 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key, retired};
+    use super::*;
 
     #[test]
     fn retired_replacements_match_whole_names_only() {
-        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
-        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("72c739b61097456d.vertex.dxil"));
+        assert!(retired("72c739b61097456d.vertex.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
-        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
-        assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
+        assert!(!retired("72c739b61097456d.vertexx.dxil"));
+        assert!(!retired("72c739b61097456d.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
+    }
+
+    /// A replacement written without some screen effects is the program's when just those are left out.
+    #[test]
+    fn a_replacement_without_screen_effects_is_for_the_run_that_leaves_out_those() {
+        use larp_shader::emit::Strips;
+        let (gradient, vignette) =
+            (Strips { gradient: true, ..Default::default() }, Strips { vignette: true, ..Default::default() });
+        let both = Strips { vignette: true, gradient: true, ..Default::default() };
+        let (composite, grid) = (("7c649c422f6208e4", "pixel"), ("fd46520032208bed", "compute"));
+        for strips in [Strips::default(), gradient, vignette, both, Strips { dof: true, ..both }] {
+            let of = |(hash, stage)| edgeless(hash, stage, strips);
+            assert_eq!(of(composite), (strips == both).then_some("7c649c422f6208e5"));
+            assert_eq!(of(grid), (strips == gradient).then_some("fd46520032208bee"));
+            assert_eq!(edgeless(grid.0, "pixel", strips), None);
+            // The names are no program's: nothing asks for one by itself.
+            assert!(["7c649c422f6208e5", "fd46520032208bee"].iter().all(|name| of((name, "compute")).is_none()));
+        }
+    }
+
+    const ALL: Returned = Returned { graphics: true, foliage: true, wind_once: true, ground: true };
+
+    #[test]
+    fn returned_replacements_are_loaded_for_their_programs() {
+        for name in RETURNED.iter().chain(GROUND) {
+            let file = format!("{name}.dxil");
+            assert!(!retired(&file) && key(&file, ".dxil").is_some(), "{file}");
+            assert_eq!(ALL.place(&file), Ok(None), "{file}");
+            let (hash, stage) = name.split_once('.').unwrap();
+            assert!(returned(hash, stage), "{file}");
+        }
+        for &(own, once) in RETURNED_FOLIAGE {
+            let [first, second] = [own, once].map(|name| format!("{name}.dxil"));
+            // The folder is read in the order of its names: the second must come last to take the place.
+            assert!(first < second && !retired(&first) && !retired(&second), "{first}, {second}");
+            assert_eq!(ALL.place(&first), Ok(None));
+            assert_eq!(ALL.place(&second), Ok(Some(own)));
+            let own = key(own, "").unwrap();
+            assert!(returned(&own.0.to_string(), own.1));
+            assert!(!returned(&key(once, "").unwrap().0.to_string(), own.1));
+        }
+        for name in FOLIAGE_SHADOWS {
+            let file = format!("{name}.dxil");
+            assert!(!retired(&file) && ALL.place(&file) == Ok(None), "{file}");
+            let (hash, stage) = name.split_once('.').unwrap();
+            assert!(returned(hash, stage), "{file}");
+        }
+        assert!(!returned("64ea0f3428db6a24", "mesh"));
+        assert!(!returned("7c649c422f6208e5", "pixel"));
+    }
+
+    #[test]
+    fn replacements_that_move_halves_are_named_as_files_are() {
+        for name in HALVES {
+            let file = format!("{name}.dxil");
+            assert!(!retired(&file) && key(&file, ".dxil").is_some(), "{file}");
+            assert_eq!(ALL.place(&file), Ok(None), "{file}");
+            let (hash, stage) = name.split_once('.').unwrap();
+            assert!(moves_halves(hash, stage) && !moves_halves(hash, "pixel"), "{file}");
+        }
+        assert!(!moves_halves("7ddd1b511732d145", "compute"));
+    }
+
+    #[test]
+    fn each_switch_leaves_out_its_own_replacements_only() {
+        let (own, once) = ("89a622617919c92a.mesh.dxil", "89a622617919c92b.mesh.dxil");
+        let shadow = "ff2afa5e9a460ff0.mesh.dxil";
+        let pbr = "b7a81f5b96f4ca93.mesh.dxil";
+        let other = "191ecaed66eea3b1.compute.dxil";
+        let no_ground = Returned { ground: false, ..ALL };
+        for name in GROUND {
+            let file = format!("{name}.dxil");
+            assert_eq!(no_ground.place(&file), Err("LARP_GROUND_REPLACEMENTS"));
+            // Ground cover's pixel programs and the foliage have their own switches.
+            for others in [ALL, Returned { graphics: false, foliage: false, wind_once: false, ..ALL }] {
+                assert_eq!(others.place(&file), Ok(None));
+            }
+        }
+        assert_eq!(no_ground.place("43fc2af1f70920f1.pixel.dxil"), Ok(None));
+        assert_eq!(no_ground.place(once), Ok(Some("89a622617919c92a.mesh")));
+        let no_graphics = Returned { graphics: false, ..ALL };
+        assert_eq!(no_graphics.place(pbr), Err("LARP_GRAPHICS_REPLACEMENTS"));
+        assert_eq!(no_graphics.place(once), Ok(Some("89a622617919c92a.mesh")));
+        let no_foliage = Returned { foliage: false, ..ALL };
+        assert_eq!(no_foliage.place(own), Err("LARP_FOLIAGE_REPLACEMENTS"));
+        assert_eq!(no_foliage.place(once), Err("LARP_FOLIAGE_REPLACEMENTS"));
+        assert_eq!(no_foliage.place(shadow), Err("LARP_FOLIAGE_REPLACEMENTS"));
+        assert_eq!(no_foliage.place(pbr), Ok(None));
+        let not_once = Returned { wind_once: false, ..ALL };
+        assert_eq!(not_once.place(own), Ok(None));
+        assert_eq!(not_once.place(once), Err("LARP_FOLIAGE_WIND_ONCE"));
+        assert_eq!(not_once.place(shadow), Err("LARP_FOLIAGE_WIND_ONCE"));
+        for switches in [ALL, no_graphics, no_foliage, not_once, no_ground] {
+            assert_eq!(switches.place(other), Ok(None));
+        }
+    }
+
+    fn host(user_data: Vec<UserData>) -> HostShader {
+        HostShader {
+            stage: HwStage::Ms,
+            dxil: Vec::new(),
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_returned_replacement_reads_the_hosts_zero_at_dword_17() {
+        let table = UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 };
+        let zero = UserData { index: 17, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 };
+        // Another card's translation does not ask for it; NVIDIA's has it there already.
+        assert_eq!(with_zero(host(vec![table])).unwrap().user_data, [table, zero]);
+        let nvidia = with_zero(host(vec![table, zero])).unwrap();
+        assert_eq!(nvidia.user_data, [table, zero]);
+        assert_eq!(nvidia.user_data_dwords(), 20);
+        // The title's own dword there: the replacement would read it as the row to add.
+        assert!(with_zero(host(vec![UserData { index: 17, ..table }])).is_err());
     }
 
     #[test]

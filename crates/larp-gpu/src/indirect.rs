@@ -748,7 +748,7 @@ fn clamp_into_at(
 ) -> bool {
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
-        list.note_gpu_work();
+        list.note_own_work();
         crate::barriers::clamp_after(list, dst);
     }
     recorded

@@ -396,6 +396,15 @@ pub(crate) enum N {
     /// entries.
     Worked,
     WorkedEntries,
+    /// Entries of staged views asked of the processor ahead of a list's
+    /// build or of the work its entries were owed, and of them those whose
+    /// view was too, as the host list did not know it yet
+    /// (`crate::descriptor::stage::expect`).
+    Ahead,
+    AheadViews,
+    /// Lists the title closed with nothing in them that runs, passed over
+    /// (`crate::list`, `thin::Front::close`).
+    ListsPassed,
     /// Standing lists whose entries were taken again (a record's staged
     /// slot may have moved), whose entries' work became owed again (the
     /// host list's bits of buffer views or of texture views emptied), and
@@ -438,9 +447,20 @@ pub(crate) enum N {
     Dropped,
     /// Fills whose layout has +10 or +12 set.
     OddLayouts,
+    /// TENSOR: the constant views read as constant buffers
+    /// (`larp_shader::emit::WINDOWS`), at the binds of the programs that do so
+    /// (pixel programs, and with `larp_shader::emit::mesh_windows` mesh and
+    /// vertex programs): in a window of the heap view, through a view of the
+    /// list's own, at the null slot, and those whose word names a view of
+    /// another kind: the program reads zeros there, where the raw view would
+    /// have read that view's bytes.
+    WindowHeap,
+    WindowOwn,
+    WindowNull,
+    WindowNone,
 }
 
-const COUNTS: usize = N::OddLayouts as usize + 1;
+const COUNTS: usize = N::WindowNone as usize + 1;
 
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -515,13 +535,15 @@ fn text(v: &[f64; COUNTS]) -> String {
         "{:.0} fills noted; lists built {:.0} of transient tables, {:.0} of persistent ones ({:.0} entries, {:.0} of \
          them views named by their bytes' place in the heap view; {:.1} views made of such bytes for a stage whose program \
          takes the entry as a slot alone, {:.1} of them for a program that takes every entry of the table so); binds of a standing list: {:.0} with nothing owed by the entries their stage reads ({:.0} of them with no entry of the \
-         list owed: none read), {:.0} that made {:.0} entries readable; {:.0} standing lists taken again (a staged slot \
+         list owed: none read), {:.0} that made {:.0} entries readable; {:.0} staged views asked for ahead of their use, {:.0} of them new to their host list; {:.1} lists passed over that the title closed with nothing in them that runs; {:.0} standing lists taken again (a staged slot \
          may have moved), {:.0} with their entries' work owed again (bits emptied), {:.0} with their buffer objects' \
          entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
+         constant views read as constant buffers: {:.0} in the heap view's windows, {:.0} through the lists' own, {:.0} null, \
+         {:.2} of another kind of view (zeros are read){}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -533,6 +555,9 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::Skipped),
         at(N::Worked),
         at(N::WorkedEntries),
+        at(N::Ahead),
+        at(N::AheadViews),
+        at(N::ListsPassed),
         at(N::Retaken),
         at(N::Emptied),
         at(N::Opened),
@@ -548,6 +573,10 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::WindowHeap),
+        at(N::WindowOwn),
+        at(N::WindowNull),
+        at(N::WindowNone),
         carry_check_text(v),
     )
 }

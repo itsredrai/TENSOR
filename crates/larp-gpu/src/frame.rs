@@ -78,7 +78,8 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
-/// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
+/// Applies the `frame_rate` cap, of the settings file at the title's own applies and
+/// from the layer's F10 settings menu, immediately
 /// and shields the clock against the title's stale `SetFrameIntervalX` calls
 /// emitted during the same settings commit (#219).
 pub fn apply_live_fps(fps: Option<u32>) {
@@ -92,7 +93,7 @@ pub fn apply_live_fps(fps: Option<u32>) {
     LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
     LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
     let interval = Duration::from_micros(us);
-    tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
+    tracing::info!(fps, ?interval, "frame interval: applied our frame_rate setting");
     set_clock_interval(interval);
 }
 
@@ -201,7 +202,9 @@ fn next_tick(kind: u32) -> (u64, Duration) {
 /// than the steady length of the frames before it waits to it: the 45th percentile of the
 /// last [`PACE_FRAMES`] frames' lengths, never under the clock's interval nor over
 /// [`PACE_MOST`] (a slow scene is not held further). Long frames (a hitch) are above the
-/// percentile and change nothing.
+/// percentile and change nothing. The record is of the work alone, without the hold: with
+/// it, a rate that had once fallen never rose again, as no held frame is shorter than the
+/// steady length.
 const PACE_FRAMES: usize = 32;
 const PACE_MOST: Duration = Duration::from_micros(66_667);
 
@@ -210,9 +213,11 @@ struct Pace {
     lengths: [u32; PACE_FRAMES],
     n: usize,
     at: usize,
+    /// How long the frame that begins now was held for the pace.
+    held: Duration,
 }
 
-static PACE: Mutex<Pace> = Mutex::new(Pace { last: None, lengths: [0; PACE_FRAMES], n: 0, at: 0 });
+static PACE: Mutex<Pace> = Mutex::new(Pace { last: None, lengths: [0; PACE_FRAMES], n: 0, at: 0, held: Duration::ZERO });
 
 fn even_pace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -234,29 +239,40 @@ fn even_hold(interval: Duration) -> Duration {
     if !even_pace_on() {
         return Duration::ZERO;
     }
-    let pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(last) = pace.last else { return Duration::ZERO };
-    if pace.n < PACE_FRAMES / 2 {
-        return Duration::ZERO;
+    let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    let hold = pace.last.map_or(Duration::ZERO, |last| pace.hold(last.elapsed(), interval));
+    pace.held = hold;
+    hold
+}
+
+impl Pace {
+    /// How long a frame is held whose work took `worked`.
+    fn hold(&self, worked: Duration, interval: Duration) -> Duration {
+        if self.n < PACE_FRAMES / 2 {
+            return Duration::ZERO;
+        }
+        let steady = Duration::from_micros(u64::from(steady_length(&self.lengths[..self.n])));
+        steady.clamp(interval, PACE_MOST.max(interval)).saturating_sub(worked)
     }
-    let steady = Duration::from_micros(u64::from(steady_length(&pace.lengths[..pace.n])));
-    let target = steady.clamp(interval, PACE_MOST.max(interval));
-    target.saturating_sub(last.elapsed())
+
+    /// A frame of `length`, held for `held` of it, joins the record.
+    fn add(&mut self, length: Duration, held: Duration) {
+        // A pause (a load, the menu) is no frame of the scene's.
+        if length < Duration::from_secs(1) {
+            self.lengths[self.at] = length.saturating_sub(held).as_micros() as u32;
+            self.at = (self.at + 1) % PACE_FRAMES;
+            self.n = (self.n + 1).min(PACE_FRAMES);
+        }
+    }
 }
 
 /// A frame began now: its predecessor's length joins the record.
 fn frame_began() {
     let now = Instant::now();
     let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    let held = std::mem::take(&mut pace.held);
     if let Some(last) = pace.last {
-        let us = now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32;
-        // A pause (a load, the menu) is no frame of the scene's.
-        if us < 1_000_000 {
-            let at = pace.at;
-            pace.lengths[at] = us;
-            pace.at = (at + 1) % PACE_FRAMES;
-            pace.n = (pace.n + 1).min(PACE_FRAMES);
-        }
+        pace.add(now.duration_since(last), held);
     }
     pace.last = Some(now);
 }
@@ -326,6 +342,7 @@ pub(crate) extern "system" fn wait(
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
+        crate::marks::mark(crate::marks::BEGIN);
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
         crate::stall::start();
@@ -367,6 +384,23 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pace evens a scene's frames, and follows it when it gets lighter.
+    #[test]
+    fn the_even_pace_lets_a_lighter_scene_run_faster() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace { last: None, lengths: [0; PACE_FRAMES], n: 0, at: 0, held: Duration::ZERO };
+        let mut run = |work: u64| {
+            let held = pace.hold(ms(work), SIXTIETH);
+            pace.add(ms(work) + held, held);
+            ms(work) + held
+        };
+        (0..100).for_each(|_| assert_eq!(run(60), ms(60)));
+        // One short frame waits for the others' length.
+        assert_eq!(run(30), ms(60));
+        (0..PACE_FRAMES).for_each(|_| _ = run(40));
+        assert_eq!(run(40), ms(40));
+    }
 
     #[test]
     fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {

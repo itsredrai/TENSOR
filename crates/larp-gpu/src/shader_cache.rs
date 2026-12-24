@@ -15,11 +15,11 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -170,49 +170,133 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash_source_normalized(&mut hash, source);
-        }
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then) plus its reported max wave size for wave-bound folds:
-        // known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        let sources = larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]);
+        build_of(sources, larp_shader::SWITCHES.iter().copied())
     })
+}
+
+/// What [`build`] is for a translator of these `sources` that reads these `switches`, in this run.
+fn build_of<'a>(sources: impl Iterator<Item = &'a str>, switches: impl Iterator<Item = &'a str>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    for source in sources {
+        hash_source_normalized(&mut hash, source);
+    }
+    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    crate::descriptor::host::probe_view_limit();
+    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    // And whether the host runs waves of 32 (wave64 programs are made
+    // for them then) plus its reported max wave size for wave-bound folds:
+    // known once the host is made, as it is now.
+    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+    hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+    // And whether the host is NVIDIA's, whose graphics stages read user
+    // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    // So are the switches a translation reads: without them here a
+    // run with a translator switch set is served the translations an
+    // earlier run of the same executable cached with the switch unset.
+    for name in switches {
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = std::env::var_os(name) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
+    // And which clean-up passes ran over the translated code.
+    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
+/// TENSOR: the [`build`] of an earlier translator whose entries may be taken over, `LARP_TRANSLATIONS_OF=<file>`
+/// (unset for everybody but us, when a new engine is made ready before its first start).
+///
+/// A change of the translator that only the programs of `larp_shader::emit::timed` see gives a new key to the
+/// other 18,000 too, and to translate those again, to the same bytes, keeps the whole processor busy for the better
+/// part of an hour. The file says what the earlier build was made of: lines `source <path>`, its
+/// `larp_shader::sources()` and then its `shader_cache.rs`, and lines `switch <name>`, its `SWITCHES`, both in
+/// their order. A program that is not one of the timed then gets the entry it had ([`Translate::earlier`]).
+/// That the bytes are the same is not believed: every sixteenth program is translated all the same and compared, and
+/// the first that differs ends the taking over ([`taken_over`]).
+fn earlier() -> Option<&'static [u8; 32]> {
+    static EARLIER: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    EARLIER
+        .get_or_init(|| {
+            let list = PathBuf::from(std::env::var_os("LARP_TRANSLATIONS_OF")?);
+            match earlier_of(&list) {
+                Ok(build) => {
+                    tracing::info!(list = %list.display(), "shader cache: entries of an earlier translator are taken over");
+                    Some(build)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "shader cache: no entries are taken over, the list cannot be used");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn earlier_of(list: &Path) -> Result<[u8; 32], String> {
+    let read = |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    let text = read(list)?;
+    let (mut sources, mut switches) = (Vec::new(), Vec::new());
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        match line.split_once(' ') {
+            Some(("source", path)) => sources.push(read(Path::new(path))?),
+            Some(("switch", name)) => switches.push(name),
+            _ => return Err(format!("neither a source nor a switch: {line}")),
+        }
+    }
+    Ok(build_of(sources.iter().map(String::as_str), switches.into_iter()))
+}
+
+/// Entries taken over from an earlier translator, programs that had one and were translated all the same, and
+/// those of them whose translation is not that entry.
+static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`TAKEN`], for the offline translator's last line.
+pub fn taken_over() -> [u64; 3] {
+    TAKEN.each_ref().map(|n| n.load(Ordering::Relaxed))
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, "shader.dxil", &[], translate)
+}
+
+/// TENSOR: the translation of a mesh program for a pipeline whose pixel program reads of its vertex
+/// outputs only `read` (`larp_shader::emit::translate_read_by`), from the cache when there is one: an
+/// entry of its own for each such list.
+pub(crate) fn host_shader_read_by(container: &[u8], read: &[larp_shader::emit::ReadOutput]) -> Result<HostShader, String> {
+    let mut key = Vec::new();
+    for r in read {
+        key.extend(r.name.bytes().map(|b| b.to_ascii_uppercase()));
+        key.push(0);
+        key.extend(r.index.to_le_bytes());
+        key.push(r.mask);
+    }
+    let translate = |c: &[u8]| larp_shader::emit::translate_read_by(c, read).map_err(|e| e.to_string());
+    translation(container, "shader-read-by.dxil", &key, translate)
+}
+
+/// TENSOR: the translation of a program that draws (`quad`: its quad mask variant) without the root view
+/// of the title's heap (`larp_shader::emit::without_root_records`), for a pipeline whose root signature
+/// has no room for one: from the cache when there is one, an entry of its own.
+pub(crate) fn host_shader_without_records(container: &[u8], quad: bool) -> Result<HostShader, String> {
+    use larp_shader::emit::{translate, translate_quad_masked, without_root_records};
+    let translate = |c: &[u8]| {
+        without_root_records(|| if quad { translate_quad_masked(c) } else { translate(c) }).map_err(|e| e.to_string())
+    };
+    translation(container, "shader-heap-view.dxil", &[u8::from(quad)], translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -220,12 +304,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, "shader-quad-mask.dxil", &[], translate)
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
+    asked: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // The screen effects left out of this program ([`postfx_strips`]): set around the
@@ -244,6 +329,8 @@ fn translation(
             larp_shader::emit::differs_by_diagnostics(container),
             &postfx_key(larp_shader::emit::rules_for(container), strips),
             container,
+            asked,
+            earlier().filter(|_| asked.is_empty() && !larp_shader::emit::timed(container)),
             translate,
         ),
         None => translate(container),
@@ -394,14 +481,32 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
 /// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
+struct Translate<'a, F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+    /// The bytes of the key behind the container.
+    asked: usize,
+    /// The build whose entry may be taken over in place of translating ([`earlier`]), and where it lies.
+    earlier: Option<(&'a Cache, &'a [u8; 32])>,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Translate<'_, F> {
+    /// The entry the earlier build made for the key `input`, if it is there, reads back and no other of its
+    /// entries was found to differ.
+    fn earlier(&self, input: &[u8]) -> Option<Vec<u8>> {
+        let (cache, build) = self.earlier?;
+        if TAKEN[2].load(Ordering::Relaxed) > 0 {
+            return None;
+        }
+        let input = [&build[..], &input[build.len()..]].concat();
+        let entry = std::fs::read(cache.path_for(&CacheKey::new(self, &input))).ok()?;
+        decode(&entry).is_some().then_some(entry)
+    }
+}
+
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
         self.id
     }
@@ -411,9 +516,30 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let container = &input[KEYED..input.len() - self.asked];
+        let earlier = self.earlier(input);
+        if let Some(entry) = &earlier
+            && !blake3::hash(container).as_bytes()[0].is_multiple_of(16)
+        {
+            TAKEN[0].fetch_add(1, Ordering::Relaxed);
+            return Ok(entry.clone());
+        }
+        let shader = (self.translate)(container);
         let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        let made = shader.map(|shader| encode(&shader));
+        if let Some(entry) = earlier {
+            TAKEN[1].fetch_add(1, Ordering::Relaxed);
+            if made.as_ref().ok() != Some(&entry) {
+                TAKEN[2].fetch_add(1, Ordering::Relaxed);
+                let hash = blake3::hash(container).to_hex();
+                tracing::warn!(
+                    hash = &hash[..16],
+                    entry = self.id,
+                    "shader cache: the earlier translator's entry is not what this one makes: no more are taken over"
+                );
+            }
+        }
+        made.map_err(anyhow::Error::msg)
     }
 }
 
@@ -426,7 +552,9 @@ const KEYED: usize = 32 + 1 + 1 + 32;
 /// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
-/// container's program (`larp_shader::emit::rules_for`).
+/// container's program (`larp_shader::emit::rules_for`). `asked`: what else
+/// the variant was asked for with, behind the container. `earlier`: the build whose entry
+/// may be taken over ([`earlier`]).
 fn cached(
     cache: &Cache,
     id: &'static str,
@@ -435,14 +563,18 @@ fn cached(
     diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
+    asked: &[u8],
+    earlier: Option<&[u8; 32]>,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container, asked].concat();
+    debug_assert_eq!(input.len(), KEYED + container.len() + asked.len());
     let converter = Translate {
         id,
         translate,
         ran: AtomicBool::new(false),
+        asked: asked.len(),
+        earlier: earlier.map(|build| (cache, build)),
     };
     for _ in 0..2 {
         let path = cache
@@ -707,6 +839,74 @@ mod tests {
         }
         // And of the rules too.
         assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
+    }
+
+    /// An entry the earlier translator made is taken over as it is, but for the sixteenth of the programs that is
+    /// translated and compared; one that differs ends it, and what nobody made before is translated.
+    #[test]
+    fn entries_of_an_earlier_translator_are_taken_over_and_every_sixteenth_is_compared() {
+        let dir = std::env::temp_dir().join(format!("larp-taken-over-{}", std::process::id()));
+        let cache = Cache::open(&dir).unwrap();
+        let shader = |dxil: &[u8]| {
+            // An empty program's entry with this code.
+            let entry = [&MAGIC[..], &5u32.to_le_bytes(), &(dxil.len() as u32).to_le_bytes(), dxil, &[0; 256]].concat();
+            (0..entry.len()).find_map(|end| decode(&entry[..entry.len() - end])).expect("an entry that reads back")
+        };
+        let translated = AtomicU64::new(0);
+        let ask = |build: u8, n: u32, earlier: Option<&[u8; 32]>, code: &[u8]| {
+            let translate = |_: &[u8]| {
+                translated.fetch_add(1, Ordering::Relaxed);
+                Ok(shader(code))
+            };
+            let done = cached(&cache, "test.dxil", &[build; 32], true, false, &[0; 32], &n.to_le_bytes(), &[], earlier, translate);
+            (done.unwrap().dxil, translated.swap(0, Ordering::Relaxed))
+        };
+        let compared = |n: &u32| blake3::hash(&n.to_le_bytes()).as_bytes()[0].is_multiple_of(16);
+        for n in 0..200 {
+            assert_eq!(ask(1, n, None, b"same"), (b"same".to_vec(), 1));
+        }
+        for n in 0..200 {
+            // The code this translator would make is told apart from the one taken over, where nothing compares them.
+            let own: &[u8] = if compared(&n) { b"same" } else { b"never asked for" };
+            assert_eq!(ask(2, n, Some(&[1; 32]), own), (b"same".to_vec(), u64::from(compared(&n))));
+            // It is this build's own entry from then on.
+            assert_eq!(ask(2, n, None, b"never asked for"), (b"same".to_vec(), 0));
+        }
+        let several = (0..200).filter(compared).count() as u64;
+        assert_eq!(taken_over(), [200 - several, several, 0]);
+        // A program the earlier translator never had.
+        assert_eq!(ask(2, 1000, Some(&[1; 32]), b"new"), (b"new".to_vec(), 1));
+        // One that differs: this translator's own is kept, and the next is not taken over.
+        let odd = (0..200).find(compared).unwrap();
+        assert_eq!(ask(3, odd, Some(&[1; 32]), b"other"), (b"other".to_vec(), 1));
+        assert_eq!(taken_over()[2], 1);
+        let next = (0..200).find(|n| !compared(n)).unwrap();
+        assert_eq!(ask(3, next, Some(&[1; 32]), b"own"), (b"own".to_vec(), 1));
+        TAKEN.iter().for_each(|n| n.store(0, Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The build is one digest of the sources, comments aside, and of the switches, each in its order.
+    #[test]
+    fn a_build_is_known_by_its_sources_and_switches() {
+        let of = |sources: &[&str], switches: &[&str]| build_of(sources.iter().copied(), switches.iter().copied());
+        let one = of(&["fn a() {}", "fn b() {}"], &["LARP_X"]);
+        assert_eq!(one, of(&["fn a() {} // a note", "fn b() {}"], &["LARP_X"]));
+        assert_ne!(one, of(&["fn b() {}", "fn a() {}"], &["LARP_X"]));
+        assert_ne!(one, of(&["fn a() {}", "fn b() {}"], &["LARP_Y"]));
+        let sources = larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]);
+        assert_eq!(*build(), build_of(sources, larp_shader::SWITCHES.iter().copied()));
+        // And a list that names files says the same as the files' text.
+        let dir = std::env::temp_dir().join(format!("larp-earlier-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, list) = (dir.join("a.rs"), dir.join("b.rs"), dir.join("list.txt"));
+        std::fs::write(&a, "fn a() {}").unwrap();
+        std::fs::write(&b, "fn b() {}").unwrap();
+        std::fs::write(&list, format!("source {}\nsource {}\nswitch LARP_X\n", a.display(), b.display())).unwrap();
+        assert_eq!(earlier_of(&list), Ok(one));
+        std::fs::write(&list, "nonsense\n").unwrap();
+        assert!(earlier_of(&list).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

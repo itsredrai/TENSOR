@@ -17,11 +17,13 @@
 
 mod submitzones;
 mod submitahead;
+mod marks;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
 mod askwhy;
+mod heapuse;
 mod texheap;
 mod barriers;
 mod byteviews;
@@ -33,6 +35,8 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+/// The driver's own memory kept on the card before all else.
+mod drivermem;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
@@ -41,6 +45,8 @@ pub mod heapfeed;
 mod passes;
 pub mod pager;
 pub mod pieces;
+/// Which heaps of streamed geometry the frames read, and their priority by it.
+mod pieceuse;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod detile_gpu;
@@ -66,6 +72,8 @@ pub mod fsr;
 pub mod xess;
 pub mod xefg;
 mod fsrfg;
+mod lightfg;
+mod lightshow;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -89,12 +97,14 @@ pub mod frame;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
+pub mod cadence;
 mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
 mod indirect;
 pub mod list;
+pub mod live;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
@@ -109,6 +119,8 @@ pub mod reflex;
 pub mod streamline;
 pub mod regions;
 mod residency;
+/// TENSOR: on a full card, room for what every frame needs.
+mod room;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
@@ -119,12 +131,15 @@ mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+pub mod light;
+mod uprecord;
 mod memory;
 mod shadow;
 mod safecopy;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
+mod nvvisible;
 #[cfg(feature = "diagnostics")]
 mod skinstat;
 pub mod signature;
@@ -135,6 +150,8 @@ mod pickwatch;
 mod texlevels;
 mod texture;
 mod titleviews;
+mod twins;
+mod unmade;
 mod planes;
 mod stall;
 pub mod streamed;

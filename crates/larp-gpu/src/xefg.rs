@@ -176,6 +176,8 @@ static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 /// (e.g. 3x/4x on NVIDIA/AMD, where Intel caps `libxess_fg` to 2x), stores the
 /// capped multiplier (`> 0`) so the overlay and logs can explain why.
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
+static BENCH_GENERATED: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn bench_generated() -> u64 { BENCH_GENERATED.swap(0, Relaxed) }
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
@@ -639,6 +641,7 @@ pub(crate) fn after_present() {
         return;
     }
     if status.frames_presented > 1 {
+        BENCH_GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed);
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }

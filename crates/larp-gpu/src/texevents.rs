@@ -163,6 +163,36 @@ struct Footprints {
 }
 
 impl Shape {
+    /// Of a texture of one level.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<Shape> {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        };
+        let layout = Layout::new(&desc).expect("a layout");
+        let size = layout.size;
+        Arc::new(Shape {
+            layout,
+            base: 0,
+            held: 0,
+            levels: 1,
+            size: size as usize,
+            runs: vec![(0, size)],
+            len: size,
+            desc: [0; 14],
+            footprints: OnceLock::new(),
+        })
+    }
+
     /// The console layout of the full description.
     pub(crate) fn layout(&self) -> &larp_formats::texture::Layout {
         &self.layout
@@ -463,6 +493,9 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// TENSOR: the state the host makes it in: a mip handle's in the common state, in which the copy
+    /// queue writes it and leaves it (`Host::mips_send`); any other in the copy-destination state.
+    first: D3D12_RESOURCE_STATES,
     /// The heap of the layer's pools its texture was placed in
     /// (`crate::texheap::heap_of`), once made; 0: none of them (a heap of
     /// its own, or not made yet). (LarpCity PR #5691.)
@@ -677,9 +710,32 @@ impl Hosted {
             early: Early::new(),
             early_state: Default::default(),
             rest: SHADER_READ,
+            first: if kind == MIP_HANDLE { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_COPY_DEST },
             heap: AtomicU64::new(0),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         }
+    }
+
+    /// One that was never made, as if it lay in heap `heap`.
+    #[cfg(test)]
+    pub(crate) fn for_test(heap: u64) -> Arc<Hosted> {
+        let hosted = Hosted::described(Default::default(), [0; 14], MIP_HANDLE);
+        hosted.heap.store(heap, Relaxed);
+        Arc::new(hosted)
+    }
+
+    /// The host had no memory for it.
+    #[cfg(test)]
+    pub(crate) fn unmade_for_test(&self) {
+        assert!(self.made.set(None).is_ok());
+    }
+
+    /// As [`Hosted::for_test`], its first copy behind every list.
+    #[cfg(test)]
+    pub(crate) fn settled_for_test(heap: u64) -> Arc<Hosted> {
+        let hosted = Hosted::for_test(heap);
+        hosted.set_sent(1);
+        hosted
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -701,6 +757,27 @@ impl Hosted {
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
+    }
+
+    /// TENSOR: whether it is a loaded handle's ([`Hosted::for_loaded`]), wherever it was moved.
+    pub(crate) fn loaded(&self) -> bool {
+        self.rest != SHADER_READ
+    }
+
+    /// TENSOR: the state it is in between two drains: until the drain that shows it (or, for one that
+    /// is no mip handle's, its first) the one it was made in, from then on its resting state.
+    pub(crate) fn state(&self) -> D3D12_RESOURCE_STATES {
+        if self.ready() { self.rest } else { self.first }
+    }
+
+    /// TENSOR: whether the copy queue may write it: made in the common state, and in it still.
+    pub(crate) fn on_copy_queue(&self) -> bool {
+        self.state() == D3D12_RESOURCE_STATE_COMMON
+    }
+
+    /// TENSOR: bytes of it went up, and it is in the state it was made in still: no slot shows it.
+    pub(crate) fn uploaded(&self) {
+        self.early_drained();
     }
 
     /// The host's description of it.
@@ -737,6 +814,7 @@ impl Hosted {
             early: Early::new(),
             early_state: Default::default(),
             rest: self.rest,
+            first: D3D12_RESOURCE_STATE_COPY_DEST,
             heap: AtomicU64::new(heap),
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         })
@@ -828,7 +906,7 @@ impl Hosted {
 
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-        let (texture, bytes) = crate::resource::placed_host_texture(&self.title)?;
+        let (texture, bytes) = crate::resource::placed_host_texture(&self.title, self.first == D3D12_RESOURCE_STATE_COMMON)?;
         // SAFETY: a live resource. Its allocation size was already returned by the allocator.
         let made = unsafe { texture.GetDesc() };
         // What the footprints go by ([`footprints`]).

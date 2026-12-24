@@ -68,6 +68,10 @@ fn layout_holds(list: &HostList, resource: usize, ok: &[D3D12_BARRIER_LAYOUT]) -
     }
 }
 
+fn water_test(layer: u32, enabled: bool, miss_only: bool, rays_found: bool) -> bool {
+    layer == 2 && enabled && miss_only && !rays_found
+}
+
 impl State {
     /// Which surfaces a dispatch of the reflections' miss program is of: its first root
     /// constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if
@@ -89,14 +93,27 @@ impl State {
     /// [`crate::rt::rays_found`]). Then nearly every ray the screen-space march does not
     /// resolve reaches it, and it gives each the sky's light: on floors seen at a grazing
     /// angle, a white grain the title's denoiser cannot smooth, and tunnels lit as if open to
-    /// the sky. Left out, those rays keep what the screen-space passes found. Water's are kept.
+    /// the sky. Left out, those rays keep what the screen-space passes found. Water's are kept unless testing the miss-only path.
     /// With ray tracing on, a ray that reaches it missed for real: it runs.
     pub(super) fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         let Some(Role::Miss) = p.stages.first().and_then(|s| s.shader.lighting.ambient) else {
             return false;
         };
-        self.miss_layer(p) == crate::ambient::MISS_OPAQUE
+        let layer = self.miss_layer(p);
+        if layer == 2 {
+            static TEST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                std::env::var("TENSOR_WATER_TEST").is_ok_and(|v| v == "1")
+            });
+            let skip = water_test(layer, *TEST, larp_shader::soft_rt_miss(), crate::rt::rays_found());
+            if skip {
+                once!("TENSOR_WATER layer=2 sky_miss=skipped");
+            } else {
+                once!("TENSOR_WATER layer=2 sky_miss=kept");
+            }
+            return skip;
+        }
+        layer == crate::ambient::MISS_OPAQUE
             && miss_left_out(
                 *KEEP.get_or_init(|| std::env::var_os("LARP_RAYMISS_KEEP").map(|v| v != "0")),
                 crate::rt::rays_found(),
@@ -132,8 +149,10 @@ impl State {
             _ => 0,
         };
         // The alpha layer too unless `LARP_AMBIENT_SPECULAR_ALPHA=0`.
-        let alpha_too = !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
-        if role == Role::Miss && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA)) {
+        static ALPHA_TOO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0")
+        });
+        if role == Role::Miss && !(layer == crate::ambient::MISS_OPAQUE || (*ALPHA_TOO && layer == crate::ambient::MISS_ALPHA)) {
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }

@@ -529,8 +529,11 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
-#define PX 160
-#define PY 90
+// The points' grid: 160 x 90, or 80 x 46 for a picture of 480 rows or fewer (`coarse`), a point for each
+// 8 x 8 texels of 640 x 368, as 1280 x 720 has. The gather notes its own beside the readiness, and what
+// reads the points asks there (`grid`).
+static uint PX = 160;
+static uint PY = 90;
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -547,10 +550,19 @@ Texture2D<float> depth : register(t0);
 #define SHARES (2 * CELLS + 1)
 // Then the light of what was far away when something was: the outdoors' as last seen.
 #define OUTDOORS (SHARES + 25 * CELLS)
+// Then, for the gather, two float4 a block of 4 x 4 cells and two a block of 2 x 2: the middle of their
+// weights and the weights' sum; their light times weight, and how far from the middle a cell is, squared.
+#define BLOCKS (CELLS / 16)
+#define BLOCK_AT (OUTDOORS + 1)
+#define SMALL_AT (BLOCK_AT + 3 * BLOCKS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
-#define POINTS_READY (PX * PY * 3)
+#define POINTS_READY (160 * 90 * 3)
+void grid() {
+    float4 made = points[POINTS_READY];
+    if (made.x > 0.0) { PX = uint(made.y); PY = uint(made.z); }
+}
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // `LARP_AMBIENT_HOLD` (#305): the slow mean's share of a point's light (0:
 // the old 0.2), and the mean falls four times slower than it rises, so a lamp
@@ -576,38 +588,73 @@ void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
-    for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
-        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
-        float3 c = max(radiance[p], 0.0);
-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
-        // Subtractive feedback removal (`LARP_AMBIENT_ONCE=subtract`): take
-        // off the stand-in's own added indirect light scaled by fixed `-once`
-        // before clamping bright samples (exact at albedo == -once; darker
-        // surfaces lose some direct light/emission, paler ones keep partial
-        // feedback).
-        if (once < 0.0 && share.w > 0.0) c = max(c - (-once) * share.rgb, 0.0);
-        // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
-        // Not the stand-in's own light, reflected (`once=1`).
-        sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+    for (uint y = 0; y < 5; y++) {
+        // Five places are read at once and added in the order they had.
+        float3 c5[5];
+        float4 share5[5];
+        [unroll] for (uint r = 0; r < 5; r++) {
+            uint2 p = uint2((float2(at.xy) + (float2(r, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+            c5[r] = radiance[p];
+            share5[r] = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + r];
+        }
+        [unroll] for (uint x = 0; x < 5; x++) {
+            float3 c = max(c5[x], 0.0);
+            c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+            float4 share = share5[x];
+            // Subtractive feedback removal (`LARP_AMBIENT_ONCE=subtract`): take
+            // off the stand-in's own added indirect light scaled by fixed `-once`
+            // before clamping bright samples (exact at albedo == -once; darker
+            // surfaces lose some direct light/emission, paler ones keep partial
+            // feedback).
+            if (once < 0.0 && share.w > 0.0) c = max(c - (-once) * share.rgb, 0.0);
+            // Lamps and glints count, but not for everything.
+            c /= max(1.0, dot(c, LUMA) / 20.0);
+            // Not the stand-in's own light, reflected (`once=1`).
+            sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+        }
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+// All cells' light, and which of them are far away (three words a lane, a bit for each of its cells). 32 lanes read
+// them together and one adds them in the order they had, so the sums keep their bits: reading them itself, 32 at a
+// time, that lane mostly waited. fxc compiles this at every start of the game, on the list thread that first wants the
+// passes: `[fastopt]` keeps it from going through the loops itself first, and the lane in the second one's place (it
+// is 0 there) from following every element of the shared array; 1 s and not 5, the same bits and time on the card.
+groupshared float3 sent_all[CELLS];
+groupshared uint far_all[32 * 3];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+[numthreads(32, 1, 1)]
+void mean(uint lane : SV_GroupIndex) {
+    uint3 mine = 0;
+    [fastopt] for (uint row = 0; row < CELLS / 32; row += 8) {
+        [unroll] for (uint r = 0; r < 8; r++) {
+            uint i = (row + r) * 32 + lane;
+            float3 c = cells[i].rgb;
+            sent_all[i] = c;
+            bool far = cells[CELLS + 1 + i].z > 40.0 && any(c > 0.0);
+            uint bit = far ? 1u << ((row + r) & 31) : 0;
+            mine |= (row + r) >> 5 == uint3(0, 1, 2) ? bit.xxx : uint3(0, 0, 0);
+        }
+    }
+    far_all[lane * 3] = mine.x; far_all[lane * 3 + 1] = mine.y; far_all[lane * 3 + 2] = mine.z;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0) return;
+    float3 sum = 0, distant = 0;
+    uint n = 0;
+    [fastopt] for (uint k = 0; k < CELLS / 32; k++) {
+        uint first = k * 32 + lane, word = k >> 5;
+        [unroll] for (uint j = 0; j < 32; j++) {
+            float3 c = sent_all[first + j];
+            uint far = (far_all[word + j * 3] >> (k & 31)) & 1;
+            sum += c;
+            distant += far ? c : 0.0;
+            n += far;
+        }
+    }
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
-    float3 distant = 0;
-    uint n = 0;
-    for (uint k = 0; k < CELLS; k++) {
-        if (cells[CELLS + 1 + k].z > 40.0 && any(cells[k].rgb > 0.0)) { distant += cells[k].rgb; n++; }
-    }
     // Facing a wall there is none: what was seen last stays.
     if (n >= CELLS / 50) {
         float4 before = cells[OUTDOORS];
@@ -626,12 +673,66 @@ void place(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+// The same with the tree of the cells for the gather over it (`LARP_AMBIENT_TREE`): what a block of 4 x 4
+// cells and each of 2 x 2 gives a point far enough away to take it whole.
+#ifdef PLACE_TREE
+groupshared float4 placed[32];
+groupshared float3 sent[32];
+void block(uint to, uint lane, uint side) {
+    float w = 0;
+    float3 where = 0, light = 0;
+    uint i;
+    for (i = 0; i < side * side; i++) {
+        uint k = lane + i % side + (i / side) * 8;
+        w += placed[k].w; where += placed[k].w * placed[k].xyz; light += placed[k].w * sent[k];
+    }
+    where /= max(w, 1e-20);
+    // The light's own middle: a lamp at the edge of a dark block sends from where it stands, not from the
+    // middle of the weights (up to 14 % off at night, with an edge around each lamp).
+    float3 middle = 0;
+    float lit = 0;
+    for (i = 0; i < side * side; i++) {
+        uint k = lane + i % side + (i / side) * 8;
+        float s = placed[k].w * dot(sent[k], float3(1, 1, 1));
+        lit += s; middle += s * placed[k].xyz;
+    }
+    middle = lit > 1e-20 ? middle / lit : where;
+    float reach = 0;
+    for (i = 0; i < side * side; i++) {
+        uint k = lane + i % side + (i / side) * 8;
+        float3 away = placed[k].xyz - where, from = placed[k].xyz - middle;
+        reach = max(reach, max(dot(away, away), dot(from, from)));
+    }
+    cells[to] = float4(where, w);
+    cells[to + 1] = float4(light, reach);
+    cells[to + 2] = float4(middle, 0);
+}
+[RootSignature(RS)]
+[numthreads(8, 4, 1)]
+void place_tree(uint3 at : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    float2 size = float2(width, height);
+    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
+    float4 c = float4(p, p.z * p.z);
+    cells[CELLS + 1 + at.y * CX + at.x] = c;
+    placed[lane] = c;
+    sent[lane] = cells[at.y * CX + at.x].rgb;
+    GroupMemoryBarrierWithGroupSync();
+    uint2 in_group = uint2(lane & 7, lane >> 3);
+    uint big = group.y * (CX / 4) + group.x * 2 + (in_group.x >> 2);
+    if (all((in_group & uint2(3, 3)) == 0)) block(BLOCK_AT + big * 3, lane, 4);
+    // The four small blocks of a block lie together.
+    if (all((in_group & uint2(1, 1)) == 0)) block(SMALL_AT + (big * 4 + (in_group.y & 2) + ((in_group.x >> 1) & 1)) * 3, lane, 2);
+}
+#endif
+
 #ifdef GATHER
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
+// 16 x 2 points: a whole wave of 32 lanes; with 8 x 2 half of each stood empty through the loop.
+[numthreads(16, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
     // The CPU can record a keep ahead of a gather that executes first.
     if (cells[CELLS].a == 0.0) return;
+    if (chroma_scrub & 2) { PX = 80; PY = 46; }
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -659,7 +760,68 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
     // The UAV barrier after this dispatch makes the points and flag visible together.
-    if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
+    if (at0 == 0) points[POINTS_READY] = float4(1, PX, PY, 0);
+}
+#endif
+
+// The gather over the tree: a block whose cells lie within a seventh of its distance counts as one cell,
+// else its four small blocks, else the cells. Its weights count from their middle and its light from the
+// light's own: with both from one middle a few bright lamps at night came out up to 16 % off. The light
+// differs from the gather's over all cells by at most 0.7 % in such a scene and by 0.2 % at the settings a
+// run has by day, and it takes 0.35 ms and not 0.8.
+#ifdef GATHER_TREE
+#define ADD(W, WL, D, DD) { float q = rcp(DD + r2); float3 dir = D * (q * rsqrt(DD + 0.25 * r2)); whole += W * q; toward += W * dir; light += WL * q; red += WL.r * dir; green += WL.g * dir; blue += WL.b * dir; }
+// The weights from their middle, the light from its own.
+#define FAR(W, WL, D, DD, E) { float q = rcp(DD + r2); float3 dir = D * (q * rsqrt(DD + 0.25 * r2)); whole += W * q; toward += W * dir; float ee = dot(E, E); q = rcp(ee + r2); dir = E * (q * rsqrt(ee + 0.25 * r2)); light += WL * q; red += WL.r * dir; green += WL.g * dir; blue += WL.b * dir; }
+[RootSignature(RS)]
+[numthreads(16, 2, 1)]
+void gather_tree(uint3 at : SV_DispatchThreadID) {
+    // The CPU can record a keep ahead of a gather that executes first.
+    if (cells[CELLS].a == 0.0) return;
+    if (chroma_scrub & 2) { PX = 80; PY = 46; }
+    float2 size = float2(width, height);
+    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    // `[fastopt]`: the same code from fxc, in 0.2 s and not 2.2 at every start (as in `mean`).
+    [fastopt] for (uint b = 0; b < BLOCKS; b++) {
+        float4 c = cells[BLOCK_AT + 3 * b], l = cells[BLOCK_AT + 3 * b + 1];
+        float3 e = cells[BLOCK_AT + 3 * b + 2].xyz - p;
+        float3 d = c.xyz - p;
+        float dd = dot(d, d);
+        [branch] if (l.a <= 0.02 * (dd + r2)) {
+            FAR(c.w, l.rgb, d, dd, e)
+        } else {
+            for (uint m = 0; m < 4; m++) {
+                c = cells[SMALL_AT + 3 * (b * 4 + m)]; l = cells[SMALL_AT + 3 * (b * 4 + m) + 1];
+                e = cells[SMALL_AT + 3 * (b * 4 + m) + 2].xyz - p;
+                d = c.xyz - p;
+                dd = dot(d, d);
+                [branch] if (l.a <= 0.02 * (dd + r2)) {
+                    FAR(c.w, l.rgb, d, dd, e)
+                } else {
+                    uint first = ((b / (CX / 4)) * 4 + (m & 2)) * CX + (b % (CX / 4)) * 4 + (m & 1) * 2;
+                    for (uint i = 0; i < 4; i++) {
+                        uint k = first + (i >> 1) * CX + (i & 1);
+                        c = cells[CELLS + 1 + k]; l = float4(cells[k].rgb * c.w, 0);
+                        d = c.xyz - p;
+                        dd = dot(d, d);
+                        ADD(c.w, l.rgb, d, dd)
+                    }
+                }
+            }
+        }
+    }
+    whole = max(whole, 1e-6);
+    light /= whole;
+    toward /= whole;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red / whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    // The UAV barrier after this dispatch makes the points and flag visible together.
+    if (at0 == 0) points[POINTS_READY] = float4(1, PX, PY, 0);
 }
 #endif
 
@@ -680,6 +842,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h || at.z >= d) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
+    grid();
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = room.rgb;
@@ -713,6 +876,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
+    grid();
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
@@ -773,6 +937,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
     float3 found = room.rgb;
+    grid();
     if (points[POINTS_READY].x > 0.0) {
         uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
         uint at0 = (q.y * PX + q.x) * 3;
@@ -841,6 +1006,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     // Preserve the title's light until a keep and gather have executed.
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
+    grid();
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
@@ -876,7 +1042,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
+    if (chroma_scrub & 1) {
         // Opt-in chromatic probe-garbage scrub (`LARP_AMBIENT_CHROMA_SCRUB=1`):
         // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
         // spikes left by unbuilt/stale screen probes on thin foliage edges.
@@ -925,7 +1091,9 @@ const LOWEST: usize = 15;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + TREE) * 16;
+/// The tree's elements behind them (`BLOCK_AT`, `SMALL_AT` in [`SOURCE`]): three a block of 4 x 4 cells and three a block of 2 x 2.
+const TREE: u64 = 3 * (CELLS / 16) + 3 * (CELLS / 4);
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -947,12 +1115,26 @@ fn air_room_asked() -> bool {
     switch_on("LARP_AMBIENT_AIR_ROOM")
 }
 
+/// TENSOR: whether the points of a picture of `rows` rows are gathered on the coarser grid (`PX`, `PY` in
+/// [`SOURCE`]): each point goes over all the cells, and on 640 x 368 the grid made for 1080p had one for
+/// every 4 x 4 texels, 1.5 ms of a GTX 1650's frame. `LARP_AMBIENT_GRID=fine`: never.
+fn coarse(rows: u32) -> bool {
+    static FINE: OnceLock<bool> = OnceLock::new();
+    rows <= 480 && !*FINE.get_or_init(|| std::env::var("LARP_AMBIENT_GRID").is_ok_and(|v| v.trim() == "fine"))
+}
+
+/// TENSOR: whether the points are gathered over the tree of the cells (`gather_tree` in [`SOURCE`]) and not
+/// over each of them. `LARP_AMBIENT_TREE=0`: over each, the light to the last bit as before.
+static OVER_TREE: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_TREE", true);
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    /// `place` and `gather` with the tree.
+    tree: [ID3D12PipelineState; 2],
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -987,6 +1169,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let tree = [pipeline("PLACE_TREE", s!("place_tree"))?, pipeline("GATHER_TREE", s!("gather_tree"))?];
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -1000,6 +1183,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        tree,
         raise,
         air,
         reflect,
@@ -1480,7 +1664,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[SKY_SHARE] = sky_share.to_bits();
     words[LOWEST] = lowest.to_bits();
     words[11] = once_word(once()).to_bits();
-    words[12] = u32::from(chroma_scrub());
+    let coarse = coarse(views.depth_size[1]);
+    words[12] = u32::from(chroma_scrub()) | u32::from(coarse) << 1;
+    let [across, down] = if coarse { [80 / 16, 46 / 2] } else { [160 / 16, 90 / 2] };
+    let [place, gather] = if OVER_TREE.on() { pass.tree.each_ref() } else { [&pass.place, &pass.gather] };
     words[LEAST] = least.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -1509,16 +1696,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(place, 8, 9, 1);
+                    run(gather, across, down, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run(place, 8, 9, 1);
+                run(gather, across, down, 1);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -1540,6 +1727,8 @@ mod tests {
             ("KEEP", s!("mean")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
+            ("PLACE_TREE", s!("place_tree")),
+            ("GATHER_TREE", s!("gather_tree")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
             ("AIR\n#define AIR_ROOM", s!("clear_air")),

@@ -38,7 +38,20 @@ fn pace_of(processors: usize) -> (u64, usize) {
 
 fn pace() -> (u64, usize) {
     static P: OnceLock<(u64, usize)> = OnceLock::new();
-    *P.get_or_init(|| pace_of(std::thread::available_parallelism().map_or(1, |n| n.get())))
+    *P.get_or_init(|| {
+        let (ms, threads) = pace_of(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        // TENSOR: where no shader reads the grid itself, it only says how open the sky is over
+        // the camera (`LARP_RT_PROXY_MS`): a third as often is soon enough there.
+        let rarely = if threads == PACE_SMALL.1 && !voxels_on() { ms * 3 } else { ms };
+        let asked = std::env::var("LARP_RT_PROXY_MS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        (asked.unwrap_or(rarely).clamp(50, 10_000), threads)
+    })
+}
+
+/// TENSOR: the part of a new look at the sky that counts, for grids `ms` apart: a quarter at
+/// [`PACE_SMALL`]'s pace, and as much a second at any other.
+fn settles(ms: u64) -> f32 {
+    1.0 - 0.75f32.powf(ms as f32 / PACE_SMALL.0 as f32)
 }
 
 pub(crate) fn top_every_ms() -> u64 {
@@ -443,7 +456,7 @@ fn worker(rx: Receiver<Msg>) {
             fill(&mut grid, origin, &instances, &bottoms)
         };
         let (open, was) = (open_above(&grid, origin, at), f32::from_bits(SKY_OPEN.load(Relaxed)));
-        SKY_OPEN.store(if was.is_finite() { was + 0.25 * (open - was) } else { open }.to_bits(), Relaxed);
+        SKY_OPEN.store(if was.is_finite() { was + settles(top_every_ms()) * (open - was) } else { open }.to_bits(), Relaxed);
         let occupied: u64 = grid.iter().map(|w| u64::from(w.count_ones())).sum();
         C[C_FILLS].fetch_add(1, Relaxed);
         C[C_FILL_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -1324,6 +1337,7 @@ mod tests {
     #[test]
     fn small_processors_place_fewer_grids() {
         assert_eq!((pace_of(8), pace_of(12), pace_of(16)), (PACE_SMALL, PACE_SMALL, PACE));
+        assert!((settles(500) - 0.25).abs() < 1e-6 && (settles(1500) - 0.578).abs() < 1e-3);
     }
 
     #[test]

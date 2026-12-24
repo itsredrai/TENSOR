@@ -8,8 +8,10 @@
 //! caller retires once its copy is on a queue.
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
-//! objects' uploads, `crate::shadow`; the fed heap, `crate::heapfeed`): the
-//! arenas are written only under it.
+//! objects' uploads, `crate::shadow`; the fed heap, `crate::heapfeed`):
+//! pieces are cut and marked taken only under it. A piece's bytes are written
+//! by one thread, under the lock or with it let go: no two pieces share a
+//! byte, and the same bytes are cut again only as said above.
 //!
 //! The lock protects the arenas; the host's call that makes upload memory is
 //! made with no lock held, since the submitting thread waits for the users'
@@ -20,9 +22,12 @@
 //! made ([`Staging::cut_with`]). Arenas are only ever added: one made by a
 //! thread that another thread's arena overtook meanwhile is a spare.
 //!
-//! What the users keep for it: a piece's bytes are read and its copy queued
-//! in one section of the user's lock, the cut included, so that a later
-//! copy holds later bytes whichever threads make them.
+//! What the users keep for it: of several copies to one place the last holds
+//! the last bytes, whichever threads make them. A piece's bytes are read and
+//! its copy queued in one section of the user's lock, the cut included; or,
+//! with the lock let go for the read, in the turn of the copy they go to
+//! (`crate::shadow::in_turn`), or once the copy has its number and before the
+//! submission goes on (`crate::heapfeed::writers_done`).
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -89,9 +94,10 @@ pub(crate) struct Staging<B = ID3D12Resource> {
     made: fn(bool, u64),
 }
 
-// SAFETY: the arenas' mappings are written only by the holder of the
-// `Staging` (each user keeps it behind its own lock); D3D12 objects are
-// free-threaded.
+// SAFETY: a `Staging` itself reads and writes nothing in its arenas' mappings.
+// It gives out pieces of them, no two of which share a byte, and the same bytes
+// again only once nothing waits in the arena and the submissions that took its
+// pieces have finished. D3D12 objects are free-threaded.
 unsafe impl<B: Send> Send for Staging<B> {}
 
 impl<B> Staging<B> {
