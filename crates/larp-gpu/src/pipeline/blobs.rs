@@ -36,6 +36,9 @@
 //!   entry replaced.
 //!   Under vkd3d-proton each such host has a folder of its own
 //!   ([`vkd3d_host`]), so only a blob it finds damaged is refused there.
+//!   TENSOR: which adapter and driver the entries are from is said beside
+//!   them ([`DRIVER`]), as a pipeline made for its entry alone goes by the
+//!   entry's presence ([`another_drivers`]).
 //! - Under vkd3d-proton a pipeline made without a library has a
 //!   `VkPipelineCache` of its own, and its blob holds that cache's data and
 //!   the pipeline's SPIR-V, while vkd3d-proton keeps no cache of its own
@@ -54,6 +57,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
@@ -147,6 +151,78 @@ fn vkd3d_host() -> Option<&'static str> {
         Some(host)
     })
     .as_deref()
+}
+
+/// TENSOR: the file beside the entries with the adapter and the driver they are from (`Host::driver`).
+const DRIVER: &str = "driver.txt";
+
+/// TENSOR: what it says once a run with another driver has begun to put its own in their place.
+const SEVERAL: &str = "several";
+
+/// TENSOR: whether entries said to be from `then` are not from `now`. Where nothing is said they are taken as `now`'s:
+/// a store from before this was said is not compiled again for the want of it.
+fn from_another(then: Option<&str>, now: &str) -> bool {
+    then.is_some_and(|then| then.trim() != now)
+}
+
+/// TENSOR: [`from_another`] for the entries in `dir`. Where nothing is said, says that they are from `now`. Another
+/// driver's are replaced one by one, each when its pipeline is made: from then on they are of [`SEVERAL`], also for the
+/// first driver, should it come back. (A line cut short counts as another driver's, which costs a warm-up's time and
+/// nothing else.)
+fn entries_from_another(dir: &Path, now: &str) -> bool {
+    let then = std::fs::read_to_string(dir.join(DRIVER));
+    if then.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        say_driver(dir, now);
+    }
+    let another = from_another(then.as_deref().ok(), now);
+    if another && then.is_ok_and(|then| then != SEVERAL) {
+        say_driver(dir, SEVERAL);
+    }
+    another
+}
+
+fn say_driver(dir: &Path, now: &str) {
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(DRIVER), now)) {
+        tracing::warn!(error = %e, "pipeline blobs: the driver they are from is not written down");
+    }
+}
+
+/// TENSOR: whether there are entries from another adapter or driver than this run's, which refuses those: as is said
+/// beside them ([`entries_from_another`], asked once in a run), or as one was refused ([`one_is_anothers`]).
+pub(crate) fn another_drivers() -> bool {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let Some(dir) = entries() else { return };
+        let Some(now) = crate::host::host().and_then(crate::host::Host::driver) else { return };
+        if entries_from_another(dir, &now) {
+            ANOTHERS.store(true, Relaxed);
+            tracing::info!(now, "pipeline blobs: from another adapter or driver, compiled again as they are made");
+        }
+    });
+    ANOTHERS.load(Relaxed)
+}
+
+/// TENSOR: [`another_drivers`].
+static ANOTHERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// TENSOR: the host refused an entry as another adapter's or driver's, whatever is said beside them.
+fn one_is_anothers() {
+    if !another_drivers()
+        && !ANOTHERS.swap(true, Relaxed)
+        && let Some(dir) = entries()
+    {
+        say_driver(dir, SEVERAL);
+    }
+}
+
+/// TENSOR: every entry has been given to this run's driver, and those it refused are replaced
+/// (`super::make::make_listed`).
+pub(crate) fn all_from_this_driver() {
+    if let Some(dir) = entries()
+        && let Some(now) = crate::host::host().and_then(crate::host::Host::driver)
+    {
+        say_driver(dir, &now);
+    }
 }
 
 /// Appends the title's creations the list on disk lacks
@@ -443,6 +519,14 @@ thread_local! {
     /// The last graphics or mesh pipeline name for the warm manifest
     /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// TENSOR: with what the host refused the last pipeline asked for on this
+    /// thread, without a blob too ([`take_refused`]).
+    static REFUSED_LAST: std::cell::Cell<Option<windows::core::HRESULT>> = const { std::cell::Cell::new(None) };
+}
+
+/// TENSOR: with what the host refused the last pipeline this thread asked for, if it did; said once.
+pub(crate) fn take_refused() -> Option<windows::core::HRESULT> {
+    REFUSED_LAST.take()
 }
 
 /// Takes the graphics or mesh pipeline name recorded for the warm manifest
@@ -613,6 +697,46 @@ static COUNTS: Counts = Counts {
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
 
+/// TENSOR: files that could not be written, the entries and the translations (`super::translate`): for want of room on
+/// the disk, and for another reason.
+static NOT_WRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// TENSOR: whether the system's error `code` says that the disk has no room (or the account none left on it).
+fn no_room_on_disk(code: Option<i32>) -> bool {
+    use std::io::{Error, ErrorKind};
+    code.is_some_and(|code| {
+        matches!(Error::from_raw_os_error(code).kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
+    })
+}
+
+/// TENSOR: counts a file that could not be written, by the system's error, if it was one.
+pub(crate) fn not_written(code: Option<i32>) {
+    NOT_WRITTEN[usize::from(!no_room_on_disk(code))].fetch_add(1, Relaxed);
+}
+
+/// TENSOR: [`NOT_WRITTEN`] since the start.
+pub(crate) fn files_not_written() -> [u64; 2] {
+    [NOT_WRITTEN[0].load(Relaxed), NOT_WRITTEN[1].load(Relaxed)]
+}
+
+/// TENSOR: the bytes free on the disk the entries are on, if they are known.
+pub(crate) fn room_on_disk() -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = DIR.get()?.ancestors().find(|dir| dir.is_dir())?.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: a path that ends in a zero, and room for one number.
+    let known = unsafe {
+        let rest = std::ptr::null_mut();
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, rest, rest)
+    };
+    (known != 0).then_some(free)
+}
+
+/// TENSOR: the pipelines made that the host gave no blob for.
+pub(crate) fn without_blob() -> u64 {
+    COUNTS.blob_failed.load(Relaxed)
+}
+
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
@@ -633,6 +757,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    REFUSED_LAST.set(None);
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
@@ -661,6 +786,9 @@ pub(crate) fn pipeline(
                 }
                 Err(e) => {
                     invalidate_indexed(name);
+                    if [D3D12_ERROR_DRIVER_VERSION_MISMATCH, D3D12_ERROR_ADAPTER_NOT_FOUND].contains(&e.code()) {
+                        one_is_anothers();
+                    }
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -695,7 +823,9 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        // TENSOR: one made for its blob alone can wait for memory that is short for a while.
+        let most = if super::make::for_blobs() { crate::host::MEMORY_WAIT } else { Duration::ZERO };
+        crate::host::asked_again("pipeline", most, || create(None)).inspect_err(|e| REFUSED_LAST.set(Some(e.code())))?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
@@ -719,6 +849,13 @@ pub(crate) fn pipeline(
     });
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
+    // TENSOR: an entry the host refuses is not left to be taken for a good one.
+    if replace
+        && blob.as_ref().map_or(true, |blob| blob.is_empty())
+        && let Some(dir) = entries()
+    {
+        let _ = std::fs::remove_file(path_of(dir, name));
+    }
     match blob {
         Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
         Ok(_) => {
@@ -917,6 +1054,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
                  (the first; the counts line has them all)"
             );
         }
+        not_written(None);
         return;
     }
     COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
@@ -1065,6 +1203,7 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
+            not_written(e.raw_os_error());
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
@@ -1107,6 +1246,11 @@ pub(crate) fn end() {
         .unwrap_or_else(|e| e.into_inner()),
     );
     say("the end");
+}
+
+/// TENSOR: the entries handed to the writers that are not on disk yet.
+pub(crate) fn unwritten() -> u64 {
+    COUNTS.queue.load(Acquire)
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -1177,6 +1321,67 @@ mod tests {
             assert!(!skipped && !passed);
             assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
         }
+    }
+
+    #[test]
+    fn entries_of_another_driver_are_told_by_the_line_beside_them() -> std::io::Result<()> {
+        assert!(!from_another(None, "a 1"), "a store from before the line");
+        assert!(!from_another(Some("a 1\r\n"), "a 1"));
+        assert!(from_another(Some("a 1"), "a 2") && from_another(Some("a 1"), "b 1"));
+        assert!(from_another(Some(""), "a 1") && from_another(Some("a"), "a 1"), "cut short");
+
+        let root = std::env::temp_dir().join(format!("larp-blob-driver-{}", std::process::id()));
+        let said = || std::fs::read_to_string(root.join(DRIVER));
+        // The first run says it, the folder not there yet, and the runs after it find it.
+        assert!(!entries_from_another(&root, "a 1"));
+        assert_eq!(said()?, "a 1");
+        assert!(!entries_from_another(&root, "a 1"));
+        // Of a new driver every run finds another, until all have been through it, and so does the first one, come back.
+        for now in ["a 2", "a 2", "a 1"] {
+            assert!(entries_from_another(&root, now));
+            assert_eq!(said()?, SEVERAL);
+        }
+        say_driver(&root, "a 2");
+        assert!(!entries_from_another(&root, "a 2"));
+        assert!(entries_from_another(&root, "a 1"));
+        std::fs::remove_file(root.join(DRIVER))?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn the_card_says_which_driver_it_has() {
+        let said = crate::host::host().and_then(crate::host::Host::driver).expect("a D3D12 device");
+        println!("{said}");
+        assert!(!said.ends_with(" 0.0.0.0"), "the driver gives no version: {said}");
+    }
+
+    #[test]
+    fn a_full_disk_is_told_from_other_errors() {
+        // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED.
+        for code in [39, 112, 1295] {
+            assert!(no_room_on_disk(Some(code)), "{code}");
+        }
+        // ERROR_PATH_NOT_FOUND, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, and no error of the system's.
+        for code in [Some(3), Some(5), Some(32), None] {
+            assert!(!no_room_on_disk(code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_said_once_and_only_of_the_last_pipeline() {
+        let why = windows::Win32::Foundation::E_INVALIDARG;
+        let refused = || Err::<ID3D12PipelineState, _>(why.into());
+        assert_eq!(take_refused(), None);
+        assert!(pipeline("no such entry", "compute", |_| refused()).is_err());
+        assert_eq!([take_refused(), take_refused()], [Some(why), None]);
+        // Passed over for its entry: not asked for, so not refused.
+        let name = "ff000000000000000000000000000001";
+        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_owned(), Arc::from([1u8]));
+        assert!(pipeline("no such entry", "graphics", |_| refused()).is_err());
+        let (made, passed) = unless_on_disk(true, || pipeline(name, "graphics", |_| refused()));
+        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        assert!(made.is_err() && passed && take_refused().is_none());
     }
 
     #[test]

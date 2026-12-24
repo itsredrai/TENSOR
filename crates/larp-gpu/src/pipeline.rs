@@ -683,11 +683,22 @@ fn translate(
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
     let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+        crate::shader_cache::host_shader_quad_masked(container)
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader(container)
     };
+    let host = host.inspect_err(|e| {
+        if let Some(code) = os_error(e) {
+            blobs::not_written(Some(code));
+        }
+    })?;
     Ok(native_half(host, programs))
+}
+
+/// TENSOR: the system's code in the text of an error: the store of translations gives one where a translation was
+/// made and its file could not be written, and none where the program does not translate.
+fn os_error(text: &str) -> Option<i32> {
+    text.rsplit_once("(os error ")?.1.split_once(')')?.0.parse().ok()
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -1313,8 +1324,9 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+mod steps;
 
-pub(crate) use make::bulk_building;
+pub(crate) use make::{bulk_building, for_blobs};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1370,6 +1382,15 @@ pub(crate) fn startup_active() -> bool {
 }
 
 #[test]
+fn a_file_that_was_not_written_is_told_from_a_program_that_does_not_translate() {
+    // The words are the system's, in its own language; the code behind them is not.
+    assert_eq!(os_error("There is not enough space on the disk. (os error 112)"), Some(112));
+    assert_eq!(os_error("creating C:\\cache: Недостаточно места на диске. (os error 112)"), Some(112));
+    assert_eq!(os_error("converter shader v3: an instruction the emitter has not: 0x5f (x)"), None);
+    assert_eq!(os_error("(os error )"), None);
+}
+
+#[test]
 fn only_a_working_render_phase_barrier_allows_input_during_startup() {
     assert!(gate_menu_input(true, false));
     assert!(!gate_menu_input(true, true));
@@ -1382,6 +1403,31 @@ fn only_a_working_render_phase_barrier_allows_input_during_startup() {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// TENSOR: whether this PC has shaders of the title for [`make_listed`].
+pub fn has_shaders() -> bool {
+    created::there()
+}
+
+/// TENSOR: the shaders of the list that comes with the engine this PC has not, by the first 16 digits of their containers'
+/// BLAKE3 (`created::lacking`), and the keeping of those of them that were found.
+pub fn lacking_shaders() -> std::collections::HashSet<String> {
+    created::lacking()
+}
+pub fn keep_shaders(found: &[Vec<u8>]) -> std::io::Result<()> {
+    created::keep(found)
+}
+
+/// TENSOR: makes every pipeline of that list, and of this PC's, without the title (`make::make_listed`).
+pub fn make_listed(said: impl FnMut(u64, u64)) -> Prepared {
+    make::make_listed(said)
+}
+pub use make::Prepared;
+
+/// TENSOR: whether there is a D3D12 device to make them with (`host::host`).
+pub fn has_host() -> bool {
+    crate::host::host().is_some()
 }
 
 /// How many of `max` threads compiling host pipelines may compile at once

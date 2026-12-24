@@ -1773,13 +1773,13 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 /// The longest the host device's set-up waits for memory the system refused.
-const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `make`, asked again for up to `most` while it is refused for lack of
 /// memory. Such a refusal of a command queue at the start was seen to pass:
 /// the next start, 18 s later on the same machine, had every queue, where a
 /// run with no host device stops at the first texture the CPU reads.
-fn asked_again<T>(
+pub(crate) fn asked_again<T>(
     what: &str,
     most: std::time::Duration,
     mut make: impl FnMut() -> windows::core::Result<T>,
@@ -15884,6 +15884,7 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        crate::uprecord::presented(self, &laid);
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
@@ -16387,6 +16388,20 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// TENSOR: the host adapter and its driver in one line: a compiled pipeline is of no use to another
+    /// (`crate::pipeline::blobs`).
+    pub(crate) fn driver(&self) -> Option<String> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain queries.
+        let (card, version) =
+            unsafe { (adapter.GetDesc1().ok()?, adapter.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0)) };
+        let [a, b, c, d] = [48, 32, 16, 0].map(|by| (version >> by) & 0xffff);
+        Some(format!(
+            "{:04x}:{:04x}:{:08x}:{:02x} {a}.{b}.{c}.{d}",
+            card.VendorId, card.DeviceId, card.SubSysId, card.Revision
+        ))
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -17608,7 +17623,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("larp"),
+            w!("T E N S O R"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

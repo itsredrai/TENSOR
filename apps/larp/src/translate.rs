@@ -962,6 +962,127 @@ fn remaining_containers(
     }
 }
 
+/// TENSOR: the player's settings, as a run reads them: the screen effects they leave out change the programs those are
+/// in. No file is written where there is none.
+fn read_settings(paths: &[PathBuf], data: &Path) {
+    let manifest = paths.iter().find_map(|path| std::fs::read_to_string(path.join("MicrosoftGame.config")).ok());
+    let Some(manifest) = manifest else { return };
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let storage = data.join(format!("{:08X}/storage", title.id));
+    let file = larp_hle::runtime::Title { storage, ..title }.settings_file();
+    if file.is_file() {
+        larp_hle::settings::load(file);
+    }
+}
+
+/// TENSOR: what the title creates is known from the list that comes with the engine. Where it has not run yet, or not to
+/// the end of its start, the shaders this PC lacks are looked for in the title's files under `paths`, and kept.
+fn find_shaders(paths: &[PathBuf]) -> Result<()> {
+    use std::io::Write as _;
+    let mut wanted = larp_hle::modules::d3d12x::lacking_shaders();
+    let (all, mut found) = (wanted.len(), Vec::new());
+    if all > 0 {
+        println!("containers   looking for {all} shaders in the game's files");
+        let _ = std::io::stdout().flush();
+        let mut last = std::time::Instant::now();
+        for (scanned, entry) in input_files(paths).enumerate() {
+            visit_containers(entry.path(), |bytes| {
+                if wanted.remove(&blake3::hash(&bytes).to_hex()[..16]) {
+                    found.push(bytes.into_owned());
+                }
+            });
+            if wanted.is_empty() {
+                break;
+            }
+            if last.elapsed().as_secs() >= 2 {
+                println!("containers   {} of {all} shaders found (files scanned: {})", found.len(), scanned + 1);
+                let _ = std::io::stdout().flush();
+                last = std::time::Instant::now();
+            }
+        }
+        println!("containers   {} of {all} shaders found", found.len());
+    }
+    larp_hle::modules::d3d12x::keep_shaders(&found)?;
+    Ok(())
+}
+
+/// TENSOR: whether the title under `paths` is a build the engine knows: the list that comes with it was made with
+/// those, and another build has other shaders.
+fn known_build(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| {
+        let mut hash = blake3::Hasher::new();
+        std::fs::File::open(path.join("game_scarlett_master.exe")).is_ok_and(|exe| hash.update_reader(exe).is_ok())
+            && larp_game::identify(&hash.finalize().to_hex()).is_some()
+    })
+}
+
+/// TENSOR: from here on a panic on any thread ends the process, as one on the main thread does: a pipeline worker that
+/// panicked would be waited for without end.
+fn end_on_panic() {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        print(info);
+        std::process::exit(101);
+    }));
+}
+
+/// TENSOR: why there is nothing to make pipelines with.
+const NO_DEVICE: &str = "No Direct3D 12 device could be made with this PC's graphics card, so nothing can be prepared. \
+                         Restart the PC; if it stays so, install the card's driver again.";
+
+/// TENSOR: the last line of [`prepare_listed`], or why the map is not all prepared. What a driver refuses it refuses
+/// every time (a card without ray tracing the pipelines that trace), so that is no failure.
+fn outcome(made: &larp_hle::modules::d3d12x::Prepared) -> Result<String> {
+    let unwritten = made.disk_full + made.not_written;
+    anyhow::ensure!(
+        !made.lost,
+        "The graphics card was reset or its driver was replaced, so the rest could not be prepared. What is done is \
+         kept: press the button again."
+    );
+    anyhow::ensure!(
+        made.disk_full == 0,
+        "The disk is full: {unwritten} files could not be written. The whole map takes about 12 GB. Free some space \
+         and press the button again."
+    );
+    anyhow::ensure!(
+        unwritten == 0,
+        "{unwritten} files could not be written. Check the disk and press the button again."
+    );
+    anyhow::ensure!(
+        !made.nearly_full,
+        "The disk is nearly full, so the rest was not prepared. The whole map takes about 12 GB. Free some space and \
+         press the button again."
+    );
+    anyhow::ensure!(
+        made.no_memory == 0,
+        "The PC ran out of memory for {} pipelines. Close other programs and press the button again.",
+        made.no_memory
+    );
+    let refused = if made.refused > 0 { format!(", {} refused by the driver", made.refused) } else { String::new() };
+    Ok(format!("pipelines    {} ready, {} new{refused}", made.ready, made.new))
+}
+
+/// TENSOR: every pipeline the title creates for its whole map, with its shaders translated: what a start would make while
+/// the title stands on its loading screen.
+fn prepare_listed() -> Result<()> {
+    use std::io::Write as _;
+    end_on_panic();
+    println!("pipelines    everything the title draws its map with");
+    let _ = std::io::stdout().flush();
+    let mut told = (u64::MAX, 0);
+    let made = larp_hle::modules::d3d12x::make_listed(|done, of| {
+        if told != (done, of) {
+            told = (done, of);
+            println!("PROGRESS {done}/{of}");
+            let _ = std::io::stdout().flush();
+        }
+    });
+    let (cached, translated) = larp_hle::modules::d3d12x::shader_cache_stats();
+    println!("translations {cached} from the cache, {translated} new");
+    println!("{}", outcome(&made)?);
+    Ok(())
+}
+
 /// Pre-warms the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`) using
 /// the exact same host device limits, wave width, and BLAKE3 cache key as
 /// `larp run`, emitting `PROGRESS <done>/<total>` lines for the launcher.
@@ -972,12 +1093,23 @@ pub fn prepare_shaders(
 ) -> Result<()> {
     use std::io::Write as _;
 
+    let _awake = crate::awake::Awake::new(false);
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
     let cache_dir = cfg.cache_subdir("shaders")?;
     larp_hle::modules::d3d12x::use_shader_cache(cache_dir.clone());
     shader_replace::open().map_err(anyhow::Error::msg)?;
+    read_settings(&paths, &cfg.data_dir);
     larp_hle::modules::d3d12x::prepare_host_for_cache();
+    if pipelines {
+        anyhow::ensure!(larp_hle::modules::d3d12x::has_host(), NO_DEVICE);
+        if known_build(&paths) {
+            find_shaders(&paths)?;
+            if larp_hle::modules::d3d12x::has_shaders() {
+                return prepare_listed();
+            }
+        }
+    }
     let device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
 
     println!("cache_dir    {}", cache_dir.display());
@@ -1107,6 +1239,82 @@ mod tests {
         fn shared<T: Send + Sync>() {}
         shared::<Host>();
         shared::<emit::HostShader>();
+    }
+
+    /// The launcher knows these sentences by their words.
+    #[test]
+    fn the_button_ends_with_its_numbers_or_with_what_stood_in_the_way() {
+        use larp_hle::modules::d3d12x::Prepared;
+        let made = Prepared { ready: 112_000, new: 163, ..Prepared::default() };
+        let said = |made: Prepared| outcome(&made).map_err(|e| e.to_string());
+        assert_eq!(said(made.clone()).unwrap(), "pipelines    112000 ready, 163 new");
+        assert_eq!(
+            said(Prepared { refused: 42, ..made.clone() }).unwrap(),
+            "pipelines    112000 ready, 163 new, 42 refused by the driver"
+        );
+        assert_eq!(
+            said(Prepared { disk_full: 3, not_written: 1, refused: 42, ..made.clone() }).unwrap_err(),
+            "The disk is full: 4 files could not be written. The whole map takes about 12 GB. Free some space and \
+             press the button again."
+        );
+        assert_eq!(
+            said(Prepared { not_written: 2, ..made.clone() }).unwrap_err(),
+            "2 files could not be written. Check the disk and press the button again."
+        );
+        assert_eq!(
+            said(Prepared { nearly_full: true, refused: 9000, ..made.clone() }).unwrap_err(),
+            "The disk is nearly full, so the rest was not prepared. The whole map takes about 12 GB. Free some space \
+             and press the button again."
+        );
+        assert_eq!(
+            said(Prepared { no_memory: 7, refused: 42, ..made.clone() }).unwrap_err(),
+            "The PC ran out of memory for 7 pipelines. Close other programs and press the button again."
+        );
+        assert_eq!(
+            said(Prepared { lost: true, refused: 9000, ..made }).unwrap_err(),
+            "The graphics card was reset or its driver was replaced, so the rest could not be prepared. What is done \
+             is kept: press the button again."
+        );
+        assert_eq!(
+            NO_DEVICE,
+            "No Direct3D 12 device could be made with this PC's graphics card, so nothing can be prepared. Restart the \
+             PC; if it stays so, install the card's driver again."
+        );
+    }
+
+    #[test]
+    fn a_worker_that_panics_ends_the_process() {
+        const CHILD: &str = "TENSOR_TEST_PANICS";
+        if std::env::var_os(CHILD).is_some() {
+            end_on_panic();
+            let _ = std::thread::spawn(|| panic!("a worker")).join();
+            // Only if the panic ended that thread alone: this test then passes in the child, whose code is 0.
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "translate::tests::a_worker_that_panics_ends_the_process"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(101), "{}", String::from_utf8_lossy(&child.stdout));
+    }
+
+    #[test]
+    fn a_build_the_engine_does_not_know_is_not_taken_for_one_it_does() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("larp-known-build-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        assert!(!known_build(std::slice::from_ref(&root)), "no title there");
+        std::fs::write(root.join("game_scarlett_master.exe"), b"MZ of another build")?;
+        assert!(!known_build(std::slice::from_ref(&root)));
+        std::fs::remove_file(root.join("game_scarlett_master.exe"))?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    #[ignore = "reads the title's folder (LARP_GAME_DIR)"]
+    fn the_title_here_is_a_build_the_engine_knows() {
+        let dir = std::env::var_os("LARP_GAME_DIR").expect("LARP_GAME_DIR is the title's folder");
+        assert!(known_build(&[dir.into()]));
     }
 
     #[test]

@@ -41,7 +41,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -478,6 +478,78 @@ pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
     parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
 }
 
+/// TENSOR: [`FILE`], [`QUADS_FILE`] and [`DRAWN_FILE`] as many runs of the title left them, for a PC where it has not run
+/// yet, or not to the end of its start; each behind its two lengths, packed (zlib) and whole. Hashes and pipeline states:
+/// the shaders themselves are the title's, and are taken from the player's own files ([`keep`]).
+static KNOWN: &[u8] = include_bytes!("known.bin");
+
+/// The files in [`KNOWN`].
+fn known() -> Option<[Vec<u8>; 3]> {
+    let mut at = Reader(KNOWN);
+    let mut file = || {
+        let (packed, whole) = (at.u32()? as usize, at.u32()? as usize);
+        let mut out = vec![0; whole];
+        let (text, done) = zlib_rs::decompress_slice(&mut out, at.bytes(packed)?, zlib_rs::InflateConfig::default());
+        (done == zlib_rs::ReturnCode::Ok && text.len() == whole).then_some(out)
+    };
+    Some([file()?, file()?, file()?])
+}
+
+/// TENSOR: the shaders [`KNOWN`] names and this PC's store has not, by their hash as logged.
+pub(crate) fn lacking() -> HashSet<String> {
+    let (Some(dir), Some([list, ..])) = (super::blobs::dir(), known()) else { return HashSet::new() };
+    let Ok(disk) = load_disk(dir) else { return HashSet::new() };
+    let named = parse(&list).0.into_iter().flat_map(|l| l.shaders).map(|(_, hash)| hash);
+    named.filter(|hash| !disk.shaders.contains(hash)).collect()
+}
+
+/// TENSOR: puts `found`, containers taken from the player's files, into this PC's store, those it has not.
+pub(crate) fn keep(found: &[Vec<u8>]) -> io::Result<()> {
+    keep_in(super::blobs::dir().ok_or(io::ErrorKind::NotFound)?, found)
+}
+
+fn keep_in(dir: &Path, found: &[Vec<u8>]) -> io::Result<()> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut disk = load_disk(dir)?;
+    let new = found.iter().filter(|c| disk.shaders.insert(blake3::hash(c).to_hex()[..16].to_owned()));
+    let new: Vec<&[u8]> = new.map(Vec::as_slice).collect();
+    if !new.is_empty() {
+        append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, new.into_iter())?;
+    }
+    Ok(())
+}
+
+/// TENSOR: what the title draws its whole map with: this PC's list and behind it what [`KNOWN`] has more, and with them
+/// the keys of [`quads`] and of [`drawn`]. The files stay as they are: a start makes all they list before the title goes
+/// on, and much of this may have no blob yet.
+pub(crate) fn whole_map() -> (Vec<Listed>, [HashSet<String>; 2]) {
+    with_known(list(), [quads(), drawn()], known())
+}
+
+fn with_known(
+    mut list: Vec<Listed>,
+    mut keys: [HashSet<String>; 2],
+    known: Option<[Vec<u8>; 3]>,
+) -> (Vec<Listed>, [HashSet<String>; 2]) {
+    if let Some([more, quads, drawn]) = known {
+        let there: HashSet<String> = list.iter().map(Listed::key).collect();
+        list.extend(parse(&more).0.into_iter().filter(|l| !there.contains(&l.key())));
+        for (keys, more) in keys.iter_mut().zip([quads, drawn]) {
+            keys.extend(String::from_utf8_lossy(&more).lines().map(str::to_owned));
+        }
+    }
+    (list, keys)
+}
+
+/// TENSOR: whether a run of the title, or [`keep`], has left shaders to make its pipelines of.
+pub(crate) fn there() -> bool {
+    let size = |dir: &PathBuf| std::fs::metadata(dir.join(SHADERS_FILE)).map_or(0, |m| m.len());
+    super::blobs::dir().is_some_and(|dir| size(dir) > SHADERS_TAG.len() as u64)
+}
+
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
@@ -663,6 +735,69 @@ mod tests {
                 assert_eq!(replay[&hash[..16]], body);
             }
         }
+    }
+
+    /// The list that comes with the engine is whole, and has no record twice.
+    #[test]
+    fn the_list_that_comes_with_the_engine_reads_like_one_of_a_run() {
+        let [list, quads, drawn] = known().unwrap();
+        let (records, whole) = parse(&list);
+        assert_eq!(whole, list.len() as u64);
+        assert!(records.len() > 90_000, "{}", records.len());
+        let keys: HashSet<String> = records.iter().map(Listed::key).collect();
+        assert_eq!(keys.len(), records.len());
+        let lines = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
+        // A quad mask variant has a key of its own: what is said to be drawn is in the list, or a variant of what is.
+        let variants: HashSet<String> = keys.iter().map(|key| super::super::make::quad_key(key)).collect();
+        assert!(lines(quads).iter().all(|key| keys.contains(key)));
+        assert!(lines(drawn).iter().all(|key| keys.contains(key) || variants.contains(key)));
+    }
+
+    /// The whole map is a run's list and what it lacks, each once, and a start's own files are left as the run left them.
+    #[test]
+    fn the_whole_map_is_the_list_of_a_run_and_what_it_lacks() {
+        let dir = std::env::temp_dir().join(format!("larp-whole-map-{}", std::process::id()));
+        let [a, b, c] = ["a shader", "another one", "one the files have not"].map(|s| s.as_bytes().to_vec());
+        // A record without a state: its shaders by stage and hash.
+        let record = |shaders: &[(u8, &[u8])]| {
+            let mut body = vec![shaders.len() as u8];
+            for (stage, container) in shaders {
+                body.push(*stage);
+                let hash = u64::from_str_radix(&blake3::hash(container).to_hex()[..16], 16).unwrap();
+                body.extend_from_slice(&hash.to_le_bytes());
+            }
+            body.push(0);
+            body
+        };
+        let (theirs, both, other) = (record(&[(5, &a)]), record(&[(0, &a), (1, &b)]), record(&[(0, &a), (1, &c)]));
+        let key = |body: &[u8]| listed(body).unwrap().key();
+        let known = || {
+            let mut list = TAG.to_vec();
+            for body in [&theirs, &both, &other] {
+                list.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                list.extend_from_slice(body);
+            }
+            [list, format!("{}\n", key(&both)).into_bytes(), format!("{}\n{}\n", key(&theirs), key(&both)).into_bytes()]
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        append(&dir.join(SHADERS_FILE), 0, SHADERS_TAG, [a.as_slice()].into_iter()).unwrap();
+        append(&dir.join(FILE), 0, TAG, [theirs.as_slice()].into_iter()).unwrap();
+        append_keys(&dir.join(DRAWN_FILE), &[key(&theirs)]).unwrap();
+
+        let size = |file: &str| std::fs::metadata(dir.join(file)).map_or(0, |m| m.len());
+        let before = [FILE, QUADS_FILE, DRAWN_FILE].map(size);
+        for _ in 0..2 {
+            keep_in(&dir, &[a.clone(), b.clone()]).unwrap();
+            assert_eq!(parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap()).0.len(), 2);
+            let disk = load_disk(&dir).unwrap();
+            let read = || parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+            let (list, keys) = with_known(read(), [disk.quads, disk.drawn], Some(known()));
+            assert_eq!(list.iter().map(Listed::key).collect::<Vec<_>>(), [&theirs, &both, &other].map(|r| key(r)));
+            assert_eq!(keys, [HashSet::from([key(&both)]), HashSet::from([key(&theirs), key(&both)])]);
+            assert_eq!(with_known(read(), Default::default(), None).0.len(), 1);
+        }
+        assert_eq!([FILE, QUADS_FILE, DRAWN_FILE].map(size), before);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

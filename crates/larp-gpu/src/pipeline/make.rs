@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::steps::{Look, Steps};
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
@@ -157,6 +158,27 @@ fn drawn_headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bo
     }
 }
 
+/// TENSOR: the physical memory in MB that has to be free for the shadow casters no run drew yet (`LARP_PRELOAD_RAM_MB`);
+/// the commit they need is [`PRELOAD_UNSEEN_FLOOR_BYTES`] as before. A PC with 16 GB and a browser open has 2.6 to 4.1 GB
+/// free at the title's menu: with 4 GB asked for there, none of 19,500 were kept, and each one that a drive met was made
+/// again at its draw, 50 to 424 ms a time.
+const SHADOWS_PHYSICAL_MB: u64 = 2048;
+
+fn shadows_physical_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let asked = std::env::var("LARP_PRELOAD_RAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        asked.map_or(SHADOWS_PHYSICAL_MB, |mb| mb.clamp(256, 65536)) << 20
+    })
+}
+
+fn shadows_headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64, physical: u64) -> bool {
+    match headroom {
+        Some((commit, phys)) => commit >= floor && phys >= physical,
+        None => true,
+    }
+}
+
 // Tequila's optional broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
@@ -212,6 +234,8 @@ fn preload_allowed_for(tier: u8) -> bool {
         let headroom = avail_memory_headroom();
         let allowed = if tier == TIER_DRAWN {
             drawn_headroom_allows_preload(headroom, floor)
+        } else if mode == PreloadNoDepthMode::Auto {
+            shadows_headroom_allows_preload(headroom, floor, shadows_physical_floor())
         } else {
             headroom_allows_preload(headroom, floor)
         };
@@ -333,7 +357,7 @@ impl Pending {
     }
 
     fn should_preload_keep(&self) -> bool {
-        if self.computes() {
+        if self.computes() || FOR_BLOBS.load(Ordering::Relaxed) {
             return false;
         }
         let tier = self.preload_tier();
@@ -355,6 +379,10 @@ impl Pending {
     /// finds the pipeline not queued.
     fn make(&self) {
         if self.made.get().is_some() {
+            return;
+        }
+        if STOPPED.load(Ordering::Relaxed) {
+            NOT_MADE[1].fetch_add(1, Ordering::Relaxed);
             return;
         }
         let host = || match &self.base {
@@ -380,7 +408,11 @@ impl Pending {
         // mid-gameplay draw-thread stalls.
         let keep_preload = self.should_preload_keep();
         let is_compute = self.computes();
-        let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // TENSOR: made for their blobs alone ([`make_listed`]), those with a blob of another driver are not passed
+        // over: the host is given each, refuses it, and it is compiled again.
+        let remade = FOR_BLOBS.load(Ordering::Relaxed) && super::blobs::another_drivers();
+        let warming =
+            !is_compute && !keep_preload && !remade && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
@@ -431,6 +463,14 @@ impl Pending {
             notify_done();
             return;
         };
+        if made.is_none() {
+            let why = match super::blobs::take_refused() {
+                Some(windows::Win32::Foundation::E_OUTOFMEMORY) => 2,
+                Some(_) => 0,
+                None => 1,
+            };
+            NOT_MADE[why].fetch_add(1, Ordering::Relaxed);
+        }
         let compute = made.is_some() && is_compute;
         let keep = made.is_none() || compute || keep_preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -579,6 +619,7 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
 /// Forgets what this thread's last description left for the warm manifest
 /// before [`Pending::make`] describes a pipeline.
 fn forget_described() {
+    let _ = super::blobs::take_refused();
     let _ = super::blobs::take_last_name();
     let _ = super::samplers::take_run_own();
 }
@@ -1243,7 +1284,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -1351,17 +1392,22 @@ fn listed() {
         // Before any listed pipeline is queued: those it names with a blob on
         // disk are passed over undescribed (`Pending::make`).
         super::manifest::load();
-        let list = super::created::list();
+        // TENSOR: made for their blobs alone, those of the whole map ([`make_listed`]).
+        let (list, [with_variant, drawn_keys]) = if for_blobs() {
+            super::created::whole_map()
+        } else {
+            (super::created::list(), [super::created::quads(), prior_draws().clone()])
+        };
         let containers = super::created::containers();
-        let with_variant = super::created::quads();
-        let drawn_keys = prior_draws();
         let target_sets: HashSet<String> = list
             .iter()
             .filter(|listed| with_variant.contains(&listed.key()))
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
+        GONE_THROUGH[1].store(list.len() as u64, Ordering::Relaxed);
         for listed in &list {
+            GONE_THROUGH[0].fetch_add(1, Ordering::Relaxed);
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1411,6 +1457,116 @@ fn listed() {
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// TENSOR: how many pipelines of its list [`listed`] has gone through, and how many it has.
+static GONE_THROUGH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// TENSOR: set by [`make_listed`]: graphics pipelines are made for their blobs alone, and none is kept.
+static FOR_BLOBS: AtomicBool = AtomicBool::new(false);
+
+/// TENSOR: [`FOR_BLOBS`].
+pub(crate) fn for_blobs() -> bool {
+    FOR_BLOBS.load(Ordering::Relaxed)
+}
+
+/// TENSOR: set by [`make_listed`] when nothing it makes could be kept any more (the disk is full, the device is lost):
+/// the pipelines still queued are let go.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// TENSOR: pipelines there is none for: refused by the driver, for another reason (a shader that does not translate, a
+/// kind the host has not), and for want of memory.
+static NOT_MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// TENSOR: [`make_listed`] leaves this much of the disk to Windows and other programs, and ends after so many files that
+/// could not be written.
+const ROOM_LEFT: u64 = 2 << 30;
+const MOST_NOT_WRITTEN: u64 = 32;
+
+/// TENSOR: what came of [`make_listed`].
+#[derive(Clone, Debug, Default)]
+pub struct Prepared {
+    /// Pipelines of the list, the quad mask variants included, whose blobs are there for the next start.
+    pub ready: u64,
+    /// How many of them the driver compiled now: the others had their blobs.
+    pub new: u64,
+    /// Pipelines the driver refused.
+    pub refused: u64,
+    /// Files that could not be written for want of room on the disk, which ends it early.
+    pub disk_full: u64,
+    /// Files that could not be written for another reason; many of them end it early.
+    pub not_written: u64,
+    /// Pipelines there was no memory for.
+    pub no_memory: u64,
+    /// The disk came near to being full, which ends it early.
+    pub nearly_full: bool,
+    /// The device was lost on the way (the card was reset, its driver replaced), which ends it early.
+    pub lost: bool,
+}
+
+/// TENSOR: makes what the title draws its whole map with (`super::created::whole_map`) in a process without the title
+/// (`prepare-shaders --pipelines`), so that a start finds the translations and the blob of each on disk and holds its
+/// loading screen for none of them. `said` is told four times a second how many of how many are done.
+///
+/// Blobs of another driver are made anew, and the store is said to be this driver's only when all of them have been
+/// through it: ended before that, the next one goes on with it.
+pub(crate) fn make_listed(mut said: impl FnMut(u64, u64)) -> Prepared {
+    let compiled = super::blobs::MADE.load(Ordering::Relaxed);
+    FOR_BLOBS.store(true, Ordering::Relaxed);
+    let another = super::blobs::another_drivers();
+    listed();
+    // (No command list is submitted here, which is what starts it in a run.)
+    crate::drivercache::start();
+    // Twice in a row with nothing left: the last one queued is counted just after it is queued.
+    let (mut empty, mut rounds, mut lost, mut nearly_full) = (0, 0u32, false, false);
+    while empty < 2 {
+        std::thread::sleep(Duration::from_millis(250));
+        rounds += 1;
+        // Every 20 s: ended early, it leaves the next one the names of those made so far (the warm manifest).
+        if rounds.is_multiple_of(80) {
+            super::blobs::save_created();
+        }
+        // SAFETY: a plain query.
+        lost |= crate::host::host().is_none_or(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err());
+        nearly_full |= super::blobs::room_on_disk().is_some_and(|room| room < ROOM_LEFT);
+        let [disk_full, not_written] = super::blobs::files_not_written();
+        let stopped = lost || nearly_full || disk_full > 0 || not_written >= MOST_NOT_WRITTEN;
+        if stopped {
+            STOPPED.store(true, Ordering::Relaxed);
+        }
+        if !LISTED_QUEUED.load(Ordering::Acquire) {
+            continue;
+        }
+        let waiting = WAITING.load(Ordering::Acquire);
+        let done = FINISHED.load(Ordering::Relaxed);
+        if !stopped {
+            said(done, done + waiting);
+        }
+        empty = if waiting == 0 { empty + 1 } else { 0 };
+    }
+    // (The end of a run waits for the writers two seconds at most.)
+    while super::blobs::unwritten() > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let [disk_full, not_written] = super::blobs::files_not_written();
+    let [refused, without, no_memory] = [0, 1, 2].map(|why: usize| NOT_MADE[why].load(Ordering::Relaxed));
+    if another && !lost && !nearly_full && disk_full + not_written + no_memory == 0 {
+        super::blobs::all_from_this_driver();
+    }
+    super::save_pipeline_cache();
+    let without = without + super::blobs::without_blob();
+    let made = Prepared {
+        ready: FINISHED.load(Ordering::Relaxed).saturating_sub(refused + without + no_memory),
+        new: super::blobs::MADE.load(Ordering::Relaxed) - compiled,
+        refused,
+        disk_full,
+        not_written,
+        no_memory,
+        nearly_full,
+        lost,
+    };
+    tracing::info!(?made, without, "pipelines: made for their blobs, and those without one for another reason");
+    made
+}
 
 /// Initial compilation stays in burst mode through the first uninterrupted
 /// empty interval, including when the player has already pressed Start.
@@ -1480,14 +1636,22 @@ fn hide_pipeline_banner() -> bool {
     })
 }
 
-/// Starts the thread that shows the queue's progress across the top of
-/// the picture while pipelines are being made, a bar and "made / of" for
-/// the batch since the queue was last empty (while the title is held, and
+/// A batch smaller than this after the hold is not shown: a handful
+/// made in play would flash the gauge.
+pub(super) const SHOWN_FROM: u64 = 10;
+
+/// TENSOR: how many workers there is memory for, when it holds up at least half of them ([`wait_for_commit_headroom`]).
+fn workers_left() -> Option<usize> {
+    let (commit, phys) = avail_memory_headroom().filter(|_| bulk_building())?;
+    let workers = workers_for_memory(commit, phys, phys_low_bytes());
+    (2 * workers as u64 <= WORKERS.load(Ordering::Relaxed)).then_some(workers)
+}
+
+/// Starts the thread that shows the queue's progress at the foot of
+/// the picture while pipelines are being made, the step it is at and how far it is
+/// ([`super::steps`]) for the batch since the queue was last empty (while the title is held, and
 /// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
 fn progress() {
-    /// A batch smaller than this after the hold is not shown: a handful
-    /// made in play would flash the bar.
-    const SHOWN_FROM: u64 = 10;
     let banner = std::env::var("LARP_PIPELINE_BANNER").unwrap_or_default().trim().to_ascii_lowercase();
     let hide_banner = hide_pipeline_banner() || matches!(banner.as_str(), "off" | "0");
     let startup_only = banner == "startup";
@@ -1495,7 +1659,10 @@ fn progress() {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64)> = None;
+        let mut steps = Steps::default();
+        let mut shown: Option<crate::overlay::Notice> = None;
+        // Asked every two seconds, for the line not to flicker as memory comes and goes.
+        let (mut looks, mut workers) = (0u64, None);
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -1530,10 +1697,23 @@ fn progress() {
                 empty_since = None;
             }
             let visible = !hide_banner && (hold || (!startup_only && of >= SHOWN_FROM));
-            if visible && shown != Some((made, of)) {
-                shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
-            } else if !visible && shown.take().is_some() {
+            if visible {
+                if shown.is_none() {
+                    (steps, looks) = (Steps::default(), 0);
+                }
+                let gone_through = || GONE_THROUGH.each_ref().map(|n| n.load(Ordering::Relaxed));
+                let list = (!LISTED_QUEUED.load(Ordering::Relaxed)).then(gone_through);
+                steps.look(Look { list, made, waiting, compiled: super::blobs::MADE.load(Ordering::Relaxed) });
+                if looks.is_multiple_of(8) {
+                    workers = workers_left();
+                }
+                looks += 1;
+                let gauge = steps.notice(workers, crate::overlay::russian());
+                if shown.as_ref() != Some(&gauge) {
+                    crate::overlay::show_at_top(gauge.clone());
+                    shown = Some(gauge);
+                }
+            } else if shown.take().is_some() {
                 crate::overlay::hide_top();
             }
         }
@@ -1542,16 +1722,6 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
         AVAILABLE.notify_all();
-    }
-}
-
-/// The progress panel: how far it is, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Notice {
-    crate::overlay::Notice::Progress {
-        headline: if crate::overlay::russian() { "Собираем шейдеры" } else { "Preparing shaders" }.into(),
-        detail: None,
-        done: Some((made, of)),
-        warning: None,
     }
 }
 
@@ -2266,6 +2436,10 @@ fn workers() -> bool {
                     super::blobs::waits_for_room();
                     let mut current_bulk = None;
                     sync_worker_priority(bulk_building(), &mut current_bulk);
+                    // TENSOR: every run says which driver the blobs are from, if nothing does yet.
+                    if i == 0 {
+                        super::blobs::another_drivers();
+                    }
                     loop {
                         if leaves(i, steady, startup_active()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
@@ -2482,5 +2656,11 @@ mod tests {
         assert!(drawn_headroom_allows_preload(Some((26 * GIB, GIB * 3 / 4)), PRELOAD_DRAWN_FLOOR_BYTES));
         assert!(!drawn_headroom_allows_preload(Some((GIB, 8 * GIB)), PRELOAD_DRAWN_FLOOR_BYTES));
         assert!(!drawn_headroom_allows_preload(Some((26 * GIB, 128 << 20)), PRELOAD_DRAWN_FLOOR_BYTES));
+        // TENSOR: the shadow casters no run drew yet are gated on 4 GiB of commit and 2 of physical memory.
+        let shadows = |commit, phys| {
+            shadows_headroom_allows_preload(Some((commit, phys)), PRELOAD_UNSEEN_FLOOR_BYTES, SHADOWS_PHYSICAL_MB << 20)
+        };
+        assert!(shadows(9 * GIB, 5 * GIB / 2) && shadows(4 * GIB, 2 * GIB));
+        assert!(!shadows(9 * GIB, GIB) && !shadows(3 * GIB, 8 * GIB));
     }
 }

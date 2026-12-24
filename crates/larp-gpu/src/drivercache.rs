@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 /// Looks for views, then the thread ends.
 const LOOKS: u32 = 5;
 /// TENSOR: between two looks while the title loads, for this long at least, and on while its pipelines are made by the
-/// thousand, for this long at most. The driver reads its cache through the views as they are made: with the first look
+/// thousand, for this long at most (made without the title, to their end). The driver reads its cache through the views as they are made: with the first look
 /// a minute after the start a PC of 16 GB had 180 to 500 MB of memory free for that whole minute, and Windows put
 /// other programs' pages, and the title's, on the disk to go on.
 const LOADING_EVERY: Duration = Duration::from_secs(5);
@@ -130,7 +130,8 @@ fn run(every: u64, trim: bool) {
 fn while_loading() {
     let from = Instant::now();
     let (mut looks, mut skipped, mut mapped, mut took) = (0u32, 0u64, 0u64, Duration::ZERO);
-    while from.elapsed() < LOADING_LEAST || crate::pipeline::bulk_building() && from.elapsed() < LOADING_MOST {
+    let loading = || crate::pipeline::bulk_building() && (from.elapsed() < LOADING_MOST || crate::pipeline::for_blobs());
+    while from.elapsed() < LOADING_LEAST || loading() {
         std::thread::sleep(LOADING_EVERY);
         let began = Instant::now();
         let views = find();
