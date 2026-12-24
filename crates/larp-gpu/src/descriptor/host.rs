@@ -295,9 +295,20 @@ pub(crate) fn probe_view_limit() {
 /// have run, or it is reset or released.
 const SINGLES: u32 = 1 << 17;
 
+/// TENSOR: the place among a view heap's dynamic slots of the raw view of its table of raw view shifts: past
+/// the heap view's and the slots of the two reports (`larp_shader::emit::heap_view_slot`, `loop_report_slot`,
+/// `mesh_report_slot`).
+const SHIFTS_AT: u32 = 3;
+
 /// The slots of the view heap made first that hold the staged views
-/// (`super::stage`), past the single slots.
-const STAGED: u32 = 1 << 18;
+/// (`super::stage`), past the single slots. (TENSOR: the windows took theirs
+/// from the end of them, so nothing before them has moved.)
+const STAGED: u32 = (1 << 18) - WINDOWS;
+
+/// TENSOR: the slots past the staged views that show the heap view's bytes as
+/// constant buffers ([`HostHeap::make_windows`],
+/// `larp_shader::emit::window_slot`).
+const WINDOWS: u32 = larp_shader::emit::WINDOWS;
 
 /// Where the title's slots end in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
@@ -305,7 +316,7 @@ const STAGED: u32 = 1 << 18;
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
 /// the staged views follow it.
 pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(2 + SINGLES + STAGED)
+    size.saturating_sub(2 + SINGLES + STAGED + WINDOWS)
 }
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
@@ -349,7 +360,7 @@ impl HostHeap {
         };
         // A view heap: a null slot, the single slots and the staged views
         // past the title's.
-        let extra = if sampler { 0 } else { 1 + SINGLES + STAGED };
+        let extra = if sampler { 0 } else { 1 + SINGLES + STAGED + WINDOWS };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
         // slots, then the lists' ones, then null up to and with that slot.
@@ -431,6 +442,8 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
+        // (TENSOR: no residency priority for it. Asked for a view heap, the D3D12 runtime removes the device
+        // with an invalid call, though the heap is a pageable object: seen with 1.620 on a GTX 1650.)
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
@@ -446,7 +459,9 @@ impl HostHeap {
                     let bytes = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
                     // Read by shaders, only written by the CPU: in the card's
                     // memory, as the lists' scratch memory.
-                    let made = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes);
+                    let made = host
+                        .card_mapped_buffer(crate::hostmem::Pool::Bind, bytes)
+                        .or_else(|| crate::nvvisible::buffer(host, crate::hostmem::Pool::Bind, bytes));
                     let (buffer, data) = match made {
                         Some(made) => made,
                         None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
@@ -473,13 +488,14 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         #[cfg(feature = "diagnostics")]
-        let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED + WINDOWS };
         // `kept` covers title slots, `title_null`, and dynamic `SINGLES`; the
         // `STAGED` region holds its own resources in `super::stage::Staged`
         // and never touches `HostHeap::kept`.
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
-        // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // The dynamic slots that are never handed out: the heap view's, the two reports', and the table of
+        // raw view shifts' (`SHIFTS_AT`).
+        let fixed = SHIFTS_AT + 1;
         let h = HostHeap {
             heap,
             cpu,
@@ -531,6 +547,15 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
+        if let Some((_, table)) = &h.shifts
+            && dynamic > SHIFTS_AT
+        {
+            h.raw_at(h.shifts_slot(), &table.buffer, 0, u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4);
+        }
+        // (What constants with no view are read through: `HostHeap::make_windows` makes the others.)
+        if !sampler && null != 0 {
+            h.constant_view(larp_shader::emit::window_null_slot(), 0, 0);
+        }
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
@@ -1252,6 +1277,21 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
+        // TENSOR: and zeros behind them in the root view of its bytes.
+        let reached = crate::heapfeed::reached_by_records(len);
+        if !reached {
+            tracing::warn!(
+                len,
+                "heap view: none, the heap is longer than the root view of its bytes is made for ({:#x}): tables' \
+                 constants are read through views made at each bind",
+                larp_shader::emit::RECORDS_END
+            );
+        }
+        // TENSOR: every place the heap view names has its window, or there is no heap view.
+        if !reached || !self.make_windows(&buffer, len) {
+            range[0].store(u64::MAX, Release);
+            return None;
+        }
         self.raw_at(self.dynamic_base, &buffer, 0, len);
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
@@ -1261,6 +1301,70 @@ impl HostHeap {
         range[0].store(from, Release);
         range[1].store(from + len, Release);
         within(from, from + len)
+    }
+
+    /// TENSOR: shows the first `len` bytes of `buffer`, the heap view's, once more as constant buffers:
+    /// one every [`larp_shader::emit::WINDOW_STEP`] bytes, for the pixel programs' reads of table
+    /// constants. Made once, with the heap view. False if they have no room for so many bytes.
+    fn make_windows(&self, buffer: &ID3D12Resource, len: u64) -> bool {
+        use larp_shader::emit::{WINDOW_BYTES, WINDOW_STEP, view_heap_limit, window_slot};
+        let windows = len.div_ceil(WINDOW_STEP);
+        // (The last slot is the null view's.)
+        if view_heap_limit() == 0 || windows >= u64::from(WINDOWS) {
+            tracing::warn!(len, "heap view: longer than its {WINDOWS} windows reach, tables' constants are read through views made at each bind");
+            return false;
+        }
+        // SAFETY: a live buffer.
+        let start = unsafe { buffer.GetGPUVirtualAddress() };
+        for nth in 0..windows {
+            let at = nth * WINDOW_STEP;
+            self.constant_view(window_slot() + nth as u32, start + at, (len - at).min(WINDOW_BYTES) as u32 & !255);
+        }
+        true
+    }
+
+    /// Makes slot `index` a constant buffer view of `len` bytes at `address`, both on 256 bytes, of a
+    /// buffer its user holds; of none (0 bytes) a null one, which reads zeros.
+    fn constant_view(&self, index: u32, address: u64, len: u32) {
+        let Some(host) = host() else { return };
+        let desc = if len == 0 {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+        } else {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: address, SizeInBytes: len.min(1 << 16) }
+        };
+        // SAFETY: a slot of our heap; the range lies in a live buffer, a zero location makes a null view.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+        crate::shows::wrote(self.cpu(index), None, "as constants");
+    }
+
+    /// TENSOR: makes the two slots from `index` views of the `len` bytes of `buffer` from byte `offset`,
+    /// both on 256 bytes: a raw one, and a constant buffer, which the table of view shifts names
+    /// (`larp_shader::emit::TWIN_MARK`) for the programs that read constants so.
+    pub(crate) fn constants_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at(index, buffer, offset, len);
+        // SAFETY: a live buffer.
+        let address = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+        let whole = len.min(1 << 16) as u32;
+        if address.is_multiple_of(256) && whole.is_multiple_of(256) {
+            self.constant_view(index + 1, address, whole);
+            self.set_shift(index + 1, larp_shader::emit::TWIN_MARK);
+        } else {
+            self.set_shift(index + 1, 0);
+        }
+    }
+
+    /// TENSOR: makes the two slots from `index` read zeros, as [`HostHeap::constants_at`] makes them read
+    /// constants.
+    pub(crate) fn null_constants_at(&self, index: u32) {
+        self.null_raw_at(index);
+        self.constant_view(index + 1, 0, 0);
+        self.set_shift(index + 1, larp_shader::emit::TWIN_MARK);
+    }
+
+    /// TENSOR: whether the slot after `slot` shows the same constants as a constant buffer
+    /// ([`HostHeap::constants_at`]).
+    pub(crate) fn has_twin(&self, slot: u32) -> bool {
+        self.shifts.as_ref().is_some_and(|s| s.1.holds_mark(slot + 1))
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -1285,6 +1389,12 @@ impl HostHeap {
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
         self.shifts.as_ref().map(|s| s.0)
+    }
+
+    /// TENSOR: the host slot of the raw view of the table of raw view shifts, there for good from the heap's
+    /// making on: compute programs read the table through it (`crate::pipeline::host::shift_table`).
+    pub(crate) fn shifts_slot(&self) -> u32 {
+        self.dynamic_base + SHIFTS_AT
     }
 
     /// The table of raw view shifts by host slot (see the field).
@@ -1347,7 +1457,9 @@ impl HostHeap {
 
     /// Only a published title slot made from an expired object view can
     /// qualify. Dynamic slots, address-only records and registry holds have
-    /// independent lifetimes. The caller has drained the host queues.
+    /// independent lifetimes. The caller has drained the host queues, or every
+    /// submission sent until some frames after the views' release has finished
+    /// (`crate::poolheap` `own_over`).
     pub(super) fn unmake_reset_views(&self, start: u64, step: u64, keys: &std::collections::HashSet<u64>) -> u32 {
         let mut cleared = 0;
         for (i, ready) in self.made_ready.iter().enumerate() {
@@ -1544,6 +1656,15 @@ impl HostHeap {
         // Keep extraction and recycling under the same allocator lock so
         // the next owner can install its resource as soon as it takes the slot.
         let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
+        // (TENSOR: a slot given back is no constant view's twin: the next view at the slot before it may be
+        // of another kind.)
+        if let Some((_, shifts)) = &self.shifts {
+            for index in first..first + (end - start) as u32 {
+                if shifts.holds_mark(index) {
+                    write_shift(Some(shifts), index, 0);
+                }
+            }
+        }
         let given = guard.clear_range_count(start, end);
         if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -2096,7 +2217,17 @@ impl HostHeap {
                     super::stated_late(texture);
                 }
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // TENSOR: an unordered view of a depth texture whose colour twin
+            // is not made yet waits for that in the same way: the title
+            // writes one for each of its shadow maps as it makes them, and
+            // shaders write few. The use that needs the twin makes it
+            // (`crate::resource::twin_now`), and this slot is made before
+            // the list with that use runs.
+            let twin = if for_draw { None } else { view.waiting_twin() };
+            if let Some(texture) = twin {
+                super::wait_for_twin(texture, handle);
+            }
+            let later = !for_draw && (view.is_buffer() || waiting.is_some() || twin.is_some());
             let sampler_slot = self.sampler_made.get(index as usize);
             if let Some(slot) = sampler_slot {
                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2148,7 +2279,17 @@ impl HostHeap {
                 make(&view, self.cpu(index))
             };
             let stand_in = if kept.is_none() && !self.sampler {
-                neutral_for(&view, self.cpu(index))
+                // TENSOR: a shadow map nobody drew may go without its texture
+                // for good (`crate::unmade`). It reads the zeros it would
+                // hold, not the gray of a colour texture on its way: the
+                // title's programs take a lamp's map out of the heap by a
+                // number and compare with it.
+                if waiting.is_some_and(|texture| crate::resource::depth_and_unordered(texture as crate::object::This)) {
+                    null_for(&view, self.cpu(index));
+                    None
+                } else {
+                    neutral_for(&view, self.cpu(index))
+                }
             } else {
                 None
             };
@@ -2604,7 +2745,16 @@ impl<B> Shifts<B> {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
         Self { buffer, card, held }
     }
+
+    /// TENSOR: whether slot `index` is a constant view's twin (`larp_shader::emit::TWIN_MARK`).
+    fn holds_mark(&self, index: u32) -> bool {
+        self.held.get(index as usize).is_some_and(|held| held.load(std::sync::atomic::Ordering::Relaxed) == HELD_MARK)
+    }
 }
+
+/// TENSOR: what stands for `larp_shader::emit::TWIN_MARK` in [`Shifts::held`]: no shift, nor the mark of a
+/// ray-tracing structure.
+const HELD_MARK: u8 = 0xff;
 
 /// Host slot `index` of the heap whose table is `shifts` (none: no table)
 /// holds a view that begins `shift` bytes early ([`HostHeap::set_shift`]).
@@ -2615,14 +2765,15 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
-    // (A shift past a byte never equals what is held, and is stored.)
-    let same = u32::from(held.load(Relaxed)) == shift;
+    // (A shift past a byte never equals what is held, and is stored: but for the twins' mark.)
+    let byte = if shift == larp_shader::emit::TWIN_MARK { HELD_MARK } else { shift as u8 };
+    let same = held.load(Relaxed) == byte && (shift < 0xff || byte == HELD_MARK && shift == larp_shader::emit::TWIN_MARK);
     #[cfg(feature = "diagnostics")]
     SHIFTS_SET[usize::from(same)].fetch_add(1, Relaxed);
     if same {
         return;
     }
-    held.store(shift as u8, Relaxed);
+    held.store(byte, Relaxed);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
@@ -3801,10 +3952,12 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
 ///   texture the host writes, a texture object), and each change there is
 ///   told (`crate::resource`'s `object_changed`), which makes the staged
 ///   views of that address again (`super::stage::changed`);
-/// - a host copy is made once, with its twin, before the staged view's own
-///   host view is made of it, and is kept until the title releases the
-///   texture, which ends the views of it (`super::stage::forgot`; the
-///   textures made for placed views are kept for the run).
+/// - a host copy is made once, before the staged view's own host view is
+///   made of it (TENSOR: a depth texture's twin too, for a view that writes
+///   it, `crate::resource::host_side_written`), and is kept until the title
+///   releases the texture, which ends the views of it
+///   (`super::stage::forgot`; the textures made for placed views are kept
+///   for the run).
 pub(crate) struct TextureUse {
     /// A view the title placed, as a view of the texture made for its
     /// memory or cast over it ([`placed_texture`]); none for any other view.
@@ -3845,10 +3998,15 @@ impl TextureSide {
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
             }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
-                Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
-                None => TextureSide::default(),
-            },
+            View::Unordered(resource, ..) => {
+                let this = *resource as crate::object::This;
+                match crate::resource::host_side_written(this) {
+                    Some((copy, twin)) => {
+                        TextureSide { copy: Some(copy), twin, ..TextureSide::default() }
+                    }
+                    None => TextureSide::default(),
+                }
+            }
             _ => TextureSide::default(),
         }
     }
@@ -4054,12 +4212,26 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let of_buffer = match view {
+        View::Shader(r, _) | View::Unordered(r, ..) => {
+            crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+        }
+        _ => false,
+    };
+    null_known(view, of_buffer, at);
+}
+
+/// TENSOR: [`null_for`] of a view known to be of a buffer object or not
+/// (`of_buffer`; a placed view says it itself): nothing is asked of the
+/// title's object, which may be gone. A view kept for lists in flight ends
+/// after them, and the title releases what it viewed long before: its size
+/// changes (another upscaler mode) let all its targets go at once.
+pub(super) fn null_known(view: &View, of_buffer: bool, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
-        View::Unordered(r, _, desc) => (
-            is_buffer(r) || desc.is_some_and(|d| d[1] == 1),
+        View::Unordered(_, _, desc) => (
+            of_buffer || desc.is_some_and(|d| d[1] == 1),
             desc.map(|d| d[1]),
         ),
         View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
@@ -4067,7 +4239,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // a null 2D view where the shader expects a buffer is a mismatch
         // the hardware does not survive in general (GPU-based validation
         // reports it).
-        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
+        View::Shader(_, desc) if of_buffer || desc.is_some_and(|d| d[1] == 1) => {
             return null_buffer_view(at);
         }
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),

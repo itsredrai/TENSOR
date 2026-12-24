@@ -63,6 +63,13 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
+    /// Shades what the title's rays hit ([`shades_hits`]).
+    resolve: bool,
+    /// How seldom it runs (`crate::cadence`; 0: every frame).
+    cadence: u8,
+    /// TENSOR: what is known of it for the copies between depth textures and
+    /// their twins (`crate::twins`).
+    pub(crate) twin: crate::twins::Program,
     container: Vec<u8>,
     /// Its parts in the stand-ins for traced light (`crate::ambient`, `crate::mirror`; from Darner).
     pub(crate) lighting: crate::ambient::Parts,
@@ -172,8 +179,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             crate::cardzones::note_name(&hash, bytes); // AURA: names in the `LARP_CARD_TIMES` report
             Arc::new(Shader {
                 stage,
+                twin: crate::twins::program(stage, &hash),
                 hash,
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                resolve: shades_hits(bytes),
+                cadence: crate::cadence::rule(stage, bytes),
                 container: bytes.to_vec(),
                 lighting: crate::ambient::Parts::of(stage, bytes),
                 builder_spilled: OnceLock::new(),
@@ -328,11 +338,15 @@ impl Shader {
                 // grid and not of the composite shows blocks the grid's size). One that does not
                 // translate and comes with its own interface (`without`) is still the
                 // replacement's, as it was: there is no translation to leave them out of.
-                let stripped = !without
-                    && done.is_ok()
-                    && crate::shader_cache::postfx_strips(&self.container).any()
-                    && crate::shader_replace::has(&self.hash, self.stage);
-                if stripped {
+                let strips = if without || done.is_err() {
+                    larp_shader::emit::Strips::default()
+                } else {
+                    crate::shader_cache::postfx_strips(&self.container)
+                };
+                let edgeless = crate::shader_replace::without_edges(&self.hash, self.stage, strips);
+                let stripped =
+                    strips.any() && (edgeless.is_some() || crate::shader_replace::has(&self.hash, self.stage));
+                if stripped && edgeless.is_none() {
                     tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -344,9 +358,10 @@ impl Shader {
                 // translation's (`shader_replace`); after the save, which keeps the translator's
                 // output.
                 match &mut done {
-                    Ok(_) if stripped => {}
+                    Ok(_) if stripped && edgeless.is_none() => {}
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let applied =
+                            crate::shader_replace::apply(edgeless.unwrap_or(&self.hash), self.stage, &mut t.host);
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
@@ -466,6 +481,9 @@ impl Shader {
     /// a program that does not translate, and for one whose code is a
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
+    /// TENSOR: a replacement that came back (`crate::shader_replace::returned`)
+    /// has the translation's variant: it draws what the translation draws, and
+    /// the foliage's fading levels of detail are such draws.
     #[inline(always)]
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         if let Some(t) = self.quad.get() {
@@ -480,7 +498,8 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
+                let whole = |t: &Translated| t.replaced && !crate::shader_replace::returned(&self.hash, self.stage);
+                if self.stage != "pixel" || whole(self.translated()?) {
                     if self.stage == "pixel" {
                         tracing::warn!(
                             hash = %self.hash,
@@ -612,6 +631,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
+        resolve: false,
+        cadence: 0,
+        twin: crate::twins::Program::Other,
         container: Vec::new(),
         lighting: crate::ambient::Parts::default(),
         builder_spilled: OnceLock::new(),
@@ -781,8 +803,81 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// The lines of memory a draw with it reads ([`expect`]), listed once its
+    /// host pipeline is made.
+    lines: OnceLock<Box<[usize]>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+/// Addresses of lines of memory, each once, in the order they were given.
+#[derive(Default)]
+pub(crate) struct Lines(Vec<usize>);
+
+impl Lines {
+    /// The most kept, about as many loads as a processor has under way at
+    /// once: what more there is comes when it is read.
+    const MOST: usize = 72;
+
+    /// Those `what` lies in.
+    pub(crate) fn of<T: ?Sized>(&mut self, what: &T) {
+        let (at, len) = (std::ptr::from_ref(what).cast::<u8>() as usize, size_of_val(what));
+        if len == 0 {
+            return;
+        }
+        for line in (at & !63..at + len).step_by(64) {
+            if self.0.len() < Self::MOST && !self.0.contains(&line) {
+                self.0.push(line);
+            }
+        }
+    }
+}
+
+/// Asks the processor for what a draw or dispatch with the title's pipeline
+/// `this` will read of it, and waits for next to nothing.
+///
+/// A bind goes from the title's object to the host pipeline, its stages, each
+/// one's program and plan, the plan's tables, their entries: eight steps, and
+/// where each leads only the one before it says. Seven draws of ten set
+/// another pipeline than the draw before (2,624 of the 3,633 of a recorded
+/// frame, of 207 different ones), and by the time one comes back to a
+/// translator the draws between have pushed it out of its core's caches: the
+/// first touches of these steps were waits for memory, 3-4 ms a frame of the
+/// six translators' time in the town. But all of it is laid out at the making
+/// and never moves, so its lines are listed at the first set after that, and
+/// each set asks for them all at once; while they come the title's tables,
+/// views and constants for the draw are set. A hint alone: nothing is read of
+/// them here. (Nothing is asked for a pipeline whose dispatches are left out,
+/// [`shades_no_hits`]: the title sets those too, hundreds a frame.)
+pub(crate) fn expect(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    let lines = match p.lines.get() {
+        Some(lines) => lines,
+        None if shades_no_hits(this) => p.lines.get_or_init(Box::default),
+        None => {
+            let Some(host) = make::peek(&p.host) else { return };
+            p.lines.get_or_init(|| lines_of(p, host))
+        }
+    };
+    for &line in lines.iter() {
+        crate::descriptor::expect_line(line as *const u8);
+    }
+}
+
+/// What a draw with `p` reads of it, whose host pipeline is `host`, in the
+/// order it comes to it. (Its quad mask variant's own is not among them.)
+fn lines_of(p: &Pipeline, host: &host::HostPipeline) -> Box<[usize]> {
+    let mut lines = Lines::default();
+    for shader in &p.shaders {
+        lines.of(&shader.resolve);
+        lines.of(&shader.cadence);
+        lines.of(&shader.lighting.mirror);
+    }
+    host.lines(&mut lines);
+    lines.0.into_boxed_slice()
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -799,7 +894,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // (Looked at first: a swap at every set takes the line from the other
+    // threads' processors, which all read the pipeline.)
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed) || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
@@ -895,6 +992,34 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+/// Whether the program in `container` shades what the title's rays hit: `CS_RaytracingResolve`, one
+/// program for each material.
+fn shades_hits(container: &[u8]) -> bool {
+    crate::cullfirst::program_name(container).is_some_and(|name| crate::cullfirst::bare(name) == "CS_RaytracingResolve")
+}
+
+/// TENSOR: whether `this` shades the hits of rays ([`shades_hits`]) in a run where every ray answers a
+/// miss (`larp_shader::soft_rt_miss`). The title records one indirect dispatch for each material all
+/// the same, some 900 a frame of 270 programs, every one without a group: 3.3-4.4 ms of a GTX 1650's
+/// frame for the switches between them. `LARP_EMPTY_RESOLVES=1` runs them.
+pub(crate) fn shades_no_hits(this: This) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = larp_shader::soft_rt_miss()
+            && !larp_shader::soft_rt_voxels()
+            && !std::env::var("LARP_EMPTY_RESOLVES").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "ray tracing: the dispatches that shade hits left out, as every ray misses (LARP_EMPTY_RESOLVES=1 runs them)");
+        on
+    });
+    on && !this.is_null() && pipeline(this).shaders.iter().any(|shader| shader.resolve)
+}
+
+/// TENSOR: whether the compute pipeline `this` rests in the title's frame translated on this thread
+/// (`crate::cadence`).
+pub(crate) fn rests(this: This) -> bool {
+    crate::cadence::on() && !this.is_null() && pipeline(this).shaders.iter().any(|shader| crate::cadence::rests(shader.cadence))
 }
 
 pub(crate) fn note_primary_gather_neutral_dispatch(p: &host::HostPipeline, kind: &'static str) {
@@ -1027,6 +1152,7 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        lines: OnceLock::new(),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -1188,6 +1314,8 @@ pub(crate) mod samplers;
 mod make;
 mod manifest;
 
+pub(crate) use make::bulk_building;
+
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
@@ -1346,6 +1474,34 @@ pub(crate) fn live_quads_report() {
     );
 }
 #[cfg(test)]
+mod lines_tests {
+    use super::Lines;
+
+    #[test]
+    fn each_line_of_memory_is_listed_once_and_no_more_than_are_kept() {
+        #[repr(align(64))]
+        struct Two([u8; 100]);
+        let two = Two([0; 100]);
+        let at = std::ptr::from_ref(&two) as usize;
+        let mut lines = Lines::default();
+        lines.of(&two);
+        assert_eq!(lines.0, [at, at + 64]);
+        // A part of the second again, and nothing at all.
+        lines.of(&two.0[70..71]);
+        lines.of(&two.0[5..5]);
+        assert_eq!(lines.0, [at, at + 64]);
+        // Few bytes on both sides of a line's end.
+        let mut across = Lines::default();
+        across.of(&two.0[63..65]);
+        assert_eq!(across.0, [at, at + 64]);
+        let many = vec![0u8; 64 * 200];
+        lines.of(&many[..]);
+        assert_eq!(lines.0.len(), Lines::MOST);
+        assert_eq!(lines.0[..2], [at, at + 64]);
+    }
+}
+
+#[cfg(test)]
 mod shed_tests {
     use super::*;
     // Ported from DarlingLucia 03ad2d8 (LARP_SHED_DXIL).
@@ -1362,7 +1518,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), lighting: crate::ambient::Parts::default(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, resolve: false, cadence: 0, twin: crate::twins::Program::Other, container: container.to_vec(), lighting: crate::ambient::Parts::default(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

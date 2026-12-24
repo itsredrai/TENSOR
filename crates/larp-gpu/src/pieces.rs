@@ -111,8 +111,8 @@
 //! title's premises the design rests on.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -132,8 +132,23 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// buffer holds. TENSOR: 1 MiB (was 4): on a 4 GB card the geometry's 649 MB
+/// took 752 MB of memory in chunks of 4 MiB and take 707 in chunks of 1.
+const CHUNK: u64 = 1 << 20;
+
+/// TENSOR: [`CHUNK`], or the size `LARP_PIECE_CHUNK_KB` names: a power of two
+/// from 64 (a tile) to 16384.
+fn chunk() -> u64 {
+    static ASKED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| chunk_of(std::env::var("LARP_PIECE_CHUNK_KB").ok().as_deref()))
+}
+
+fn chunk_of(asked: Option<&str>) -> u64 {
+    asked
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|kb| kb.is_power_of_two() && (64..=16384).contains(kb))
+        .map_or(CHUNK, |kb| kb << 10)
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -175,6 +190,89 @@ pub fn holds(at: u64, len: u64) -> bool {
     let _ = len;
     let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
     at.wrapping_sub(base) < size
+}
+
+/// TENSOR: the bytes of the range one mark of use stands for: a tile of the pieces' buffers.
+const STEP: u64 = 64 << 10;
+
+/// TENSOR: for each [`STEP`] of the range [`mark_now`] when a list, a staged view or a making last named bytes in
+/// it; 0: not since the marks are kept. Made by [`keep_marks`], on a small card only (1 MB of the PC's memory).
+static MARKS: OnceLock<Box<[AtomicU32]>> = OnceLock::new();
+
+/// TENSOR: marks of use are kept from here on (`crate::pieceuse`). Whether there is a range to keep them of.
+pub(crate) fn keep_marks() -> bool {
+    let steps = RANGE[1].load(Relaxed) / STEP;
+    !MARKS.get_or_init(|| (0..steps).map(|_| AtomicU32::new(0)).collect()).is_empty()
+}
+
+/// TENSOR: what a mark made now holds: the frame plus one.
+pub(crate) fn mark_now() -> u32 {
+    (crate::frame::current() as u32).wrapping_add(1)
+}
+
+/// TENSOR: the marks of `[at, at + len)`; none outside the range, or where none are kept.
+fn marks(at: u64, len: u64) -> &'static [AtomicU32] {
+    let Some(all) = MARKS.get() else { return &[] };
+    let from = at.wrapping_sub(RANGE[0].load(Relaxed));
+    if from >= RANGE[1].load(Relaxed) {
+        return &[];
+    }
+    let last = from.saturating_add(len.max(1) - 1) / STEP;
+    all.get((from / STEP) as usize..all.len().min(last as usize + 1)).unwrap_or_default()
+}
+
+/// TENSOR: a list, a staged view or a build names `[at, at + len)`.
+#[inline]
+pub(crate) fn named(at: u64, len: u64) {
+    let marks = marks(at, len);
+    if marks.is_empty() {
+        return;
+    }
+    let now = mark_now();
+    // (Read first: many threads name the same bytes in a frame.)
+    for mark in marks.iter().filter(|mark| mark.load(Relaxed) != now) {
+        mark.store(now, Relaxed);
+    }
+}
+
+/// TENSOR: the newest mark of `[at, at + len)`.
+pub(crate) fn newest(at: u64, len: u64) -> u32 {
+    marks(at, len).iter().map(|mark| mark.load(Relaxed)).max().unwrap_or(0)
+}
+
+/// TENSOR: a root view names a piece by an address in it and no length, so the newest mark of a piece that lies in
+/// more than one [`STEP`] goes to all of them. The lock is held for some thousand pieces at a time. The bytes of
+/// all pieces.
+pub(crate) fn spread_names() -> u64 {
+    const AT_ONCE: usize = 2048;
+    let (mut from, mut bytes) = (0u64, 0u64);
+    loop {
+        let (mut seen, mut last) = (0usize, 0u64);
+        if let Some(s) = state().as_ref() {
+            for (&address, p) in s.pieces.range(from..).take(AT_ONCE) {
+                (seen, last) = (seen + 1, address);
+                bytes += p.len;
+                let marks = marks(address, p.len);
+                if marks.len() > 1 {
+                    let newest = marks.iter().map(|mark| mark.load(Relaxed)).max().unwrap_or(0);
+                    for mark in marks {
+                        mark.fetch_max(newest, Relaxed);
+                    }
+                }
+            }
+        }
+        if seen < AT_ONCE {
+            return bytes;
+        }
+        from = last + 1;
+    }
+}
+
+/// TENSOR: the reserved buffers the pieces lie in: the number of each (`crate::sparse`) and its first address.
+pub(crate) fn reserved_at() -> Vec<(u64, u64)> {
+    let g = state();
+    let Some(s) = g.as_ref() else { return Vec::new() };
+    s.buffers.iter().filter_map(|(&slot, b)| Some((b.sparse.as_ref()?.id(), slot_address(slot)))).collect()
 }
 
 /// The classes of buffer objects a piece is counted by: the vtables of a
@@ -397,7 +495,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -726,6 +824,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
+    // TENSOR: (what is made is read soon.)
+    named(address, plen);
     go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
@@ -1342,6 +1442,69 @@ fn made_bind(bind: u16, kind: Kind, vtable: usize) {
     }
 }
 
+/// TENSOR: where the pieces' memory goes, for the deep log: how many there are and their bytes, the
+/// memory they lie on in steps of 64 KiB, 256 KiB, 1 MiB and 4 MiB, and those whose system copy lies
+/// whole in another's.
+pub(crate) fn census() -> Option<String> {
+    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
+    let (mut held, mut next) = ([0u64; 4], [0u64; 4]);
+    let mut kinds = [[0u64; 2]; 3];
+    let mut ranges: Vec<(usize, std::cmp::Reverse<usize>, bool)> = Vec::new();
+    {
+        let g = state();
+        for (&address, p) in &g.as_ref()?.pieces {
+            for (i, step) in STEPS.iter().enumerate() {
+                let first = (address / step).max(next[i]);
+                let end = (address + p.len).div_ceil(*step);
+                if end > first {
+                    held[i] += (end - first) * step;
+                    next[i] = end;
+                }
+            }
+            kinds[p.kind as usize][0] += 1;
+            kinds[p.kind as usize][1] += p.len;
+            ranges.push((p.system, std::cmp::Reverse(p.system + p.used), p.written));
+        }
+    }
+    // Longest first at each start: a range that ends inside what came before lies in the one that
+    // reaches furthest.
+    ranges.sort_unstable();
+    let (mut inside, mut same, mut written) = ([0u64; 2], [0u64; 2], 0u64);
+    let (mut furthest, mut last) = (0usize, (0usize, 0usize));
+    for &(start, std::cmp::Reverse(end), by_gpu) in &ranges {
+        let bytes = (end - start) as u64;
+        written += u64::from(by_gpu) * bytes;
+        if (start, end) == last {
+            same = [same[0] + 1, same[1] + bytes];
+        } else if end <= furthest {
+            inside = [inside[0] + 1, inside[1] + bytes];
+        }
+        furthest = furthest.max(end);
+        last = (start, end);
+    }
+    let mb = |b: u64| b >> 20;
+    Some(format!(
+        "streamed geometry: placed {} pieces {} MB, vertex copies {} {}, other {} {}; on steps of 64 KiB {} MB, 256 KiB {}, \
+         1 MiB {}, 4 MiB {}; over the very bytes of another {} pieces {} MB, inside a larger one's {} {}; written by \
+         shaders {} MB",
+        kinds[0][0],
+        mb(kinds[0][1]),
+        kinds[1][0],
+        mb(kinds[1][1]),
+        kinds[2][0],
+        mb(kinds[2][1]),
+        mb(held[0]),
+        mb(held[1]),
+        mb(held[2]),
+        mb(held[3]),
+        same[0],
+        mb(same[1]),
+        inside[0],
+        mb(inside[1]),
+        mb(written),
+    ))
+}
+
 /// The frame lines (diagnostics), with the range open.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
@@ -1512,6 +1675,24 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::{CHUNK, LARGE, chunk_of};
+
+    #[test]
+    fn a_chunk_is_a_power_of_two_that_divides_a_large_buffer() {
+        assert_eq!(chunk_of(None), CHUNK);
+        assert_eq!(chunk_of(Some("4096")), 4 << 20);
+        assert_eq!(chunk_of(Some(" 256 ")), 256 << 10);
+        for v in ["", "0", "32", "100", "32768", "1m"] {
+            assert_eq!(chunk_of(Some(v)), CHUNK, "{v:?}");
+        }
+        for kb in [64u64, 256, 1024, 4096, 16384] {
+            assert_eq!(LARGE % (kb << 10), 0);
         }
     }
 }

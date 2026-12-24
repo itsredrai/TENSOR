@@ -980,7 +980,9 @@ impl Drop for Kept {
         if self.staged.resource.is_some()
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
+            // (The title may have released what the view is of: `range`,
+            // found at its making, says whether that was a buffer.)
+            super::host::null_known(&self.view, self.range.is_some(), cpu(heap, self.staged.slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
         }
     }
@@ -1371,6 +1373,58 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
         }
         _ => None,
     }
+}
+
+/// The entry a record names, whose lines the processor was asked for
+/// ([`expect`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Expected(&'static Entry);
+
+/// Asks the processor for what [`quick`] of record `r` will read, and waits
+/// for nothing: the table's entry, which it gives for [`expect_view`], or
+/// the owner of the slot the record carries. A hint alone: what comes of the
+/// record is what comes of it without.
+///
+/// The records of a fill name views that lie anywhere among those the title
+/// has, so the entry of nearly every one is a miss of the processor's caches,
+/// and the kept view behind it is another: in the town 5.5 ms a frame of the
+/// six translators' time, one wait after the other. `crate::draw`'s
+/// `State::stand` asks for a table's all together before it takes the first.
+#[inline]
+pub(crate) fn expect(r: &Record) -> Option<Expected> {
+    let e = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i)?,
+        // (These words are proven where they are used, by [`carried_entry`].)
+        PLACED | MIP if r.carried[3] == ENTRY => PLACED_TABLE.made(r.carried[0])?,
+        PLACED if r.carried[4] != 0 && r.carried[3] != BYTES => {
+            super::expect_line(std::ptr::from_ref(heap()?.owner.get(r.carried[0] as usize)?));
+            return None;
+        }
+        _ => return None,
+    };
+    super::expect_line(&raw const e.key);
+    super::expect_line(&raw const e.view);
+    Some(Expected(e))
+}
+
+/// Asks for the lines of the view the entry keeps, which [`take`] and the
+/// use after it read, and says whether it did: not where `known` says of the
+/// entry's slot ([`numbered`]) that the list needs no more of its view. Reads
+/// the entry, which [`expect`] asked for.
+#[inline]
+pub(crate) fn expect_view(e: Expected, known: impl FnOnce(usize) -> bool) -> bool {
+    let key = e.0.key.load(Relaxed);
+    if key == 0 || numbered(key as u32).is_none_or(known) {
+        return false;
+    }
+    let kept = e.0.view.load(Relaxed).cast_const();
+    if kept.is_null() {
+        return false;
+    }
+    for line in (0..size_of::<Kept>()).step_by(64) {
+        super::expect_line(kept.cast::<u8>().wrapping_add(line));
+    }
+    true
 }
 
 /// A slot carried in a record ([`carry`]).
@@ -2382,6 +2436,69 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
+/// TENSOR: the staging slots of texture views a program that runs once for every pixel took since they were
+/// last read ([`each_texture`]), a bit each.
+static WIDE: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+/// TENSOR: staging slot `n` ([`numbered`]) shows a texture that a compute program reads, or a draw over
+/// the whole target.
+pub(crate) fn read_wide(n: usize) {
+    let Some(heap) = heap() else { return };
+    let words = WIDE.get_or_init(|| (0..(heap.slots as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect());
+    let Some(word) = words.get(n / 64) else { return };
+    let bit = 1 << (n % 64);
+    if word.load(Relaxed) & bit == 0 {
+        word.fetch_or(bit, Relaxed);
+    }
+}
+
+/// TENSOR: `f` for the texture of each staged view the lists of the last frames took (a view none takes is
+/// let go, [`sweep`]), and whether a program that runs for every pixel read it since the last look. Under
+/// the lock of the view's entry: `f` may not make or let go of views.
+pub(crate) fn each_texture(mut f: impl FnMut(&ID3D12Resource, bool)) {
+    let wide = |slot: u32| {
+        let Some(word) = WIDE.get().and_then(|w| w.get(slot as usize / 64)) else { return false };
+        let bit = 1 << (slot % 64);
+        word.load(Relaxed) & bit != 0 && word.fetch_and(!bit, Relaxed) & bit != 0
+    };
+    each_kept(|kept| {
+        if let Some(texture) = kept.staged.resource.as_ref().filter(|_| kept.is_texture) {
+            f(texture, wide(kept.staged.slot));
+        }
+    });
+}
+
+/// TENSOR: `f` for the title's bytes each staged buffer view the lists of the last frames took is of: their
+/// address and how many. Under the same locks as [`each_texture`].
+pub(crate) fn each_buffer(mut f: impl FnMut(u64, u64)) {
+    each_kept(|kept| {
+        if let Some((start, end)) = kept.range.filter(|_| !kept.is_texture) {
+            f(start, end.saturating_sub(start));
+        }
+    });
+}
+
+/// TENSOR: `f` for each staged view the lists of the last frames took.
+fn each_kept(mut f: impl FnMut(&Kept)) {
+    for table in [&TABLE, &PLACED_TABLE] {
+        for page in table.0.iter().filter_map(OnceLock::get).filter(|page| page.live.load(Acquire) != 0) {
+            for e in page.entries.iter().filter(|e| e.used.load(Relaxed) != 0) {
+                // (Busy: a making; seen at the next look.)
+                if let Ok(kept) = e.kept.try_lock()
+                    && let Some(kept) = kept.as_ref()
+                {
+                    f(kept);
+                }
+            }
+        }
+    }
+    for shared in &SHARED {
+        if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            shared.values().for_each(|kept| f(kept));
+        }
+    }
+}
+
 /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
@@ -2713,7 +2830,7 @@ pub(crate) fn line(frames: f64) {
         for shared in &SHARED {
             if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 views.extend(shared.values().map(|k| {
-                    let texture = super::host::is_texture_view(&k.view);
+                    let texture = k.is_texture;
                     let unordered = matches!(k.view, View::Placed(true, ..));
                     let copy = k.resolved.as_ref().map(|(copy, ..)| [copy.window(), copy.owned(), copy.fed()]);
                     (texture, unordered, k.range.map(|r| r.0), copy.unwrap_or([false; 3]))

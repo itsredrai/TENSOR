@@ -461,6 +461,7 @@ struct DxbcSigElem<'a> {
     name: &'a [u8],
     index: u32,
     sys_val: u32,
+    register: u32,
     mask: u8,
     rw_mask: u8,
 }
@@ -482,12 +483,114 @@ fn parse_dxbc_sig(part: &[u8]) -> Option<Vec<DxbcSigElem<'_>>> {
             name,
             index: u32_at(at + 8)?,
             sys_val: u32_at(at + 12)?,
+            register: u32_at(at + 20)?,
             mask: *part.get(at + 24)?,
             rw_mask: *part.get(at + 25)?,
         });
     }
     Some(out)
 }
+
+/// TENSOR: what a pipeline's pixel program reads of its mesh program's vertex outputs ([`outputs_read`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OutputsRead {
+    /// The components read of those stored.
+    read: Vec<larp_shader::emit::ReadOutput>,
+    /// The number of those stored and not read.
+    unread: u32,
+    /// The number of those read and not stored.
+    unstored: u32,
+}
+
+/// TENSOR: what a pipeline's pixel program (`pixel`, its host code; none: the pipeline has no such stage,
+/// and nothing is read) reads of the vertex outputs its mesh program (`mesh`) stores, system values
+/// aside. `None` where the two do not fit as expected.
+fn outputs_read(mesh: &[u8], pixel: Option<&[u8]>) -> Option<OutputsRead> {
+    use larp_shader::{Container, FourCC};
+    let mesh = Container::parse(mesh).ok()?;
+    let outputs = parse_dxbc_sig(mesh.part(FourCC::OSG1)?.data)?;
+    let pixel = match pixel {
+        Some(code) => Some(Container::parse(code).ok()?),
+        None => None,
+    };
+    let inputs = match &pixel {
+        Some(pixel) => parse_dxbc_sig(pixel.part(FourCC::ISG1)?.data)?,
+        None => Vec::new(),
+    };
+    let mut found = OutputsRead::default();
+    for o in outputs.iter().filter(|o| o.sys_val == 0) {
+        // (Of an output the second mask is what is never written; of an input, what is read.)
+        let stored = o.mask & !o.rw_mask;
+        let mut wanted = 0;
+        for i in inputs.iter().filter(|i| i.sys_val == 0 && i.index == o.index && i.name.eq_ignore_ascii_case(o.name)) {
+            if i.register != o.register || i.mask & !o.mask != 0 {
+                return None;
+            }
+            wanted |= i.rw_mask;
+        }
+        found.unread += (stored & !wanted).count_ones();
+        found.unstored += (wanted & !stored).count_ones();
+        if stored & wanted != 0 {
+            let name = std::str::from_utf8(o.name).ok()?.to_owned();
+            found.read.push(larp_shader::emit::ReadOutput { name, index: o.index, mask: stored & wanted });
+        }
+    }
+    Some(found)
+}
+
+/// TENSOR: whether what the host binds for the translation `whole` serves `less`, the same program without
+/// some of its stores: they bind the same, except that too few reads of the title's heap may be left in
+/// `less` for the root view of its bytes (`larp_shader::emit::SLOT_RECORDS`). The code of neither counts.
+fn bound_by(less: &larp_shader::emit::HostShader, whole: &larp_shader::emit::HostShader) -> bool {
+    use larp_shader::emit::{HostShader, SLOT_RECORDS};
+    let mut serves = HostShader { dxil: less.dxil.clone(), ..whole.clone() };
+    if !less.root_srvs.contains(&SLOT_RECORDS) {
+        serves.root_srvs.retain(|&slot| slot != SLOT_RECORDS);
+    }
+    *less == serves
+}
+
+/// TENSOR: the code of mesh program `mesh`, whose translation is `t` with the code `code`, for a pipeline
+/// with the pixel program `pixel`: the same without storing the vertex outputs that program never reads
+/// (`larp_shader::emit::translate_read_by`). `None` where it reads all, for a replacement, whose own source
+/// stores what it stores, for a program no timed run saw at work (`larp_shader::emit::timed`: its pipelines
+/// stay those a driver has built), and with `LARP_MESH_STORE_UNREAD=1`.
+fn code_read_by(mesh: &Shader, t: &Translated, code: &[u8], pixel: Option<&[u8]>) -> Option<Arc<[u8]>> {
+    static STORE_ALL: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_MESH_STORE_UNREAD").is_ok_and(|v| v.trim() == "1"));
+    if t.replaced || *STORE_ALL || !larp_shader::emit::timed(&mesh.container) {
+        return None;
+    }
+    let whole = |why: &str| {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(hash = %mesh.hash, "mesh outputs: all are stored in a pipeline (said once): {why}"));
+        UNREAD[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        None
+    };
+    let Some(OutputsRead { read, unread, .. }) = outputs_read(code, pixel) else {
+        return whole("its pixel program's inputs do not fit them");
+    };
+    if unread == 0 {
+        return None;
+    }
+    let mut made = match crate::shader_cache::host_shader_read_by(&mesh.container, &read) {
+        Ok(made) => made,
+        Err(e) => return whole(&e),
+    };
+    let dxil = std::mem::take(&mut made.dxil);
+    // (Its bindings are the translation's: only stores are left out. The pipeline is bound by those.)
+    if !bound_by(&made, &t.host) {
+        return whole("the translation without the unread ones binds otherwise");
+    }
+    UNREAD[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    UNREAD[1].fetch_add(u64::from(unread), std::sync::atomic::Ordering::Relaxed);
+    Some(Arc::from(dxil))
+}
+
+/// TENSOR: the pipelines whose mesh program stores less than it did ([`code_read_by`]), the components
+/// left out in all of them, and the pipelines where they could not be. Read by the "host pipelines: all
+/// made" line.
+pub(crate) static UNREAD: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether a `RECTANGLES` (`TOPO(19)`) pipeline can bypass `rect_list_gs` and
 /// run in `RectMode::ExpandTriangles`:
@@ -787,6 +890,8 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// TENSOR: the state with the other code of its programs, for the bench (`crate::shader_replace::SECOND`).
+    second: Option<(ID3D12PipelineState, Option<windows::core::IUnknown>)>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -800,19 +905,109 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// The dwords `params` take of the 64 a root signature has: one for each constant and each table, two for
+/// a view.
+fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            // SAFETY: a parameter of constants holds that variant.
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            _ => 2,
+        })
+        .sum()
+}
+
+/// TENSOR: whether a pipeline's table of raw view shifts (`SLOT_SHIFTS`) is bound as a one-view table and
+/// not as a root view: for compute programs. NVIDIA's compiler takes what it reads at an address made with a
+/// word from a root view as different for each lane, and so read each buffer 32 times a wave through the
+/// texture units where a wave needs it once; from a view in a table it sees one value and hoists the reads.
+/// Of the title's programs measured on a GTX 1650 most ran in 0.4 to 0.9 of their time with it, the same
+/// bytes read. In the stages of a draw nothing is hoisted either way and the root view is the cheaper one.
+/// `LARP_SHIFT_TABLE=0`: a root view in all.
+pub(crate) fn shift_table(compute: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    compute && *ON.get_or_init(|| !std::env::var_os("LARP_SHIFT_TABLE").is_some_and(|v| v == "0"))
+}
+
+impl Stage {
+    /// What a bind of the stage reads of it and of its program and plan
+    /// ([`super::expect`]).
+    fn lines(&self, lines: &mut super::Lines) {
+        let t = self.translated();
+        // (The program's cell says at one of its ends whether it holds one.)
+        lines.of(&t.stores);
+        lines.of(&t.stores_by_address);
+        lines.of(&t.host.half_views);
+        lines.of(&t.host.user_data);
+        lines.of(&t.host.user_data[..]);
+        lines.of(&*self.plan);
+        lines.of(&self.plan.tables[..]);
+        for table in &self.plan.tables {
+            lines.of(&table.named_bits[..]);
+            lines.of(&table.slot_bits[..]);
+            lines.of(&table.named[..]);
+            lines.of(&table.halves[..]);
+            lines.of(&table.half_dwords[..]);
+            lines.of(&table.indexed[..]);
+        }
+        lines.of(&self.root_cbvs[..]);
+        lines.of(&self.root_srvs[..]);
+        lines.of(&self.root_uavs[..]);
+    }
+}
+
 impl HostPipeline {
+    /// What a draw or dispatch reads of it ([`super::expect`]).
+    pub(crate) fn lines(&self, lines: &mut super::Lines) {
+        lines.of(&self.compute);
+        lines.of(&self.mesh);
+        lines.of(&self.rects);
+        lines.of(&self.slots);
+        lines.of(&self.stages);
+        lines.of(&self.pso);
+        lines.of(&self.root);
+        lines.of(&self.pso_unk);
+        lines.of(&self.root_unk);
+        lines.of(&self.second);
+        lines.of(&self.stages[..]);
+        for stage in &self.stages {
+            stage.lines(lines);
+        }
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        Self::build(shaders, g, quad, false)
+        let mut made = Self::build(shaders, g, quad, false, true)?;
+        if !quad && shaders.iter().any(|s| crate::shader_replace::has_second(&s.hash, s.stage)) {
+            let second = crate::shader_replace::making_second(|| Self::build(shaders, g, quad, false, true));
+            tracing::info!(?shaders, made = second.is_some(), "a second state to compare with");
+            // (Its bindings are the first one's: the same root signature.)
+            made.second = second.filter(|second| second.root == made.root).map(|second| (second.pso, second.pso_unk));
+        }
+        Some(made)
     }
 
+    /// The state the card runs now, and the same pre-cast.
+    pub(crate) fn now(&self) -> (&ID3D12PipelineState, Option<&windows::core::IUnknown>) {
+        match &self.second {
+            Some((pso, unk)) if crate::shader_replace::SECOND.on() => (pso, unk.as_ref()),
+            _ => (&self.pso, self.pso_unk.as_ref()),
+        }
+    }
+
+    /// (`rooted`: with the root view of the title's heap for the programs that read one,
+    /// `larp_shader::emit::root_records`; without, for a root signature it has no room in, those programs'
+    /// translations that need none.)
     fn build(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
         fallback: bool,
+        rooted: bool,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -873,10 +1068,49 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback)?;
         }
-        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+        let reads_records = |s: &Shader, quad: bool| {
+            translation(s, quad, fallback).is_some_and(|t| t.host.root_srvs.contains(&larp_shader::emit::SLOT_RECORDS))
+        };
+        let mut dxils: Vec<Option<Arc<[u8]>>> = stages
+            .iter()
+            .map(|&(s, _, quad)| {
+                if !rooted && reads_records(s, quad) {
+                    return match crate::shader_cache::host_shader_without_records(&s.container, quad) {
+                        Ok(made) => Some(Arc::from(made.dxil)),
+                        Err(error) => {
+                            tracing::warn!(%error, hash = %s.hash, "host pipeline: a program does not translate without the root view of the title's heap");
+                            None
+                        }
+                    };
+                }
+                crate::shader_replace::second_code(&s.hash, s.stage).or_else(|| s.dxil_bytes(quad, fallback))
+            })
+            .collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
+        }
+        // TENSOR: the mesh program stores only what this pipeline's pixel program reads.
+        if let (Some(ms), Some(Some(code))) = (mesh, dxils.first())
+            && crate::shader_replace::second_code(&ms.hash, ms.stage).is_none()
+        {
+            let pixel = dxils.get(1).and_then(|d| d.as_deref());
+            let t = translation(ms, false, fallback)?;
+            // (Our own programs leave out what no pixel program of the title's list reads: one that reads
+            // it after all gets the translation, which stores it.)
+            if t.replaced && outputs_read(code, pixel).is_some_and(|r| r.unstored > 0) {
+                tracing::warn!(
+                    ?shaders,
+                    "host pipeline: the pixel program reads what the mesh program's replacement does not store, made of \
+                     the translations"
+                );
+                return Self::build(shaders, g, quad, true, rooted);
+            }
+            if (rooted || !reads_records(ms, false))
+                && let Some(less) = code_read_by(ms, t, code, pixel)
+            {
+                dxils[0] = Some(less);
+            }
         }
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
@@ -888,10 +1122,13 @@ impl HostPipeline {
         // stages of a graphics pipeline declare one, share a single root
         // parameter (`SHADER_VISIBILITY_ALL`, bounded by the `DENY_*` flags) to
         // shrink the root signature and skip duplicate root-view binds.
+        // TENSOR: and the title's heap by address (`SLOT_RECORDS`), whose bytes the
+        // feed's copies and shaders write while lists run.
         let is_shared_sys_srv = |slot: u8| {
             slot == larp_shader::emit::SLOT_SHIFTS
                 || slot == larp_shader::emit::SLOT_STRIDES
                 || slot == larp_shader::emit::SLOT_MEMORY
+                || slot == larp_shader::emit::SLOT_RECORDS
         };
         let both_use_sys_srv = |slot: u8| -> bool {
             compute.is_none()
@@ -962,6 +1199,9 @@ impl HostPipeline {
                 ),
             ] {
                 for &slot in slots {
+                    if !rooted && slot == larp_shader::emit::SLOT_RECORDS {
+                        continue;
+                    }
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // A one-view table: the title's root UAVs, a view of
                     // the buffer's host copy whose size bounds the shader's
@@ -971,13 +1211,16 @@ impl HostPipeline {
                     // views, at their bytes in the host copy
                     // (`crate::draw`), and ours (the tables of strides and
                     // of raw view shifts, the directory of title memory by
-                    // address and its fault notes, ray tracing's).
+                    // address and its fault notes, ray tracing's). TENSOR: the
+                    // table of raw view shifts is a one-view table for a compute
+                    // program (`shift_table`).
+                    let shifts = slot == larp_shader::emit::SLOT_SHIFTS && shift_table(compute.is_some());
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && (slot == larp_shader::emit::SLOT_TABLES || shifts)
                     };
                     if tabled {
                         // Descriptors for both `SLOT_TABLES` and root UAV
@@ -988,7 +1231,8 @@ impl HostPipeline {
                         // before `ExecuteCommandLists` and read-only on the
                         // GPU, unlocking scalar/uniform constant-cache loads
                         // on NVIDIA Ampere.
-                        let range_flags = if uav {
+                        // The shifts are written by the CPU while earlier lists run.
+                        let range_flags = if uav || shifts {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                         } else {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
@@ -1088,6 +1332,14 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // TENSOR: more than D3D12 takes, for the root view of the title's heap: as without it.
+        if rooted && root_dwords(&params) > 64 && stages.iter().any(|&(s, _, quad)| reads_records(s, quad)) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(?shaders, "host root signature: no room for the root view of the title's heap, made without (said once)");
+            });
+            return Self::build(shaders, g, quad, fallback, false);
+        }
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
@@ -1110,7 +1362,7 @@ impl HostPipeline {
                     ?shaders,
                     "host root signature: refused with a shader replacement, retrying with the translation"
                 );
-                return Self::build(shaders, g, quad, true);
+                return Self::build(shaders, g, quad, true, rooted);
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -1166,7 +1418,7 @@ impl HostPipeline {
                         "host pipeline: refused with a shader replacement, retrying with the translation"
                     );
                     host.log_messages();
-                    return Self::build(shaders, g, quad, true);
+                    return Self::build(shaders, g, quad, true, rooted);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -1203,6 +1455,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                second: None,
             });
         }
         let Some(g) = g else {
@@ -1253,7 +1506,7 @@ impl HostPipeline {
                         "host mesh pipeline: refused with a shader replacement, retrying with the translation"
                     );
                     host.log_messages();
-                    return Self::build(shaders, Some(g), quad, true);
+                    return Self::build(shaders, Some(g), quad, true, rooted);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
@@ -1284,6 +1537,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                second: None,
             });
         }
 
@@ -1399,7 +1653,7 @@ impl HostPipeline {
                     "host pipeline: refused with a shader replacement, retrying with the translation"
                 );
                 host.log_messages();
-                return Self::build(shaders, Some(g), quad, true);
+                return Self::build(shaders, Some(g), quad, true, rooted);
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -1446,6 +1700,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            second: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2092,6 +2347,320 @@ mod tests {
         let _ = strings_off;
         out.extend_from_slice(&string_buf);
         out
+    }
+
+    #[test]
+    fn a_mesh_program_keeps_what_its_pixel_program_reads() {
+        // (Outputs: the second mask is what is never written. Inputs: what is read.)
+        let mesh = dxbc_container(&[(
+            *b"OSG1",
+            sig_part(&[
+                (b"SV_Position", 0, 1, 0xf, 0),
+                (b"TEXCOORD", 0, 0, 0xf, 0),
+                (b"TEXCOORD", 1, 0, 0x7, 0x4),
+                (b"TEXCOORD", 2, 0, 0xf, 0),
+                (b"SV_ClipDistance", 0, 2, 0x1, 0),
+            ]),
+        )]);
+        let read = |name: &str, index, mask| larp_shader::emit::ReadOutput { name: name.into(), index, mask };
+        let pixel = |inputs: &[(&[u8], u32, u32, u8, u8)]| dxbc_container(&[(*b"ISG1", sig_part(inputs))]);
+        // All of the first (named in small letters), one component of the second, nothing of the third.
+        let some = pixel(&[
+            (b"SV_Position", 0, 1, 0xf, 0x3),
+            (b"texcoord", 0, 0, 0xf, 0xf),
+            (b"TEXCOORD", 1, 0, 0x7, 0x6),
+            (b"TEXCOORD", 2, 0, 0xf, 0),
+        ]);
+        let found = |read, unread, unstored| Some(OutputsRead { read, unread, unstored });
+        assert_eq!(outputs_read(&mesh, Some(&some)), found(vec![read("TEXCOORD", 0, 0xf), read("TEXCOORD", 1, 0x2)], 5, 1));
+        // No pixel program, and one without inputs, read nothing: system values are not counted.
+        assert_eq!(outputs_read(&mesh, None), found(Vec::new(), 10, 0));
+        assert_eq!(outputs_read(&mesh, Some(&pixel(&[]))), found(Vec::new(), 10, 0));
+        // One that reads all leaves nothing to leave out.
+        let all = pixel(&[
+            (b"SV_Position", 0, 1, 0xf, 0xf),
+            (b"TEXCOORD", 0, 0, 0xf, 0xf),
+            (b"TEXCOORD", 1, 0, 0x7, 0x7),
+            (b"TEXCOORD", 2, 0, 0xf, 0xf),
+        ]);
+        assert_eq!(outputs_read(&mesh, Some(&all)).map(|r| (r.unread, r.unstored)), Some((0, 1)));
+        // An input at another register than its output, or wider than it, is not reasoned about.
+        assert_eq!(outputs_read(&mesh, Some(&pixel(&[(b"TEXCOORD", 0, 0, 0xf, 0xf)]))), None);
+        let wider = pixel(&[(b"SV_Position", 0, 1, 0xf, 0), (b"TEXCOORD", 0, 0, 0xf, 0), (b"TEXCOORD", 1, 0, 0xf, 0xf)]);
+        assert_eq!(outputs_read(&mesh, Some(&wider)), None);
+        // Nor is a container without a signature.
+        assert_eq!(outputs_read(&mesh, Some(&dxbc_container(&[]))), None);
+        assert_eq!(outputs_read(&dxbc_container(&[]), None), None);
+    }
+
+    /// The title's programs and pipelines as a run listed them (`super::super::created`: the folder
+    /// `LARP_KNOWN_PIPELINES` names).
+    struct LocalList {
+        /// Each program's container, by the program's hash.
+        programs: std::collections::HashMap<u64, Vec<u8>>,
+        /// Each pipeline's stages (0 vertex, 1 pixel, 5 compute, 7 mesh) with their programs.
+        pipelines: Vec<Vec<(u8, u64)>>,
+        /// `LARP_KNOWN_PART=<k>/<n>`: every n-th from the k-th on is asked for.
+        part: (usize, usize),
+    }
+
+    impl LocalList {
+        fn read() -> LocalList {
+            use larp_shader::emit;
+            let dir = std::path::PathBuf::from(std::env::var_os("LARP_KNOWN_PIPELINES").expect("LARP_KNOWN_PIPELINES names the folder"));
+            let part = std::env::var("LARP_KNOWN_PART").unwrap_or_else(|_| "0/1".into());
+            let part = part.split_once('/').map(|(k, n)| (k.parse().unwrap(), n.parse().unwrap())).unwrap();
+            // (As on a GeForce with the title's heap: the translations read these.)
+            emit::set_view_heap_limit(999_999);
+            emit::set_view_title_limit(606_782);
+            emit::set_host_nvidia(true);
+            emit::set_host_max_wave(32);
+            let entries = |name: &str| {
+                let b = std::fs::read(dir.join(name)).unwrap();
+                let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+                let (mut at, mut out) = (8, Vec::new());
+                while at + 4 <= b.len() && at + 4 + u32_at(at) <= b.len() {
+                    out.push(b[at + 4..at + 4 + u32_at(at)].to_vec());
+                    at += 4 + u32_at(at);
+                }
+                out
+            };
+            let hash = |b: &[u8]| u64::from_be_bytes(blake3::hash(b).as_bytes()[..8].try_into().unwrap());
+            let stage = |b: &[u8]| (b[0], u64::from_le_bytes(b[1..9].try_into().unwrap()));
+            LocalList {
+                programs: entries("created-shaders.bin").into_iter().map(|b| (hash(&b), b)).collect(),
+                pipelines: entries("created-pipelines.bin")
+                    .iter()
+                    .map(|b| (0..usize::from(b[0])).map(|i| stage(&b[1 + 9 * i..])).collect())
+                    .collect(),
+                part,
+            }
+        }
+    }
+
+    /// Runs `each` on every one of `all`, on the machine's threads but two, each with a validator of its own:
+    /// why dxil.dll refuses a container.
+    fn on_all_threads<T: Sync>(all: &[T], each: impl Fn(&T, &mut dyn FnMut(&[u8]) -> Option<String>) + Sync) {
+        use larp_shader::emit::validator::Validator;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1)) {
+                s.spawn(|| {
+                    let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+                    let mut refused = |dxil: &[u8]| validator.validate(&mut dxil.to_vec()).err().map(|e| e.to_string());
+                    while let Some(one) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        each(one, &mut refused);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Every vertex, pixel and mesh program of [`LocalList`] with its reads of the title's heap that are the
+    /// same for a draw through the root view (`larp_shader::emit::root_records`): it is what it was without,
+    /// or binds that view more and dxil.dll takes it wherever it takes the one without; and every pipeline
+    /// has room for it in its root signature.
+    #[test]
+    #[ignore = "reads a local list of the title's pipelines (LARP_KNOWN_PIPELINES=<its folder>)"]
+    fn the_local_list_reads_the_heap_by_root() {
+        use larp_shader::emit::{self, HostShader, SLOT_RECORDS};
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+        use std::sync::Mutex;
+        let list = LocalList::read();
+        let all: BTreeSet<(u8, u64)> =
+            list.pipelines.iter().flatten().copied().filter(|s| matches!(s.0, 0 | 1 | 7)).collect();
+        let known = all.len();
+        let all: Vec<_> = all.into_iter().skip(list.part.0).step_by(list.part.1).collect();
+        println!("{known} programs that draw, {} of them looked at", all.len());
+        // Per stage: programs, those with the root view, those that do not translate, those dxil.dll refuses either way.
+        let counts = Mutex::new(BTreeMap::<u8, [u64; 4]>::new());
+        let made = Mutex::new(HashMap::<(u8, u64), HostShader>::new());
+        on_all_threads(&all, |&(stage, hash), refused| {
+            let add = |i: usize| counts.lock().unwrap().entry(stage).or_default()[i] += 1;
+            add(0);
+            let what = format!("stage {stage} program {hash:016x}");
+            let Some(container) = list.programs.get(&hash) else { return add(2) };
+            let with = emit::translate(container);
+            let without = emit::without_root_records(|| emit::translate(container));
+            let (with, without) = match (with, without) {
+                (Ok(with), Ok(without)) => (with, without),
+                (Err(_), Err(_)) => return add(2),
+                (with, without) => panic!("{what}: translates one way alone: {:?}, {:?}", with.err(), without.err()),
+            };
+            assert!(!without.root_srvs.contains(&SLOT_RECORDS), "{what}");
+            if with.root_srvs.contains(&SLOT_RECORDS) {
+                add(1);
+                assert!(bound_by(&HostShader { dxil: Vec::new(), ..without.clone() }, &HostShader { dxil: Vec::new(), ..with.clone() }), "{what}");
+            } else {
+                assert!(with == without, "{what}: other code without the root view");
+            }
+            if let Some(why) = refused(&with.dxil) {
+                assert!(refused(&without.dxil).is_some(), "{what}: {why}");
+                add(3);
+            }
+            made.lock().unwrap().insert((stage, hash), HostShader { dxil: Vec::new(), ..with });
+        });
+        for (stage, [programs, rooted, untranslated, refused]) in &*counts.lock().unwrap() {
+            println!(
+                "programs of stage {stage}: {programs}, {rooted} with the root view, {untranslated} do not translate, \
+                 {refused} refused either way"
+            );
+        }
+        // The dwords of the pipelines' root signatures (as [`HostPipeline::build`] makes them), of those whose programs
+        // were looked at.
+        let made = made.into_inner().unwrap();
+        let mut most = (0, 0, Vec::new());
+        let (mut seen, mut full) = (0, 0);
+        for stages in &list.pipelines {
+            let of: Option<Vec<&HostShader>> = stages.iter().map(|s| made.get(s)).collect();
+            let Some(of) = of.filter(|of| !of.is_empty()) else { continue };
+            seen += 1;
+            let shared = [emit::SLOT_SHIFTS, emit::SLOT_STRIDES, emit::SLOT_MEMORY, SLOT_RECORDS];
+            let mut dwords = 0;
+            for t in &of {
+                let tabled = t.root_srvs.iter().filter(|&&s| s == emit::SLOT_TABLES).count() + t.root_uavs.len();
+                let views = t.root_cbvs.len() + t.root_srvs.iter().filter(|&&s| s != emit::SLOT_TABLES).count();
+                dwords += t.user_data_dwords() as usize + tabled + 2 * views;
+            }
+            let twice = |slot: &u8| of.len() == 2 && of.iter().all(|t| t.root_srvs.contains(slot));
+            dwords -= 2 * shared.iter().filter(|s| twice(s)).count();
+            full += usize::from(dwords > 64);
+            if dwords > most.0 {
+                most = (dwords, of.iter().filter(|t| t.root_srvs.contains(&SLOT_RECORDS)).count(), stages.clone());
+            }
+        }
+        println!("{seen} pipelines: {full} root signatures of more than 64 dwords, the most {} ({} stages with the root view): {:x?}", most.0, most.1, most.2);
+    }
+
+    /// Writes the translations of the programs `LARP_DUMP_PROGRAMS` names (`<16 hex digits>` or
+    /// `<16 hex digits>.<stage>`, by spaces or commas) under this process' switches into the folder
+    /// `LARP_DUMP_TO`, as `<hash>.<stage>.dxil`: what `LARP_SHADER_AB` takes. The programs are
+    /// [`LocalList`]'s.
+    #[test]
+    #[ignore = "writes translations of a local list's programs (LARP_KNOWN_PIPELINES, LARP_DUMP_PROGRAMS, LARP_DUMP_TO)"]
+    fn the_local_list_writes_its_translations() {
+        use larp_shader::HwStage;
+        let list = LocalList::read();
+        let to = std::path::PathBuf::from(std::env::var_os("LARP_DUMP_TO").expect("LARP_DUMP_TO names a folder"));
+        let names = std::env::var("LARP_DUMP_PROGRAMS").expect("LARP_DUMP_PROGRAMS names programs");
+        std::fs::create_dir_all(&to).unwrap();
+        for name in names.split([' ', ',']).filter(|n| !n.is_empty()) {
+            let hash = u64::from_str_radix(name.split('.').next().unwrap(), 16).unwrap();
+            let Some(container) = list.programs.get(&hash) else {
+                println!("{name}: not in the list");
+                continue;
+            };
+            match larp_shader::emit::translate(container) {
+                Ok(t) => {
+                    let stage = match t.stage {
+                        HwStage::Ps => "pixel",
+                        HwStage::Ms => "mesh",
+                        HwStage::Cs => "compute",
+                        _ => "vertex",
+                    };
+                    std::fs::write(to.join(format!("{hash:016x}.{stage}.dxil")), &t.dxil).unwrap();
+                    println!("{hash:016x}.{stage}: {} bytes, root SRVs {:?}", t.dxil.len(), t.root_srvs);
+                }
+                Err(e) => println!("{name}: {e}"),
+            }
+        }
+    }
+
+    /// The pipelines of [`LocalList`]: each mesh program with each list of outputs its pixel programs read
+    /// translates without the others, binds as before, declares the same outputs and stores just those read;
+    /// dxil.dll takes it, and takes the pixel programs.
+    #[test]
+    #[ignore = "reads a local list of the title's pipelines (LARP_KNOWN_PIPELINES=<its folder>)"]
+    fn the_local_list_stores_what_is_read() {
+        use larp_shader::emit::{self, HostShader, validator::Validator};
+        use std::collections::{BTreeSet, HashSet};
+        use std::sync::Mutex;
+        let LocalList { programs: by, pipelines, part: (k, n) } = LocalList::read();
+        let mut pairs = BTreeSet::new();
+        for stages in &pipelines {
+            let of = |stage| stages.iter().find(|s| s.0 == stage).map(|s| s.1);
+            if let Some(mesh) = of(7) {
+                pairs.insert((mesh, of(1)));
+            }
+        }
+        let known = pairs.len();
+        let pairs: Vec<_> = pairs.into_iter().skip(k).step_by(n).collect();
+        println!("{} programs, {known} pairs, {} of them looked at", by.len(), pairs.len());
+        let (next, seen) = (std::sync::atomic::AtomicUsize::new(0), Mutex::new(HashSet::new()));
+        // (Pairs, variants, components left out, pairs that do not fit, programs that do not translate, variants
+        // dxil.dll refuses for what it refuses the whole translation for.)
+        let counts = Mutex::new([0u64; 6]);
+        std::thread::scope(|s| {
+            for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1)) {
+                s.spawn(|| {
+                    let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+                    let mut refused = |dxil: &[u8]| validator.validate(&mut dxil.to_vec()).err().map(|e| e.to_string());
+                    let add = |i: usize, by: u64| counts.lock().unwrap()[i] += by;
+                    while let Some(&(mesh, pixel)) = pairs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        add(0, 1);
+                        let translate = |hash: u64| by.get(&hash).and_then(|c| emit::translate(c).ok());
+                        let Some(first) = translate(mesh) else {
+                            add(4, 1);
+                            continue;
+                        };
+                        let second = match pixel.map(translate) {
+                            Some(None) => {
+                                add(4, 1);
+                                continue;
+                            }
+                            second => second.flatten(),
+                        };
+                        if let (Some(second), Some(pixel)) = (&second, pixel)
+                            && seen.lock().unwrap().insert((pixel, Vec::new()))
+                        {
+                            assert_eq!(refused(&second.dxil), None, "pixel {pixel:016x}");
+                        }
+                        let Some(OutputsRead { read, unread, .. }) = outputs_read(&first.dxil, second.as_ref().map(|s| &s.dxil[..])) else {
+                            add(3, 1);
+                            continue;
+                        };
+                        if unread == 0 {
+                            continue;
+                        }
+                        let key: Vec<(String, u32, u8)> = read.iter().map(|r| (r.name.clone(), r.index, r.mask)).collect();
+                        if !seen.lock().unwrap().insert((mesh, key)) {
+                            continue;
+                        }
+                        let what = format!("mesh {mesh:016x} for pixel {:016x}", pixel.unwrap_or(0));
+                        let less = emit::translate_read_by(&by[&mesh], &read).unwrap_or_else(|e| panic!("{what}: {e}"));
+                        assert!(bound_by(&HostShader { dxil: Vec::new(), ..less.clone() }, &first), "{what}");
+                        // What it declares is the same; what it stores is what is read, no more and no less.
+                        let written = |dxil: &[u8]| {
+                            let c = larp_shader::Container::parse(dxil).unwrap();
+                            let part = c.part(larp_shader::FourCC::OSG1).unwrap();
+                            let elements = parse_dxbc_sig(part.data).unwrap();
+                            elements.iter().map(|e| (e.name.to_vec(), e.index, e.register, e.mask, e.sys_val, e.mask & !e.rw_mask)).collect::<Vec<_>>()
+                        };
+                        for (was, now) in written(&first.dxil).into_iter().zip(written(&less.dxil)) {
+                            let wanted = read
+                                .iter()
+                                .find(|r| r.index == was.1 && r.name.as_bytes().eq_ignore_ascii_case(&was.0))
+                                .map_or(0, |r| r.mask);
+                            let stored = if was.4 == 0 { was.5 & wanted } else { was.5 };
+                            assert_eq!(now, (was.0, was.1, was.2, was.3, was.4, stored), "{what}");
+                        }
+                        let why = refused(&less.dxil);
+                        if why.is_some() {
+                            assert_eq!(why, refused(&first.dxil), "{what}");
+                            add(5, 1);
+                        }
+                        add(1, 1);
+                        add(2, u64::from(unread));
+                    }
+                });
+            }
+        });
+        let [pairs, variants, unread, unfit, untranslated, refused] = *counts.lock().unwrap();
+        println!(
+            "{pairs} pairs: {variants} variants ({refused} refused as their whole translations are), {unread} components left out in them; \
+             {unfit} pairs do not fit, {untranslated} do not translate"
+        );
+        assert_eq!(unfit, 0);
     }
 
     #[test]

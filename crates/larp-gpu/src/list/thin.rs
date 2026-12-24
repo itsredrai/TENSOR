@@ -174,6 +174,10 @@ fn release_refs(refs: Vec<usize>) {
     }
 }
 
+/// A title list closed with nothing in it that runs is passed over
+/// ([`Front::close`]).
+static PASS_EMPTY: crate::live::Live = crate::live::Live::new("LARP_PASS_EMPTY_LISTS", true);
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
@@ -184,9 +188,17 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
+    /// TENSOR: the title's phase the words not handed over yet were last named for (its text's address, 0:
+    /// none; [`Self::name_phase`]).
+    phase: usize,
+    /// TENSOR: the title's frame they were last said to be of (0: none; [`Self::name_frame`]).
+    frame: u64,
     /// Last object retained for this recording (avoids redundant atomics on
     /// repeated binds of the same PSO/heap).
     last_ref: usize,
+    /// The recording is more than calls that set state ([`is_state`]), or some
+    /// of its words were handed over: a list of ours is made for it.
+    worked: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -228,6 +240,8 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.phase = 0;
+        self.frame = 0;
         self.last_ref = 0;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
@@ -241,10 +255,40 @@ impl Front {
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
+        self.worked = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    /// TENSOR: with the card's time summed, writes down which of the title's phases the calls behind are
+    /// for (`crate::cardzones::title_records` says so on this thread; they are made on another).
+    #[inline]
+    fn name_phase(&mut self) {
+        if !crate::cardzones::times() {
+            return;
+        }
+        let phase = crate::cardzones::recording();
+        let at = phase.map_or(0, |text| text.as_ptr() as usize);
+        if at != self.phase {
+            self.phase = at;
+            self.words.extend([PHASE | 2 << 16, at as u64, phase.map_or(0, |text| text.len() as u64)]);
+        }
+    }
+
+    /// TENSOR: with some programs run only every few frames, writes down the title's frame the calls
+    /// behind are of (`crate::cadence`).
+    #[inline]
+    fn name_frame(&mut self) {
+        if !crate::cadence::on() {
+            return;
+        }
+        let frame = crate::cadence::recorded();
+        if frame != self.frame {
+            self.frame = frame;
+            self.words.extend([FRAME | 1 << 16, frame]);
+        }
     }
 
     #[inline]
@@ -252,6 +296,9 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.worked |= !is_state(op);
+        self.name_phase();
+        self.name_frame();
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -264,6 +311,9 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.worked |= !is_state(op);
+        self.name_phase();
+        self.name_frame();
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -287,8 +337,12 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
+        self.worked = true;
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
+        // (Each chunk names its phase and frame anew: another thread may translate it.)
+        self.phase = 0;
+        self.frame = 0;
         let refs = std::mem::take(&mut self.refs);
         recording.handed.fetch_add(1, Release);
         let schedule = {
@@ -315,8 +369,26 @@ impl Front {
         WORK.notify_one();
     }
 
+    /// The end of the recording.
+    ///
+    /// One with nothing in it that runs is not handed over: a translating
+    /// thread would be woken for it, take a list of ours and open and close
+    /// its host list (25 us of the threads' time a list in the town), only
+    /// for the submission not to send it. It leaves such a list out
+    /// ([`submitted`]), as it left out the host list. (After VODKA 0.8.1.)
     fn close(&mut self) {
         if self.closed {
+            return;
+        }
+        if !self.worked
+            && PASS_EMPTY.on()
+            && let Some(recording) = &self.recording
+        {
+            recording.pass_over();
+            self.closed = true;
+            self.words.clear();
+            release_refs(std::mem::take(&mut self.refs));
+            crate::tablefill::add(crate::tablefill::N::ListsPassed, 1);
             return;
         }
         self.put(CLOSE, &[]);
@@ -492,6 +564,20 @@ impl Recording {
         self.done.load(Acquire)
     }
 
+    /// Done as it is, with no list of ours: its title list was closed with
+    /// nothing in it that runs, and none of its words was handed over.
+    fn pass_over(&self) {
+        let mut inner = held(&self.inner);
+        debug_assert!(!inner.scheduled && inner.back == 0 && inner.chunks.is_empty());
+        inner.closed = true;
+        self.done.store(true, Release);
+        let wake = self.waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
+    }
+
     /// The list of ours it went to (null: none yet).
     fn back(&self) -> This {
         let p = self.back_ptr.load(Acquire);
@@ -621,7 +707,9 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
+            let began = std::time::Instant::now();
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            crate::host::note_hitch_most(crate::host::HITCH_PIECE, began.elapsed().as_micros() as u64);
             prev = Some((chunk, closed));
         }
     }
@@ -1122,8 +1210,35 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+/// TENSOR: the title's phase the calls behind are for: a `&'static str`'s address (0: none) and length.
+const PHASE: u64 = after(22);
+/// TENSOR: the title's frame the calls behind are of (`crate::cadence`; 0: not known).
+const FRAME: u64 = after(23);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+/// Whether the call `op` does no more than set what later calls of the same
+/// list are made with: with nothing behind it that runs, nobody can tell
+/// that it was not made. Not so a pipeline, whose first use is noted, a
+/// topology, which may be warned of, a table, whose layout is noted, and
+/// targets, which other parts of the layer look at. (After VODKA 0.8.1,
+/// `is_pure_state_op`.)
+const fn is_state(op: u64) -> bool {
+    const COMPUTE_CONSTANT: u64 = Plain::COMPUTE_CONSTANT as u64;
+    const GRAPHICS_CONSTANT: u64 = Plain::GRAPHICS_CONSTANT as u64;
+    const STENCIL_REF: u64 = Plain::STENCIL_REF as u64;
+    const DEPTH_BOUNDS: u64 = Plain::DEPTH_BOUNDS as u64;
+    const QUAD_MASK: u64 = Plain::QUAD_MASK as u64;
+    const COMPUTE_VIEW: u64 = Plain::COMPUTE_VIEW as u64;
+    const GRAPHICS_VIEW: u64 = Plain::GRAPHICS_VIEW as u64;
+    match op {
+        RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS
+        | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW | COMPUTE_CONSTANT | GRAPHICS_CONSTANT => true,
+        // (Diagnostics count them, or note who made them, as they are translated.)
+        STENCIL_REF | DEPTH_BOUNDS | QUAD_MASK | COMPUTE_VIEW | GRAPHICS_VIEW => !cfg!(feature = "diagnostics"),
+        _ => false,
+    }
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1484,6 +1599,19 @@ extern "system" fn copy_texture_region_x(
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    let named = crate::cardzones::times().then(|| crate::cardzones::title_records(None));
+    let frame = crate::cadence::on().then(|| crate::cadence::translate_for(0));
+    let done = translate_calls(list, stream, abandoned);
+    if let Some(before) = frame {
+        crate::cadence::translate_for(before);
+    }
+    if let Some(before) = named {
+        crate::cardzones::title_records(before);
+    }
+    done
+}
+
+fn translate_calls(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     while i < stream.len() {
@@ -1506,6 +1634,18 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            continue;
+        }
+        if op == FRAME {
+            crate::cadence::translate_for(w[0]);
+            continue;
+        }
+        if op == PHASE {
+            // SAFETY: written by [`Front::name_phase`] from a `&'static str`.
+            let text = (w[0] != 0).then(|| unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(w[0] as *const u8, w[1] as usize))
+            });
+            crate::cardzones::title_records(text);
             continue;
         }
         if run_plain(op, list, w) {
@@ -1863,6 +2003,72 @@ mod upload_tests {
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
         assert_eq!(list.thin.unrecorded.len(), 1);
         assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+    }
+
+    /// A list closed with nothing in it that runs is done with no list of
+    /// ours, and a submission leaves it out; one that draws, or whose words
+    /// went to a translating thread before its end, is translated as ever.
+    #[test]
+    fn a_list_with_nothing_to_run_is_passed_over_and_no_other() {
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&raw mut *list).cast_const().cast();
+        let recording = |this| thin::front(this).recording.clone().unwrap();
+        for round in 0..2 {
+            assert_eq!(super::list_reset(this, this, std::ptr::null()), S_OK);
+            super::graphics_constant(this, 1, 7, 0);
+            super::compute_constant(this, 0, 7, 3);
+            let empty = recording(this);
+            assert!(!empty.done());
+            if round == 0 {
+                assert_eq!(super::list_close(this), S_OK);
+            }
+            // (The second time the submission closes it.)
+            assert!(super::submitted(&[this]).is_empty());
+            assert!(empty.done() && empty.back().is_null() && list.thin.words.is_empty() && list.thin.closed);
+            assert!(super::submitted(&[this, this]).is_empty(), "and again");
+            assert!(super::for_external(this).is_null());
+        }
+        for handed_before in [false, true] {
+            assert_eq!(super::list_reset(this, this, std::ptr::null()), S_OK);
+            let full = recording(this);
+            // (As if a translating thread were on it: nothing is queued.)
+            super::held(&full.inner).scheduled = true;
+            if handed_before {
+                list.thin.hand_over();
+            } else {
+                super::draw(this, 3, 1, 0, 0);
+            }
+            assert_eq!(super::list_close(this), S_OK);
+            assert!(!full.done());
+            let handed = super::held(&full.inner).chunks.len();
+            assert_eq!(handed, 1 + usize::from(handed_before));
+            assert_eq!(super::held(&full.inner).chunks[handed - 1].last(), Some(&super::CLOSE));
+        }
+    }
+
+    #[test]
+    fn the_calls_an_empty_list_may_hold_set_state_alone() {
+        use super::*;
+        for op in [
+            RESET, CLOSE, VIEWPORTS, SCISSORS, BLEND_FACTOR, HEAPS, COMPUTE_CONSTANTS, GRAPHICS_CONSTANTS, INDEX_BUFFER,
+            VERTEX_BUFFERS, ROOT_VIEW, Plain::COMPUTE_CONSTANT as u64, Plain::GRAPHICS_CONSTANT as u64,
+        ] {
+            assert!(is_state(op), "{op}");
+        }
+        for op in [
+            Plain::STENCIL_REF as u64, Plain::DEPTH_BOUNDS as u64, Plain::QUAD_MASK as u64, Plain::COMPUTE_VIEW as u64,
+            Plain::GRAPHICS_VIEW as u64,
+        ] {
+            assert_eq!(is_state(op), !cfg!(feature = "diagnostics"), "{op}");
+        }
+        for op in [
+            Plain::TOPOLOGY as u64, Plain::END as u64 + 19, Plain::END as u64 + 20, Plain::END as u64 + 21, UPLOAD, BARRIER, BARRIER_GROUPS, TARGETS,
+            CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, TABLE, PHASE, FRAME, u64::MAX,
+        ] {
+            assert!(!is_state(op), "{op}");
+        }
+        // Every plain call from the pipeline on: draws, dispatches, copies, queries, writes, waits.
+        assert!((Plain::SET_PIPELINE as u64..Plain::END as u64).all(|op| !is_state(op)));
     }
 
     #[test]

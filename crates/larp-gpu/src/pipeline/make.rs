@@ -1545,27 +1545,13 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let count = format!("{made} / {of}");
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
-        columns: COLUMNS,
-        rows: vec![
-            Row {
-                band: Band::Plain,
-                spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
-                ],
-            },
-            Row {
-                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
-                spans: Vec::new(),
-            },
-        ],
+/// The progress panel: how far it is, and a bar under it.
+fn progress_panel(made: u64, of: u64) -> crate::overlay::Notice {
+    crate::overlay::Notice::Progress {
+        headline: if crate::overlay::russian() { "Собираем шейдеры" } else { "Preparing shaders" }.into(),
+        detail: None,
+        done: Some((made, of)),
+        warning: None,
     }
 }
 
@@ -1979,51 +1965,46 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
     }
 }
 
-/// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
-/// cap extra workers (`worker >= 2`) if Windows commit headroom OR available
-/// physical RAM drops below 2 GiB until both recover above 3 GiB (or bulk
-/// compilation ends), preventing OOM / pagefile thrashing without deadlocking
-/// popped jobs.
-fn wait_for_commit_headroom(worker: usize) {
-    const RESUME_BYTES: u64 = 3 << 30;
-    const SAMPLE_STRIDE: u64 = 8;
+/// TENSOR: how many workers may compile at once with this much commit and physical memory left.
+///
+/// The bulk compile used to fall to two workers under 2 GiB of commit and stay there until
+/// 3 GiB were free. A 16 GB PC with a browser open idles between the two, so it compiled its
+/// whole first run on two threads. One more worker per [`STEP`] over [`RESERVE`] lets the
+/// compile use what there is, and gives workers up one at a time as memory runs out.
+fn workers_for_memory(commit: u64, phys: u64, phys_low: u64) -> usize {
+    const RESERVE: u64 = 1280 << 20;
+    const STEP: u64 = 256 << 20;
+    let spare = commit.saturating_sub(RESERVE).min(phys.saturating_sub(phys_low));
+    THROTTLED_WORKERS + usize::try_from(spare / STEP).unwrap_or(usize::MAX - THROTTLED_WORKERS)
+}
 
-    static CHECKS: AtomicU64 = AtomicU64::new(0);
-    static THROTTLED: AtomicBool = AtomicBool::new(false);
+/// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation, holds worker
+/// `worker` while memory has no room for it ([`workers_for_memory`]), so that the compile
+/// cannot run Windows out of commit. The first [`THROTTLED_WORKERS`] never wait.
+fn wait_for_commit_headroom(worker: usize) {
     static WARNED: AtomicBool = AtomicBool::new(false);
 
     if worker < THROTTLED_WORKERS {
         return;
     }
-    let already = THROTTLED.load(Ordering::Relaxed);
-    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
-        return;
-    }
-    let Some((mut commit, mut phys)) = avail_memory_headroom() else {
-        return;
-    };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= phys_low_bytes() {
-        return;
-    }
-    THROTTLED.store(true, Ordering::Relaxed);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            avail_commit_mb = commit >> 20,
-            avail_phys_mb = phys >> 20,
-            "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
-        );
-    }
-    while (commit < RESUME_BYTES || phys < phys_low_bytes() + (1 << 30)) && bulk_building() {
-        std::thread::sleep(Duration::from_millis(100));
-        match avail_memory_headroom() {
-            Some((c, p)) => {
-                commit = c;
-                phys = p;
-            }
-            None => break,
+    while bulk_building() {
+        let Some((commit, phys)) = avail_memory_headroom() else {
+            return;
+        };
+        let allowed = workers_for_memory(commit, phys, phys_low_bytes());
+        if worker < allowed {
+            return;
         }
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                avail_commit_mb = commit >> 20,
+                avail_phys_mb = phys >> 20,
+                workers = allowed,
+                "host pipeline workers: low Windows memory headroom; fewer workers compile until programs free some"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    THROTTLED.store(false, Ordering::Relaxed);
 }
 
 /// Whether bulk startup/loading pipeline compilation is active (menu hold or
@@ -2032,7 +2013,7 @@ fn wait_for_commit_headroom(worker: usize) {
 /// starve or EcoQoS-throttle compilation; during gameplay they drop back to
 /// below-normal so stray compiles never preempt title render/audio threads.
 /// The blob writers follow it too (`super::blobs`).
-pub(super) fn bulk_building() -> bool {
+pub(crate) fn bulk_building() -> bool {
     HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
 }
 
@@ -2366,6 +2347,16 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+        let unread = &super::host::UNREAD;
+        tracing::info!(
+            pipelines = unread[0].load(Ordering::Relaxed),
+            components = unread[1].load(Ordering::Relaxed),
+            left_whole = unread[2].load(Ordering::Relaxed),
+            "mesh outputs: not stored where the pixel program does not read them"
+        );
+        let (from_cache, ran) = crate::shader_cache::counts();
+        let [taken_over, compared, unlike] = crate::shader_cache::taken_over();
+        tracing::info!(from_cache, translated = ran - taken_over, taken_over, compared, unlike, "shader translations so far");
     }
 }
 
@@ -2392,6 +2383,21 @@ mod tests {
         }
         assert!(retention(" BASE ") == Retention::Base);
         assert!(retention("all") == Retention::All);
+    }
+
+    #[test]
+    fn bulk_workers_follow_the_memory_left() {
+        let mib = |n: u64| n << 20;
+        let workers = |commit, phys| workers_for_memory(mib(commit), mib(phys), mib(1024));
+        // Next to nothing left: the two that always run.
+        assert_eq!(workers(500, 8000), THROTTLED_WORKERS);
+        assert_eq!(workers(8000, 500), THROTTLED_WORKERS);
+        // What a 16 GB PC with a browser open has: more than two.
+        assert_eq!(workers(1842, 6884), 4);
+        assert_eq!(workers(2048, 6884), 5);
+        // Room for all, and never fewer with more memory.
+        assert!(workers(8000, 8000) >= 24);
+        assert!((0..8000).step_by(100).map(|c| workers(c, 8000)).is_sorted());
     }
 
     #[test]

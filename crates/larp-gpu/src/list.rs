@@ -251,6 +251,8 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    // TENSOR: (What is recorded there may look at any texture.)
+    host.give_twins(true);
     host.note_gpu_work();
     host.bump_indirect_epoch();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -451,6 +453,8 @@ fn cut(this: This, wait: ValueWait) {
     };
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
+    // TENSOR: (Behind what the title recorded so far.)
+    fresh.goes_on(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -556,6 +560,8 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     };
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
+    // TENSOR: (Behind what the title recorded so far.)
+    fresh.goes_on(current);
     current.end_at_write();
     current.close();
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2433,7 +2439,7 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::draw::count_call(false);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2518,16 +2524,17 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::draw::count_call(true);
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::draw::calls();
+    let since = |k: usize| now[k].saturating_sub(BEFORE[k].swap(now[k], Relaxed));
+    (since(0), since(1))
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when

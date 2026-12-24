@@ -5,6 +5,13 @@ use std::time::{Duration, Instant};
 
 /// Looks for views, then the thread ends.
 const LOOKS: u32 = 5;
+/// TENSOR: between two looks while the title loads, for this long at least, and on while its pipelines are made by the
+/// thousand, for this long at most. The driver reads its cache through the views as they are made: with the first look
+/// a minute after the start a PC of 16 GB had 180 to 500 MB of memory free for that whole minute, and Windows put
+/// other programs' pages, and the title's, on the disk to go on.
+const LOADING_EVERY: Duration = Duration::from_secs(5);
+const LOADING_LEAST: Duration = Duration::from_secs(90);
+const LOADING_MOST: Duration = Duration::from_secs(15 * 60);
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
@@ -56,6 +63,9 @@ fn run(every: u64, trim: bool) {
     // or D3D12 threads on 6C/12T CPUs.
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+    }
+    if trim {
+        while_loading();
     }
     let mut done: Vec<CacheView> = Vec::new();
     for look in 1..=LOOKS {
@@ -113,6 +123,30 @@ fn run(every: u64, trim: bool) {
             t0.elapsed().as_millis(),
         );
     }
+}
+
+/// Takes the views out of the working set again and again while the title loads. What the driver reads there once more
+/// it finds in memory all the same: the pages stay on the system's standby list until something needs their room.
+fn while_loading() {
+    let from = Instant::now();
+    let (mut looks, mut skipped, mut mapped, mut took) = (0u32, 0u64, 0u64, Duration::ZERO);
+    while from.elapsed() < LOADING_LEAST || crate::pipeline::bulk_building() && from.elapsed() < LOADING_MOST {
+        std::thread::sleep(LOADING_EVERY);
+        let began = Instant::now();
+        let views = find();
+        skipped += views.iter().map(take_out).sum::<u64>();
+        mapped = views.iter().map(|view| view.len as u64).sum();
+        looks += 1;
+        took += began.elapsed();
+    }
+    tracing::info!(
+        looks,
+        skipped,
+        mapped_mb = mapped >> 20,
+        took_ms = took.as_millis() as u64,
+        seconds = from.elapsed().as_secs(),
+        "driver shader cache: taken out of the working set while the title loaded (LARP_DRIVER_CACHE_TRIM)"
+    );
 }
 
 fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
