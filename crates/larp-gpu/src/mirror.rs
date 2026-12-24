@@ -120,8 +120,8 @@ const VIEWS: u32 = 64;
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0)), UAV(u1), UAV(u2)"
 #define CELLS (64 * 36)
-#define PX 160
-#define POINTS_READY (PX * 90 * 3)
+// (The points' grid is beside the readiness: `crate::ambient` `grid`.)
+#define POINTS_READY (160 * 90 * 3)
 cbuffer Set : register(b0) { float level; float decode; float constant; float spare; };
 Texture2D<float4> colour : register(t0);
 RWStructuredBuffer<float4> cells : register(u1);
@@ -154,7 +154,8 @@ Corner corner(uint i : SV_VertexID) {
     }
     float3 sum = 0.0;
     for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
-        uint at0 = ((y * 10 + 5) * PX + x * 10 + 5) * 3;
+        uint2 at = uint2((float2(x, y) + 0.5) / float2(16, 9) * points[POINTS_READY].yz);
+        uint at0 = (at.y * uint(points[POINTS_READY].y) + at.x) * 3;
         float3 l = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
         sum += any(isnan(l)) || any(isinf(l)) ? 0.0 : max(l, 0.0);
     }

@@ -364,6 +364,11 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
 /// buffer, the depth plane's is drawn into the plane by a pass of ours
 /// (`HostList::twin_out`). Unordered access views of a multisampled
 /// texture stay null.
+///
+/// TENSOR: made at the first use of its texture through unordered access
+/// ([`twin_now`]), not with the texture. A world's 314 depth textures (the
+/// shadow maps of its lights, most of them) each had one from the start,
+/// 178 MB of the card's memory, and in a minute shaders were given 34.
 pub(crate) struct Twin {
     /// The colour texture.
     pub(crate) colour: std::sync::Arc<HostTexture>,
@@ -385,6 +390,19 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+    /// TENSOR: the frames presented by its last use ([`twin_now`]).
+    used: std::sync::atomic::AtomicU64,
+    /// TENSOR: nothing uses it for now, and the system knows it as one of
+    /// the first to move out of the card's memory ([`twins_priority`]).
+    idle: std::sync::atomic::AtomicBool,
+}
+
+impl Twin {
+    /// TENSOR: the bytes of its textures (without the buffer a stencil
+    /// plane is copied through).
+    fn bytes(&self) -> u64 {
+        self.colour.bytes + self.plane.as_ref().map_or(0, |p| p.bytes)
+    }
 }
 
 impl Drop for Twin {
@@ -405,6 +423,369 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// TENSOR: whether a depth texture's colour twin is made at the first use
+/// that needs it, and one nothing uses is among the first to leave the
+/// card's memory (`LARP_LAZY_TWINS`, default on). Off: made with its
+/// texture, and kept on the card like every texture shaders write.
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_LAZY_TWINS",
+        "colour twins of depth textures made at their first use",
+    )
+}
+
+/// TENSOR: for [`twins_line`]: the depth textures whose twin is not made
+/// yet and the bytes of their host copies (about what the twins would
+/// take); and the twins made since the start, at a use and with their
+/// texture.
+static TWINS_LATE: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// TENSOR: for [`twins_line`], since the start: the barriers that took a
+/// depth texture out of unordered access before a use needed its twin, and
+/// made none ([`twin_unwritten`]); and those of them whose list was given
+/// what a twin made meanwhile holds when it was submitted
+/// (`crate::host::HostList::leaves_twin`).
+pub(crate) static TWINS_LEFT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// TENSOR: the twins made so far, while they live, for [`twins_line`].
+static TWINS_MADE: std::sync::Mutex<Vec<std::sync::Weak<Twin>>> = std::sync::Mutex::new(Vec::new());
+
+/// TENSOR: the colour twin of `this`, for a use of the texture through
+/// unordered access that a list recorded now makes: the twin is made here
+/// if no use needed it before. `None` for a texture that gets none. Every
+/// such use asks here:
+/// - an entry of the title's barriers that names unordered access
+///   (`crate::barriers`): it stands ahead of whatever writes the texture,
+///   by a heap slot a shader picks itself too (one that only takes the
+///   texture out of unordered access stands behind the writes, and asks
+///   [`twin_unwritten`] first; one whose copy into the twin is put off,
+///   `crate::twins`, leaves the twin to the first command that may look at
+///   it, or to the close of its list);
+/// - an unordered view of it in a table a draw or dispatch binds, or in a
+///   heap slot made for one (`crate::descriptor::host`, through
+///   [`twin_resource`] and [`host_side_written`]);
+/// - a legacy barrier on its unordered writes (`crate::list`).
+///
+/// The heap slots that waited for the twin are made before the next
+/// submission, so before the list recorded now can run
+/// (`crate::descriptor::make_waiting`).
+pub(crate) fn twin_now(this: This) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let (host, twin) = host_side(this)?;
+    let twin = twin.or_else(|| {
+        let r = resource(this);
+        if !r.host.twin_waits.load(Acquire) {
+            // (It gets none, or another thread made it since `host_side`.)
+            return r.host.late.get().cloned();
+        }
+        let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !r.host.twin_waits.load(Relaxed) {
+            return r.host.late.get().cloned();
+        }
+        let twin = twin_texture(&r.desc, &host.texture);
+        if let Some(twin) = &twin {
+            let _ = r.host.late.set(twin.clone());
+            let _ = host.late_twin.set(twin.clone());
+            TWINS_LATE[2].fetch_add(1, Relaxed);
+        }
+        TWINS_LATE[0].fetch_sub(1, Relaxed);
+        TWINS_LATE[1].fetch_sub(host.bytes, Relaxed);
+        // (One the host refuses is not tried again: its views stay null,
+        // as those of one refused with its texture.)
+        r.host.twin_waits.store(false, Release);
+        crate::descriptor::texture_made(this as usize);
+        twin
+    })?;
+    twin.used.store(crate::queue::presented(), Relaxed);
+    if twin.idle.load(Relaxed) {
+        twins_priority(std::slice::from_ref(&twin), false);
+    }
+    Some(twin)
+}
+
+/// TENSOR: whether `this` is a depth texture whose colour twin waits for
+/// the first use that needs it ([`twin_now`]): an unordered view of it has
+/// nothing to show yet.
+pub(crate) fn twin_waits(this: This) -> bool {
+    !this.is_null() && resource(this).host.twin_waits.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// TENSOR: whether a barrier that takes a depth texture out of unordered
+/// access leaves its colour twin unmade if no use needed one before
+/// (`LARP_SKIP_UNWRITTEN_TWINS`, default on). Off: that barrier makes it.
+fn skip_unwritten_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_SKIP_UNWRITTEN_TWINS",
+        "no colour twin for a depth texture only taken out of unordered access",
+    )
+}
+
+/// TENSOR: whether `this`, a depth texture with host copy `copy` that a
+/// barrier of the title's takes out of unordered access, goes on without
+/// its colour twin: every use through unordered access read so far would
+/// have made it ([`twin_now`]), so there is nothing to copy out of it.
+/// Uses in lists that are not read yet are the list's to see to, when it is
+/// submitted (`crate::host::HostList::leaves_twin`): for textures of one
+/// plane, whose twin is given back by a plain copy.
+pub(crate) fn twin_unwritten(this: This, copy: &HostTexture) -> bool {
+    copy.shape[2] == 1 && twin_waits(this) && skip_unwritten_twins()
+}
+
+/// TENSOR: tells the system which way `twins` go when the card's memory is
+/// short: out of it before others (`idle`: nothing uses them), or last, as
+/// every texture shaders write (`crate::hostmem` `keep_on_card`). What a
+/// twin holds counts only between two barriers of the title's, so an idle
+/// one in the PC's memory costs a frame nothing.
+fn twins_priority(twins: &[std::sync::Arc<Twin>], idle: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    if crate::hostmem::hot_level() == 0 {
+        return;
+    }
+    let _saying = SAYING.lock().unwrap_or_else(|e| e.into_inner());
+    // (The buffer a stencil plane is copied through is left as it is: it
+    // may be a piece of a heap, whose priority D3D12 refuses to set.)
+    let textures: Vec<Option<ID3D12Pageable>> = twins
+        .iter()
+        .filter(|t| t.idle.swap(idle, Relaxed) != idle)
+        .flat_map(|t| std::iter::once(&t.colour).chain(&t.plane))
+        .filter_map(|t| t.texture.cast::<ID3D12Pageable>().ok())
+        .map(Some)
+        .collect();
+    say_priority(&textures, idle);
+}
+
+/// TENSOR: held from the marks of what is idle to the call that says it: of
+/// two threads that say different things of one texture, the system hears
+/// last the one whose mark stays.
+static SAYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// TENSOR: tells the system which way `textures`, live committed ones, go:
+/// [`twins_priority`].
+fn say_priority(textures: &[Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>], idle: bool) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    if textures.is_empty() {
+        return;
+    }
+    let device = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok());
+    let Some(device) = device else {
+        return;
+    };
+    // (Under the streamed textures, which are LOW and which the card reads every frame.)
+    let priority = if idle { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
+    let priorities = vec![priority; textures.len()];
+    // SAFETY: live committed textures, and a priority for each.
+    let told = unsafe {
+        device.SetResidencyPriority(textures.len() as u32, textures.as_ptr(), priorities.as_ptr())
+    };
+    if let Err(e) = told {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %e,
+                idle,
+                "depth twins: the system refused a residency priority (said once)"
+            )
+        });
+    }
+}
+
+/// TENSOR: the frames with no use after which a twin counts as idle (ten
+/// seconds at 30 a second): shadow maps are written in turns, a few of them
+/// a frame.
+const TWIN_IDLE: u64 = 300;
+
+/// TENSOR: whether a twin last used when `used` frames had been presented
+/// is idle now that `now` have.
+fn twin_idle(used: u64, now: u64) -> bool {
+    now.saturating_sub(used) > TWIN_IDLE
+}
+
+/// TENSOR: whether a depth texture the title only took out of the unordered access layout it was made in goes
+/// without a host texture until something uses it (`crate::unmade`).
+static DEPTHS_AT_USE: crate::live::Live = crate::live::Live::new("LARP_DEPTHS_AT_USE", true);
+
+/// TENSOR: whether lists keep such barriers now ([`owed_barriers`]). (Not where a texture's colour twin is
+/// made with it, or by that barrier.)
+pub(crate) fn depths_at_use() -> bool {
+    DEPTHS_AT_USE.on() && lazy_twins() && skip_unwritten_twins()
+}
+
+/// TENSOR: what a depth texture without a host texture owes it.
+pub(crate) type Owing = crate::unmade::Unmade<HostTexture, crate::barriers::Owed>;
+
+/// TENSOR: whether lists may owe a texture described by `desc` a barrier: one with a colour twin that waits,
+/// of one plane.
+fn may_be_owed(desc: &ResourceDesc) -> bool {
+    twin_may_wait(desc) && twin_family(desc).is_some_and(|(_, stencil)| !stencil)
+}
+
+fn owing(desc: &ResourceDesc) -> std::sync::Arc<Owing> {
+    std::sync::Arc::new(Owing::new(footprint(desc).map_or(0, |f| f.size)))
+}
+
+/// TENSOR: a list reads a barrier that takes title texture `this` out of host layout `before` and out of
+/// unordered access, ahead of all its commands: where to keep the barrier, if `this` is a depth texture that
+/// has no host texture, needs none for it and is in that layout since it was made (`crate::unmade`). None:
+/// the barrier makes the host texture, as any other.
+pub(crate) fn owed_barriers(this: This, before: u32) -> Option<std::sync::Arc<Owing>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.host.made.get().is_some() || !may_be_owed(&r.desc) || before != crate::barriers::made_in(r.host.layout, true) {
+        return None;
+    }
+    let host = &r.host;
+    if [&host.refused, &host.placed, &host.evented, &host.locked, &host.host_written].iter().any(|of| of.load(Relaxed)) {
+        return None;
+    }
+    // (A member of the alias pool has no memory of its own to save.)
+    if let Backing::Address(at) = r.backing
+        && crate::regions::pool_range_of(at as usize).is_some()
+    {
+        return None;
+    }
+    let unmade = host.unmade.get_or_init(|| owing(&r.desc));
+    unmade.may_owe().then(|| unmade.clone())
+}
+
+/// TENSOR: the barriers whose lists had run when their depth texture was made ([`hosted`]), in the title's
+/// order. They stand between the texture's making and its first use, so ahead of the next submission.
+static RAN: std::sync::Mutex<Vec<(std::sync::Arc<HostTexture>, crate::barriers::Owed)>> = std::sync::Mutex::new(Vec::new());
+
+/// TENSOR: those since the last call, for `crate::host` `pool_init_send`.
+pub(crate) fn take_ran() -> Vec<(std::sync::Arc<HostTexture>, crate::barriers::Owed)> {
+    std::mem::take(&mut *RAN.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// TENSOR: whether a depth texture no list named for [`TWIN_IDLE`] frames is among the first to leave the
+/// card's memory ([`idle_depths`]).
+static IDLE_DEPTHS: crate::live::Live = crate::live::Live::new("LARP_IDLE_DEPTHS", true);
+
+/// TENSOR: the title's depth textures with memory of their own, while they live, for [`idle_depths`].
+static DEPTHS: std::sync::Mutex<Vec<std::sync::Weak<HostTexture>>> = std::sync::Mutex::new(Vec::new());
+
+/// TENSOR: as [`twins_priority`], for depth textures.
+fn depths_priority<'a>(depths: impl IntoIterator<Item = &'a HostTexture>, idle: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    use windows::core::Interface;
+    if crate::hostmem::hot_level() == 0 {
+        return;
+    }
+    let _saying = SAYING.lock().unwrap_or_else(|e| e.into_inner());
+    let textures: Vec<Option<ID3D12Pageable>> = depths
+        .into_iter()
+        .filter(|d| d.idle.swap(idle, Relaxed) != idle)
+        .filter_map(|d| d.texture.cast::<ID3D12Pageable>().ok())
+        .map(Some)
+        .collect();
+    say_priority(&textures, idle);
+}
+
+/// TENSOR: with the frame-rate line, as [`twins_line`]: the title's depth textures no list named for
+/// [`TWIN_IDLE`] frames (drew into, read through a table, copied, or moved to another layout) go to the
+/// front of what may leave the card's memory; a list that names one brings it back
+/// ([`HostTexture::named`]). The title makes the shadow maps of all its lights at the start, 312 of them,
+/// 169 MB, and uses a few at a time. (One a shader picks from the heap by a number it computed is not seen:
+/// it is then read where it lies.)
+pub(crate) fn idle_depths() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::cardmem::tight_budget() {
+        return;
+    }
+    let depths: Vec<std::sync::Arc<HostTexture>> = {
+        let mut all = DEPTHS.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|d| d.strong_count() != 0);
+        all.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let now = crate::queue::presented();
+    let on = IDLE_DEPTHS.on();
+    let is_idle = |d: &&std::sync::Arc<HostTexture>| on && twin_idle(d.used.load(Relaxed), now);
+    depths_priority(depths.iter().filter(|d| !is_idle(d)).map(|d| &**d), false);
+    depths_priority(depths.iter().filter(is_idle).map(|d| &**d), true);
+    let idle: Vec<_> = depths.iter().filter(is_idle).collect();
+    static SAID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if idle.len().abs_diff(SAID.load(Relaxed)) < 16 {
+        return;
+    }
+    SAID.store(idle.len(), Relaxed);
+    tracing::info!(
+        "depth textures: {} with memory of their own, {} MB; {} of them, {} MB, named by no list for {TWIN_IDLE} frames: \
+         first to leave the card's memory",
+        depths.len(),
+        depths.iter().map(|d| d.bytes).sum::<u64>() >> 20,
+        idle.len(),
+        idle.iter().map(|d| d.bytes).sum::<u64>() >> 20,
+    );
+}
+
+/// TENSOR: with the frame-rate line (`crate::host`): the twins nothing used
+/// for [`TWIN_IDLE`] frames go to the front of what may leave the card's
+/// memory, and a line says how many twins there are and what the ones not
+/// made save, if a count changed since the last.
+pub(crate) fn twins_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::unmade::line();
+    if !lazy_twins() {
+        return;
+    }
+    // (Held only while they are looked up: the last holder of a twin lets
+    // its textures go.)
+    let twins: Vec<std::sync::Arc<Twin>> = {
+        let mut made = TWINS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        made.retain(|t| t.strong_count() != 0);
+        made.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let now = crate::queue::presented();
+    let idle: Vec<std::sync::Arc<Twin>> = twins
+        .iter()
+        .filter(|t| t.idle.load(Relaxed) || twin_idle(t.used.load(Relaxed), now))
+        .cloned()
+        .collect();
+    twins_priority(&idle, true);
+    let [without, not_taken, at_use, with_texture] = TWINS_LATE.each_ref().map(|c| c.load(Relaxed));
+    let [left, given] = TWINS_LEFT.each_ref().map(|c| c.load(Relaxed));
+    let counts = [twins.len() as u64, idle.len() as u64, without, at_use + with_texture, left, given];
+    static SAID: std::sync::Mutex<[u64; 6]> = std::sync::Mutex::new([0; 6]);
+    let before = std::mem::replace(&mut *SAID.lock().unwrap_or_else(|e| e.into_inner()), counts);
+    if before == counts {
+        return;
+    }
+    let mb = |twins: &[std::sync::Arc<Twin>]| twins.iter().map(|t| t.bytes()).sum::<u64>() >> 20;
+    let [put_off, made_after_all, depth_copies, nothing_owed, late_in, still_held] =
+        crate::twins::COUNTS.each_ref().map(|c| c.load(Relaxed));
+    let writable = match crate::twins::WRITABLE.load(Relaxed) {
+        u32::MAX => String::new(),
+        layout => format!(" (but behind layout {layout})"),
+    };
+    tracing::info!(
+        "depth twins: {} alive, {} MB ({} of them, {} MB, not used for {TWIN_IDLE} frames: first \
+         to leave the card's memory); {without} depth textures go without one so far, {} MB not \
+         taken; made since the start: {at_use} at a use, {with_texture} with their texture; barriers \
+         that left unordered access with nothing written: {left}, {given} of them given a twin's \
+         texels at the submission after all; copies into twins put off: {put_off}, made after all \
+         {made_after_all}, at a submission {late_in}, not needed again {still_held}{writable}; shadow maps copied \
+         in place of the title's program: {depth_copies}, barriers with nothing to copy for them: \
+         {nothing_owed}",
+        twins.len(),
+        mb(&twins),
+        idle.len(),
+        mb(&idle),
+        not_taken >> 20,
+    );
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,
@@ -412,7 +793,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let twin = twin_now(this);
     #[cfg(feature = "diagnostics")]
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -430,8 +811,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let twin = twin_now(this)?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -440,6 +820,36 @@ pub(crate) fn twin_plane_resource<'a>(
     twin.plane
         .as_ref()
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+}
+
+/// TENSOR: the typeless family of the format of a depth texture described
+/// by `desc` and whether it has a stencil plane, if the host has colour
+/// formats for a twin of it ([`twin_texture`]).
+fn twin_family(desc: &ResourceDesc) -> Option<(u32, bool)> {
+    // R32 and R16 typeless: the families of the depth formats of one plane.
+    const ONE_PLANE: [u32; 2] = [39, 53];
+    // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
+    // is R8 typeless.
+    const WITH_STENCIL: [u32; 2] = [19, 44];
+    let typeless = family(pc_format(desc.format));
+    let stencil = WITH_STENCIL.contains(&typeless);
+    let has = (stencil || ONE_PLANE.contains(&typeless)) && desc.sample_count <= 1;
+    has.then_some((typeless, stencil))
+}
+
+/// TENSOR: whether the twin of a texture described by `desc` can wait for
+/// the first use that needs it ([`twin_now`]): of every texture that gets
+/// one. The title makes the shadow maps of all its lights (some 300) in an
+/// unordered access layout at the start, and few are used at a time. Only
+/// what a shader wrote before the first barrier out of that layout, by a
+/// heap slot it picked itself, would be lost, once a texture: no use of the
+/// twin is seen there, and that barrier finds nothing to copy
+/// ([`twin_unwritten`]).
+fn twin_may_wait(desc: &ResourceDesc) -> bool {
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    desc.dimension != BUFFER
+        && desc.flags & DEPTH_AND_UNORDERED == DEPTH_AND_UNORDERED
+        && twin_family(desc).is_some()
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -459,21 +869,14 @@ fn twin_texture(
     const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
     const UNORDERED_ACCESS: u32 = 0x8;
-    // R32 and R16 typeless: the families of the depth formats of one plane.
-    const ONE_PLANE: [u32; 2] = [39, 53];
+    const R8_TYPELESS: u32 = 60;
     if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
         return None;
     }
-    // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
-    // is R8 typeless.
-    const WITH_STENCIL: [u32; 2] = [19, 44];
-    const R8_TYPELESS: u32 = 60;
-    let typeless = family(pc_format(desc.format));
-    let stencil = WITH_STENCIL.contains(&typeless);
-    if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
+    let Some((typeless, stencil)) = twin_family(desc) else {
         TWINS[1].fetch_add(1, Relaxed);
         return None;
-    }
+    };
     let host = crate::host::host()?;
     let mut d = *desc;
     d.layout = 0;
@@ -573,13 +976,19 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
-    Some(std::sync::Arc::new(Twin {
+    let twin = std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
-    }))
+        used: std::sync::atomic::AtomicU64::new(crate::queue::presented()),
+        idle: std::sync::atomic::AtomicBool::new(false),
+    });
+    if lazy_twins() {
+        TWINS_MADE.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&twin));
+    }
+    Some(twin)
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -1163,7 +1572,29 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// TENSOR: the colour twin of the depth texture whose host copy this is,
+    /// once a use made it ([`Hosted::late`]): for a list that holds the
+    /// host copy, and not the title's texture, until it is submitted
+    /// (`crate::host::HostList::leaves_twin`).
+    late_twin: std::sync::OnceLock<std::sync::Arc<Twin>>,
+    /// TENSOR: of a depth texture, the frames presented when a list last
+    /// named it, and whether the system was told that none does
+    /// ([`idle_depths`]).
+    used: std::sync::atomic::AtomicU64,
+    idle: std::sync::atomic::AtomicBool,
+    /// TENSOR: of a depth texture of one plane: the subresources the title
+    /// has in unordered access while this texture and not its twin holds
+    /// what they are (`crate::twins`), a bit each by index. As the lists
+    /// submitted so far leave them, like `layouts`: read and written under
+    /// the submission lock alone.
+    passed: std::sync::atomic::AtomicU64,
+    /// TENSOR: whether a copy ever wrote it in place of a program that
+    /// writes its twin ([`HostTexture::write_past`]).
+    past: std::sync::atomic::AtomicBool,
 }
+
+/// TENSOR: `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`, of [`HostTexture::flags`].
+const DEPTH_STENCIL: u32 = 2;
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
 /// one for all, or one each (by subresource index: mip, then slice, then
@@ -1187,8 +1618,19 @@ struct Hosted {
     /// The host copy (and twin) once made (write-once; lock-free reads).
     /// Taken out again only when the title releases the resource.
     made: std::sync::OnceLock<Made>,
-    /// Serializes one-time creation of `made` (never acquired on hot steady-state reads).
+    /// TENSOR: the twin of a depth texture that got it after its host copy,
+    /// at the first use that needed it ([`twin_now`]). Write-once like
+    /// `made`, which has none then.
+    late: std::sync::OnceLock<std::sync::Arc<Twin>>,
+    /// TENSOR: the host copy is made and its twin waits for such a use.
+    twin_waits: std::sync::atomic::AtomicBool,
+    /// Serializes one-time creation of `made` and `late` (never acquired on
+    /// hot steady-state reads).
     make_lock: std::sync::Mutex<()>,
+    /// TENSOR: the title's barriers of a depth texture that no host copy was
+    /// made for ([`owed_barriers`]); also of one made without any, so that a
+    /// thread that reads one meanwhile finds it made.
+    unmade: std::sync::OnceLock<std::sync::Arc<Owing>>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1219,6 +1661,14 @@ struct Hosted {
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
     casts: Box<[u32]>,
+}
+
+impl Hosted {
+    /// TENSOR: the host copy and the twin, as far as they are made.
+    fn made_so_far(&self) -> Option<Made> {
+        let (host, twin) = self.made.get()?;
+        Some((host.clone(), twin.as_ref().or_else(|| self.late.get()).cloned()))
+    }
 }
 
 /// How a title texture came to be, for the texture events' counts.
@@ -1528,6 +1978,74 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.get().is_none()
 }
 
+/// `D3D12_HEAP_FLAG_ALLOW_DISPLAY`: the title's back buffers ([`create_committed3`]).
+const ALLOW_DISPLAY: u32 = 0x8;
+
+/// TENSOR: the title made a buffer for the display that is not 3840x2160: its picture's.
+static PICTURE_APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// TENSOR: the host texture of the interface plane's buffer made first, with the format and the flags the title
+/// gave that buffer ([`interface_buffer`]), and whether a present has read it ([`interface_read`]).
+static INTERFACE: std::sync::Mutex<(std::sync::Weak<HostTexture>, u32, u32, bool)> =
+    std::sync::Mutex::new((std::sync::Weak::new(), 0, 0, false));
+
+/// TENSOR: the list of a present that lays `plane` over the picture is on the queue. (`Host::present` says so ahead of
+/// the swap chain's `Present`: the first of those took 0.4 s, and the title asked for the second buffer meanwhile.)
+pub(crate) fn interface_read(plane: &HostTexture) {
+    let mut first = INTERFACE.lock().unwrap_or_else(|e| e.into_inner());
+    if std::ptr::eq(first.0.as_ptr(), plane) {
+        first.3 = true;
+    }
+}
+
+/// TENSOR: whether `r` is one of the two buffers of the title's interface plane (`crate::planes`): for the
+/// display, 3840x2160, where the picture's buffers have another size. Both are one texture on the host, 32 MB of
+/// the card's memory less. The title clears the buffer and draws the whole interface anew before each present, and
+/// draws into the one buffer only behind the present that shows the other; that present reads its planes there and
+/// then, on the queue the title draws on, where the console's display went on reading. `LARP_UI_ONE_BUFFER=0`: a
+/// texture each.
+fn interface_buffer(r: &Resource) -> bool {
+    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    r.heap_flags & ALLOW_DISPLAY != 0
+        && (r.desc.width, r.desc.height) == (3840, 2160)
+        && PICTURE_APART.load(std::sync::atomic::Ordering::Relaxed)
+        && *ONE.get_or_init(|| !std::env::var("LARP_UI_ONE_BUFFER").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// TENSOR: the first buffer's host texture for `r`, the second one, if it is there, of the same format and flags,
+/// and was shown. The first was given to the display since it was drawn (the common layout, `crate::barriers`), and
+/// the present has read it there: the title draws into the second only behind that. `layout` is the one it made the
+/// second in, where that one's barriers begin: a barrier ahead of the next submission takes the texture there, with
+/// its old picture given up.
+fn interface_shared(r: &Resource, layout: u32) -> Option<std::sync::Arc<HostTexture>> {
+    let (host, shown) = {
+        let first = INTERFACE.lock().unwrap_or_else(|e| e.into_inner());
+        if (first.1, first.2) != (r.desc.format, r.desc.flags) {
+            return None;
+        }
+        (first.0.upgrade()?, first.3)
+    };
+    let lies = {
+        let now = host.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if now.each.is_empty() { Some(now.all) } else { None }
+    };
+    let same = shown && lies == Some(crate::barriers::LAYOUT_COMMON);
+    if same && layout != crate::barriers::LAYOUT_COMMON {
+        host.stated(crate::barriers::WHOLE, layout);
+        let anew = crate::barriers::Owed::anew(layout);
+        RAN.lock().unwrap_or_else(|e| e.into_inner()).push((host.clone(), anew));
+    }
+    tracing::info!(
+        shared = same,
+        shown,
+        lies = ?lies,
+        made_in = layout,
+        mb = host.bytes >> 20,
+        "the interface's plane: the texture of its first buffer for the second (LARP_UI_ONE_BUFFER=0: one each)"
+    );
+    same.then_some(host)
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
@@ -1536,15 +2054,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    if let Some(m) = r.host.made_so_far() {
+        return Some(m);
     }
     if !make || r.host.refused.load(Relaxed) {
         return None;
     }
     let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    if let Some(m) = r.host.made_so_far() {
+        return Some(m);
     }
     if r.host.refused.load(Relaxed) {
         return None;
@@ -1564,7 +2082,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
+    // TENSOR: ([`interface_buffer`].)
+    let interface = interface_buffer(r);
+    if interface && let Some(host) = interface_shared(r, layout) {
+        let made: Made = (host, None);
+        let _ = r.host.made.set(made.clone());
+        crate::descriptor::texture_made(this as usize);
+        return Some(made);
+    }
+    // TENSOR: one that lists owe barriers is made in the middle of play.
+    let late = r.host.unmade.get().is_some_and(|unmade| unmade.owes());
+    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None, late) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1580,7 +2108,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
         )
     });
-    let twin = twin_texture(&r.desc, &texture);
+    // TENSOR: the twin waits for the first use that needs it, where the
+    // title's barriers tell of that ([`twin_may_wait`]). One made here has
+    // no use yet: it may leave the card's memory until it has.
+    let waits = twin_may_wait(&r.desc) && lazy_twins();
+    let twin = if waits { None } else { twin_texture(&r.desc, &texture) };
+    if let Some(twin) = &twin
+        && lazy_twins()
+    {
+        TWINS_LATE[3].fetch_add(1, Relaxed);
+        twins_priority(std::slice::from_ref(twin), true);
+    }
     // One line per depth texture with unordered access: its address is
     // the one target dumps and the captured frame's list of commands
     // name.
@@ -1589,6 +2127,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             resource = ?this,
             desc = ?r.desc,
             twin = twin.is_some(),
+            waits,
             "depth textures: one with unordered access made"
         );
     }
@@ -1603,6 +2142,25 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     COPIES_MADE.fetch_add(1, Relaxed);
     let host = std::sync::Arc::new(host);
+    if interface {
+        let first = (std::sync::Arc::downgrade(&host), r.desc.format, r.desc.flags, false);
+        *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = first;
+    }
+    if host.flags & DEPTH_STENCIL != 0 && !crate::poolheap::lies_in(&host.texture) {
+        DEPTHS.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&host));
+    }
+    // TENSOR: from here it is in the layouts that the lists submitted without
+    // it leave it in, and their barriers run ahead of the next submission.
+    // (Before `made`: whoever finds the host copy finds it so. A list
+    // submitted from now on records its own.)
+    if may_be_owed(&r.desc) {
+        r.host.unmade.get_or_init(|| owing(&r.desc)).made(&host, |ran| {
+            for barrier in &ran {
+                host.stated(barrier.sub, barrier.leaves());
+            }
+            RAN.lock().unwrap_or_else(|e| e.into_inner()).extend(ran.into_iter().map(|barrier| (host.clone(), barrier)));
+        });
+    }
     // A texture of the title's events: filled whole from title memory
     // now (what its last event left there), ahead of the next
     // submission, and fed from then on. Under the lock: a thread that
@@ -1610,6 +2168,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     // So is one the host writes that the title wrote by a lock.
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
         crate::texevents::object_made(this, &host);
+    }
+    // (Before `made`: whoever finds the host copy sees that its twin waits.)
+    if waits {
+        TWINS_LATE[0].fetch_add(1, Relaxed);
+        TWINS_LATE[1].fetch_add(host.bytes, Relaxed);
+        r.host.twin_waits.store(true, Relaxed);
     }
     let made: Made = (host, twin);
     let _ = r.host.made.set(made.clone());
@@ -1745,6 +2309,8 @@ pub(crate) fn census() -> Census {
         }
         match made {
             Some((host, twin)) => {
+                // TENSOR: or the one made after the host copy.
+                let twin = &twin.clone().or_else(|| r.host.late.get().cloned());
                 let kind = if host.filled { 4 } else { 0 };
                 count[kind] += 1;
                 count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
@@ -1839,7 +2405,7 @@ pub(crate) fn census() -> Census {
             .host
             .made
             .get()
-            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|(_, t)| t.as_ref().or_else(|| r.host.late.get()).map(|t| t.bytes()));
         c.largest.push((
             bytes,
             format!(
@@ -1894,6 +2460,30 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            late_twin: std::sync::OnceLock::new(),
+            used: std::sync::atomic::AtomicU64::new(crate::queue::presented()),
+            idle: std::sync::atomic::AtomicBool::new(false),
+            passed: std::sync::atomic::AtomicU64::new(0),
+            past: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// A title texture's host copy without the title, for tests on the card.
+    #[cfg(test)]
+    pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
+        HostTexture::new(texture, crate::barriers::LAYOUT_COMMON)
+    }
+
+    /// TENSOR: a list names it now (told once a list): a depth texture that was idle is needed again.
+    #[inline]
+    pub(crate) fn named(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.flags & DEPTH_STENCIL == 0 {
+            return;
+        }
+        self.used.store(crate::queue::presented(), Relaxed);
+        if self.idle.load(Relaxed) {
+            depths_priority([self], false);
         }
     }
 
@@ -1921,6 +2511,37 @@ impl HostTexture {
     /// ([`HostTexture::rest`]).
     pub(crate) fn rest(&self) -> Option<u32> {
         self.rest
+    }
+
+    /// TENSOR: the colour twin a use made for this host copy of a depth
+    /// texture ([`HostTexture::late_twin`]), if one did.
+    pub(crate) fn late_twin(&self) -> Option<&std::sync::Arc<Twin>> {
+        self.late_twin.get()
+    }
+
+    /// TENSOR: the subresources that passed by its colour twin
+    /// ([`HostTexture::passed`]), as the lists submitted so far leave them.
+    pub(crate) fn passed(&self) -> u64 {
+        self.passed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// TENSOR: a copy into this depth texture was recorded in place of a
+    /// program of the title's that writes its twin (`crate::twins`). From
+    /// here on the lists that take it out of unordered access ahead of their
+    /// commands leave it to the submission whether the twin has anything for
+    /// it. (Only a hint: any other copies the twin, which is then given the
+    /// texture's texels ahead of it.)
+    pub(crate) fn write_past(&self) {
+        self.past.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn written_past(&self) -> bool {
+        self.past.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// TENSOR: they are `passed` behind the list submitted now.
+    pub(crate) fn passes(&self, passed: u64) {
+        self.passed.store(passed, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The layout each of its subresources has after the lists submitted
@@ -2157,6 +2778,14 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+/// TENSOR: [`host_side`] for a use through unordered access: a depth
+/// texture's colour twin is made too if it is not yet ([`twin_now`]).
+pub(crate) fn host_side_written(this: This) -> Option<Made> {
+    let (copy, twin) = host_side(this)?;
+    let twin = if depth_and_unordered(this) { twin_now(this) } else { twin };
+    Some((copy, twin))
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {
@@ -2241,6 +2870,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
+/// TENSOR: `late`: a use in the middle of play makes it (`crate::unmade`).
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
@@ -2248,6 +2878,7 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
     placed_bytes: Option<&mut u64>,
+    late: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2255,6 +2886,7 @@ fn host_texture(
         return None;
     }
     let host = crate::host::host()?;
+    let _making = crate::host::Making::begin();
     let d = host_desc(desc);
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
@@ -2334,11 +2966,15 @@ fn host_texture(
     // not resident and handed to the paging queue, the host queues waiting
     // for it (`crate::residency`, `LARP_ASYNC_RESIDENT`): its creation then
     // does not wait for the paging on the title's thread.
-    let heap_flags = std::cell::Cell::new(if d.flags & (TARGET | DEPTH | UNORDERED) == 0 {
+    // TENSOR: so is a depth texture made in the middle of play.
+    let heap_flags = std::cell::Cell::new(if late || d.flags & (TARGET | DEPTH | UNORDERED) == 0 {
         crate::residency::texture_heap_flag(&host.device)
     } else {
         D3D12_HEAP_FLAG_NONE
     });
+    if in_pool.is_none() && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+        crate::room::for_texture(&host.device, &plain);
+    }
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2451,6 +3087,15 @@ fn host_texture(
         casts.clear();
         made = make(&casts);
     }
+    // TENSOR: (On a full card the priority counts where it is set before the
+    // texture goes there: `crate::hostmem::create_heap`.)
+    if late
+        && heap_flags.get() != D3D12_HEAP_FLAG_NONE
+        && !pooled.get()
+        && let Ok(Some(t)) = &made
+    {
+        crate::hostmem::keep_on_card(t, 0);
+    }
     // Not resident: to the paging queue before anything else sees it; if
     // that is refused, made again resident, as before.
     if heap_flags.get() != D3D12_HEAP_FLAG_NONE
@@ -2535,6 +3180,10 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // TENSOR: ([`interface_buffer`].)
+    if heap_flags & ALLOW_DISPLAY != 0 && (desc.width, desc.height) != (3840, 2160) {
+        PICTURE_APART.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
@@ -2575,7 +3224,10 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::OnceLock::new(),
+            late: std::sync::OnceLock::new(),
+            twin_waits: std::sync::atomic::AtomicBool::new(false),
             make_lock: std::sync::Mutex::new(()),
+            unmade: std::sync::OnceLock::new(),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2622,7 +3274,14 @@ impl Drop for Resource {
                 }
             }
         }
+        // TENSOR: (It holds the host copy too, once there is one.)
+        drop(self.host.unmade.take());
         let made = self.host.made.take();
+        // TENSOR: (For the slots that still show it, below: one the host writes, with memory of its own.)
+        let own = made
+            .as_ref()
+            .filter(|(host, _)| !fills(&self.desc) && host.bytes != 0 && !crate::poolheap::lies_in(&host.texture))
+            .map(|(host, _)| host.bytes);
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -2646,6 +3305,13 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            // TENSOR: or the twin made after its host copy; one that still
+            // waits is not needed any more.
+            let twin = twin.or_else(|| self.host.late.take());
+            if *self.host.twin_waits.get_mut() {
+                TWINS_LATE[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                TWINS_LATE[1].fetch_sub(host.bytes, std::sync::atomic::Ordering::Relaxed);
+            }
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
@@ -2653,6 +3319,10 @@ impl Drop for Resource {
         }
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
+        }
+        // TENSOR: ahead of `forget`, which ends the views.
+        if let Some(bytes) = own {
+            crate::poolheap::own_gone(std::ptr::from_ref::<Resource>(self) as usize, bytes);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
@@ -3118,13 +3788,19 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 }
 
 /// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+/// resource description `desc` (words), made in the copy destination state (TENSOR: `common`: in
+/// the common one).
+pub(crate) fn placed_host_texture(
+    desc: &[u32; 14],
+    common: bool,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+    const COMMON: u32 = 0;
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
+    let state = if common { COMMON } else { COPY_DEST };
+    host_texture(&d, state, std::ptr::null(), None, 0, Some(&mut bytes), false).map(|(t, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3506,3 +4182,60 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod twin_tests {
+    use super::*;
+
+    /// A light's shadow maps as the title asks for them: depth and
+    /// unordered access on one texture.
+    fn shadow_maps(format: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 3,
+            mip_levels: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0x8030_0006,
+        }
+    }
+
+    #[test]
+    fn a_twin_has_the_family_of_the_depth_format() {
+        // R16 typeless and D16, R32 typeless and D32: one plane.
+        for (format, typeless) in [(53, 53), (55, 53), (39, 39), (40, 39)] {
+            assert_eq!(twin_family(&shadow_maps(format)), Some((typeless, false)));
+        }
+        // D32 with a stencil plane, and the console's 16-bit depth with one.
+        assert_eq!(twin_family(&shadow_maps(20)), Some((19, true)));
+        assert_eq!(twin_family(&shadow_maps(118)), Some((44, true)));
+        // None for a colour format or a multisampled texture.
+        assert_eq!(twin_family(&shadow_maps(28)), None);
+        assert_eq!(twin_family(&ResourceDesc { sample_count: 4, ..shadow_maps(53) }), None);
+    }
+
+    #[test]
+    fn every_texture_that_gets_a_twin_waits_for_it() {
+        let maps = shadow_maps(53);
+        assert!(twin_may_wait(&maps));
+        // What gets no twin waits for none.
+        assert!(!twin_may_wait(&ResourceDesc { flags: 2, ..maps }));
+        assert!(!twin_may_wait(&ResourceDesc { sample_count: 4, ..maps }));
+        assert!(!twin_may_wait(&ResourceDesc { dimension: BUFFER, ..maps }));
+        assert!(!twin_may_wait(&shadow_maps(28)));
+    }
+
+    #[test]
+    fn a_twin_is_idle_only_after_many_frames_without_a_use() {
+        assert!(!twin_idle(10, 10));
+        assert!(!twin_idle(10, 10 + TWIN_IDLE));
+        assert!(twin_idle(10, 11 + TWIN_IDLE));
+        // (A use noted while the frames were read.)
+        assert!(!twin_idle(12, 11));
+    }
+}

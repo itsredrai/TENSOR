@@ -41,6 +41,20 @@
 //!
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
+//!
+//! TENSOR: **past the card's room.** On a GTX 1650 (4 GB, a budget of about
+//! 3.2) the world takes 300 to 500 MB more than the budget at the coarsest
+//! textures. Windows then moves as much of the process's heaps to the PC's
+//! memory, and the priorities asked for do not hold it to the textures: the
+//! render targets, the fed heap or geometry went as often (4.5 fps with the
+//! targets there, 16 to 22 with others). So on such a card the use is kept
+//! under the budget at every heap made: the streamed textures have on the
+//! card what everything else leaves of it ([`stream_share`]), and past that
+//! they are placed in the PC's memory by the layer (`crate::texheap`), the
+//! large ones first. When everything else grows, or lets go, textures there
+//! are moved off the card or back ([`streamed_move`]). How much may lie in
+//! the PC's memory bounds the streaming instead of the card's target
+//! ([`in_pc_most`], [`Pressure`]). `LARP_STREAM_OVERFLOW=0` turns it off.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -189,6 +203,11 @@ fn refresh_look(l: &mut Look) {
     }
 }
 
+/// TENSOR: the process's use of the card's own memory and its budget, by the system's count.
+pub(crate) fn usage() -> Option<[u64; 2]> {
+    crate::host::host()?.video_memory_groups().map(|[own, _]| [own[1], own[0]])
+}
+
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
@@ -213,6 +232,124 @@ pub fn ask_texture_drop(levels: u32) {
     if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
     }
+}
+
+/// TENSOR: whether streamed textures past the card's room go to the PC's memory (module comment): only
+/// where `LARP_STREAM_OVERFLOW=1` asks. Off: on a GTX 1650 it cost 14.6 FPS against 19.2.
+fn overflows() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+        let v = std::env::var("LARP_STREAM_OVERFLOW").ok()?;
+        match v.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        }
+    });
+    ASKED.unwrap_or(false)
+}
+
+/// `name` in MiB as bytes, or `or` of them.
+fn asked_mb(name: &str, or: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(or).min(1 << 20) << 20
+}
+
+/// What is left free under the budget, which moves by tens of MB as other programs take the card's
+/// memory (`LARP_STREAM_MARGIN_MB`).
+fn stream_margin() -> u64 {
+    static BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| asked_mb("LARP_STREAM_MARGIN_MB", 96));
+    *BYTES
+}
+
+/// The most streamed textures in the PC's memory before they are thinned (`LARP_STREAM_PC_MB`).
+fn in_pc_most() -> u64 {
+    static BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| asked_mb("LARP_STREAM_PC_MB", 400).max(64 << 20));
+    *BYTES
+}
+
+/// What the textures over 1 MiB leave on the card to the smaller ones (`d3d12ma/shim.cpp` `fits`;
+/// `LARP_STREAM_SMALL_MB`).
+pub(crate) fn small_share() -> u64 {
+    asked_mb("LARP_STREAM_SMALL_MB", 400)
+}
+
+/// All that is on the card besides the streamed textures once a world is there, however it divides:
+/// 2,586 to 2,862 MB in nine runs.
+const WORLD_OTHERS: u64 = 2700 << 20;
+
+/// The bytes the streamed textures' heaps may take on the card: what is left of `budget` by the
+/// margin and by `others` (all else on the card), which until the world is `there` counts as
+/// [`WORLD_OTHERS`] at least. So textures placed while a world loads leave its place free.
+fn stream_share(budget: u64, others: u64, there: bool) -> u64 {
+    let others = if there { others } else { others.max(WORLD_OTHERS) };
+    budget.saturating_sub(stream_margin()).saturating_sub(others)
+}
+
+/// Whether a world's geometry is on the card: past [`WORLD_LEAST`], and none more in
+/// [`WORLD_FRAMES`] frames. Stepped once a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct World {
+    most: u64,
+    /// The frame it last grew in, or a new world began.
+    grew: u64,
+    there: bool,
+}
+
+const WORLD_LEAST: u64 = 100 << 20;
+const WORLD_FRAMES: u64 = 600;
+const WORLD_STEP: u64 = 8 << 20;
+
+impl World {
+    const NONE: World = World { most: 0, grew: 0, there: false };
+
+    fn step(&mut self, geometry: u64, frame: u64) {
+        // (Growth while it is there is no new one's; nor is a part of it let go, however large: a change
+        // of the picture's size gave back 280 MB of 690. Only with nearly all of it gone is it another.)
+        let gone = geometry <= WORLD_LEAST && self.most > WORLD_LEAST;
+        if geometry > self.most + WORLD_STEP || gone || frame < self.grew {
+            self.there = self.there && !gone;
+            (self.most, self.grew) = (geometry, frame);
+        }
+        self.there |= geometry > WORLD_LEAST && frame - self.grew > WORLD_FRAMES;
+    }
+}
+
+static WORLD: Mutex<World> = Mutex::new(World::NONE);
+static WORLD_THERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the streamed textures' heaps may grow by on the card now; `None`: they are not bounded so
+/// ([`may_grow`] says).
+pub(crate) fn streamed_room() -> Option<u64> {
+    if !overflows() {
+        return None;
+    }
+    let (f, at_look) = look();
+    let f = f?;
+    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let share = stream_share(f.budget, f.used.saturating_sub(at_look), WORLD_THERE.load(Relaxed));
+    Some(share.saturating_sub(heaps))
+}
+
+/// Which of the streamed textures there are should move, and how many bytes of them at most: off the
+/// card while the use is past the budget less half the margin, back onto it with room there (once the
+/// world is there: what is free before is its).
+pub(crate) fn streamed_move() -> Option<(crate::texheap::MoveTo, u64)> {
+    if !overflows() {
+        return None;
+    }
+    let f = figures()?;
+    moved_by(f.budget, f.used, crate::texheap::pc_bytes()[1], WORLD_THERE.load(Relaxed), stream_margin())
+}
+
+/// The least room on the card textures are moved back for, and what is left of it.
+const BACK_LEAST: u64 = 96 << 20;
+const BACK_LEAVES: u64 = 32 << 20;
+
+fn moved_by(budget: u64, used: u64, in_pc: u64, there: bool, margin: u64) -> Option<(crate::texheap::MoveTo, u64)> {
+    if used > budget.saturating_sub(margin / 2) {
+        return Some((crate::texheap::MoveTo::Pc, used - budget.saturating_sub(margin)));
+    }
+    let room = budget.saturating_sub(margin).saturating_sub(used);
+    (there && in_pc != 0 && room >= BACK_LEAST).then(|| (crate::texheap::MoveTo::Card, room - BACK_LEAVES))
 }
 
 /// The most levels [`ask_texture_drop`] takes: the bands are four, and the
@@ -250,8 +387,11 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 /// | 1     | 1               | 0      | 0             |
 /// | 2     | 1               | 1      | 0             |
 /// | 3     | 2               | 1      | 1             |
-/// | 4     | 2               | 2      | 2             |
-/// (LarpCity PR #5691.)
+/// | 4     | 2               | 2      | 1             |
+/// | 5     | 2               | 2      | 2             |
+/// (LarpCity PR #5691. TENSOR: level 4 as it is here is new, 5 was 4: with every band two
+/// levels down what stands beside the camera is a quarter of its width, which shows from
+/// 960 x 540 up.)
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     let far = band <= 1;
     match level {
@@ -259,6 +399,7 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         1 => u32::from(far),
         2 => u32::from(band <= 2),
         3 => 1 + u32::from(far),
+        4 => 1 + u32::from(band <= 2),
         _ => MOST_TEXTURE_DROP,
     }
 }
@@ -296,6 +437,8 @@ pub(crate) struct Pressure {
     /// The most the card past its target raises the pressure to: [`CARD_OVER_MOST`], or
     /// [`SMALL_CARD_OVER_MOST`] on a card under [`SMALL_CARD`].
     card_most: u32,
+    /// TENSOR: how soon after a lowering a raise counts as its undoing.
+    bounce_frames: u32,
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -310,7 +453,9 @@ pub(crate) struct Sample {
     pub(crate) card_over: bool,
 }
 
-pub(crate) const MOST_PRESSURE: u32 = 4;
+pub(crate) const MOST_PRESSURE: u32 = 5;
+/// [`Pressure::card_most`] from which a card counts as guarded: it is raised quickly.
+const GUARDED: u32 = 4;
 /// The most the card past its target raises the pressure to (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
@@ -324,7 +469,7 @@ const CARD_OVER_MOST: u32 = 2;
 const SMALL_CARD_OVER_MOST: u32 = 3;
 const SMALL_CARD: u64 = 7 << 30;
 
-/// [`Pressure::card_most`] for this card (`LARP_CARD_OVER_MOST` sets it, 2 to 4).
+/// [`Pressure::card_most`] for this card (`LARP_CARD_OVER_MOST` sets it, 2 to 5).
 fn card_over_most() -> u32 {
     static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
@@ -349,7 +494,7 @@ impl Default for Pressure {
 impl Pressure {
     /// At level 0, with no lowering behind it.
     const NEW: Pressure =
-        Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX, card_most: CARD_OVER_MOST };
+        Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX, card_most: CARD_OVER_MOST, bounce_frames: BOUNCE_FRAMES };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
@@ -365,7 +510,7 @@ impl Pressure {
             self.hot += 1;
             if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                if self.since_lower <= self.bounce_frames {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
                 self.level += 1;
@@ -409,17 +554,43 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    if overflows() {
+        let mut world = WORLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        world.step(crate::hostmem::held(Pool::Geometry, crate::hostmem::Place::Card), frame);
+        WORLD_THERE.store(world.there, Relaxed);
+    }
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
     p.card_most = card_over_most();
+    // (TENSOR: the textures take some 400 frames to fill the PC's share again.)
+    p.bounce_frames = if overflows() { 1500 } else { BOUNCE_FRAMES };
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let actual = figures();
+    let card_over = actual.as_ref().is_some_and(|f| f.used > f.target());
+    // Guarded cards: react after two consecutive severe samples instead of
+    // waiting eight frames per level. Keep the normal slow recovery path.
+    if p.card_most >= GUARDED && p.level < p.card_most &&
+        actual.is_some_and(|f| f.budget > 0 && f.used > f.budget.saturating_add(f.budget / 8)) {
+        p.hot = p.hot.max(RAISE_FRAMES - 2);
+    }
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+    // TENSOR: with the use kept under the budget, what lies in the PC's memory presses instead, and
+    // holds the level from six tenths of the most.
+    let (card_over, pool_milli) = if overflows() {
+        let [in_pc, _] = crate::texheap::pc_bytes();
+        let over = in_pc > in_pc_most() || actual.is_some_and(|f| f.used > f.budget);
+        (over, pool_milli.max(in_pc * 1500 / in_pc_most()))
+    } else {
+        (card_over, pool_milli)
+    };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
+    crate::heapuse::start();
+    crate::pieceuse::start();
+    crate::room::start();
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
@@ -473,6 +644,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let [allocators, allocator_commands] = crate::allocators::held();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -481,11 +653,16 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         target_mb = mb(f.target()),
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
+        // TENSOR: streamed textures in the PC's memory, and what they may still take on the card.
+        in_pc_mb = mb(crate::texheap::pc_bytes()[0]),
+        room_mb = streamed_room().map_or(-1, |room| mb(room) as i64),
+        world = WORLD_THERE.load(Relaxed),
         kept_mb = mb(crate::mips::kept_bytes()),
         moved,
         moved_mb = mb(moved_bytes),
         dropped,
         no_room,
+        streamed_mb = %crate::mips::streamed(),
         pool_mb = mb(pool),
         pool_budget_mb = mb(pool_budget),
         refused,
@@ -493,8 +670,21 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        // TENSOR: the card's memory in none of the pools and no heap of the layer's: the driver's
+        // and the runtime's own, the upscaler's, the swap chain's, the pipelines' code, and what
+        // the command allocators hold (a dispatch takes about 1 KiB; draws were not measured).
+        unnamed_mb = mb(f.used.saturating_sub(a.total(crate::hostmem::Place::Card))),
+        // TENSOR: what asked for the card and lies in the PC's memory, by priority, and how often room was made.
+        outside_mb = %{ let [low, normal, high] = crate::room::seen().0; format!("{low}/{normal}/{high}") },
+        rooms = crate::room::seen().1,
+        // TENSOR: the textures the title's objects hold (the alias pool's members each at full size). The pool
+        // `Textures` up and this not: slots hold textures the title released (`crate::poolheap` `own_gone`).
+        texture_objects_mb = mb(crate::resource::HOST_TEXTURES[1].load(Relaxed)),
+        allocators,
+        allocator_commands,
         "card memory summary"
     );
+    crate::drivermem::line();
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -567,9 +757,11 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// memory of its own ([`placement_cap`]). TENSOR's own generator takes some
+/// 30 MB in all: no room is kept free for it.
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    let generates = crate::dlssfg::generated_each() > 0 && crate::dlssfg::running() != Some(crate::dlssfg::Generator::Light);
+    crate::rr::ready() || generates || crate::xefg::presents()
 }
 
 fn placement_room() -> u64 {
@@ -632,7 +824,9 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// TENSOR: those placed in the PC's memory, for want of room on the card.
+pub(crate) const PLACED_IN_PC: usize = 9;
+const COUNTS: usize = 10;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -679,7 +873,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB, {} in the PC's memory",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -694,6 +888,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[PLACED_IN_PC],
     )
 }
 
@@ -704,6 +899,68 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn the_streamed_textures_have_what_the_rest_leaves_of_the_card() {
+        const MB: u64 = 1 << 20;
+        let margin = stream_margin();
+        // A world on a 4 GB card: 3185 MB of budget, 2721 on the card but for the textures.
+        assert_eq!(stream_share(3185 * MB, 2721 * MB, true), 464 * MB - margin);
+        // As it begins to load: what is to come is left free, so little changes till it is there.
+        let first = stream_share(3344 * MB, 868 * MB, false);
+        assert!(first >= 400 * MB && first <= 700 * MB, "{} MB", first >> 20);
+        let half = stream_share(3264 * MB, 1800 * MB, false);
+        assert!(half >= 350 * MB && half <= 600 * MB, "{} MB", half >> 20);
+        // Nothing is left: no share, and nothing wraps.
+        assert_eq!(stream_share(3000 * MB, 3100 * MB, false), 0);
+    }
+
+    #[test]
+    fn a_world_is_there_once_its_geometry_stops_growing() {
+        const MB: u64 = 1 << 20;
+        let mut w = World::NONE;
+        // A load, however long, is none.
+        for frame in 0..5_000 {
+            w.step(8 * MB, frame);
+        }
+        assert!(!w.there);
+        // It grows, and then stands.
+        for frame in 5_000..5_400 {
+            w.step((frame - 5_000) * 2 * MB, frame);
+            assert!(!w.there);
+        }
+        for frame in 5_400..6_100 {
+            w.step(800 * MB, frame);
+        }
+        assert!(w.there);
+        // More of it, and less, is the same one's, to a third of it.
+        w.step(860 * MB, 6_101);
+        w.step(700 * MB, 6_102);
+        w.step(280 * MB, 6_102);
+        w.step(500 * MB, 6_102);
+        assert!(w.there);
+        // Let go: the next is to come.
+        w.step(20 * MB, 6_103);
+        assert!(!w.there);
+    }
+
+    #[test]
+    fn textures_leave_the_card_over_its_budget_and_come_back_with_room() {
+        use crate::texheap::MoveTo;
+        const MB: u64 = 1 << 20;
+        let moves = |used: u64, in_pc: u64, there: bool| moved_by(3200 * MB, used * MB, in_pc * MB, there, 96 * MB);
+        // Past half the margin: down to all of it.
+        assert_eq!(moves(3160, 0, true), Some((MoveTo::Pc, 56 * MB)));
+        assert_eq!(moves(3300, 500, false), Some((MoveTo::Pc, 196 * MB)));
+        // Between the two nothing moves, so that nothing goes to and fro.
+        for used in 3009..=3152 {
+            assert_eq!(moves(used, 500, true), None, "{used}");
+        }
+        assert_eq!(moves(3000, 500, true), Some((MoveTo::Card, 72 * MB)));
+        // Nothing to bring back, or the room is a world's to come.
+        assert_eq!(moves(2000, 0, true), None);
+        assert_eq!(moves(2000, 500, false), None);
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
@@ -757,6 +1014,8 @@ mod tests {
         }
         assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(3, b)).collect::<Vec<_>>(), [2, 2, 1, 1]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(4, b)).collect::<Vec<_>>(), [2, 2, 2, 1]);
         assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
     }
 
@@ -771,13 +1030,13 @@ mod tests {
     #[test]
     fn refusals_raise_fast_and_calm_lowers_slowly() {
         let mut p = Pressure::default();
-        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4, 5]);
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
         assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
-        assert_eq!(run(&mut p, CALM, 1), [3]);
+        assert_eq!(run(&mut p, CALM, 1), [4]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
@@ -803,7 +1062,7 @@ mod tests {
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
         let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
-        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 3), [3, 4, 5]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));

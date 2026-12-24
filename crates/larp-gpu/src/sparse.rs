@@ -306,6 +306,11 @@ impl Sparse {
         &self.resource
     }
 
+    /// TENSOR: its number, as [`each_chunk`] gives it.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
     /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
@@ -382,6 +387,17 @@ impl Drop for Sparse {
         // (a submission running now may have used it)
         if let Some(resource) = ended {
             crate::host::retire(resource);
+        }
+    }
+}
+
+/// TENSOR: `f` for each chunk with memory in the small heaps (`crate::heaps::Tiles::apart`): its buffer's number,
+/// its first byte there, its bytes and its heap. Under [`SPARSE`]'s lock: `f` takes no lock.
+pub(crate) fn each_chunk(mut f: impl FnMut(u64, u64, u64, &ID3D12Heap)) {
+    let r = registry();
+    for (&id, entry) in &r.buffers {
+        for (&c, chunk) in entry.chunks.iter().filter(|(_, chunk)| chunk.tiles.apart()) {
+            f(id, u64::from(c) * entry.chunk, entry.chunk, chunk.tiles.heap());
         }
     }
 }

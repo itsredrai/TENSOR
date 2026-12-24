@@ -11,7 +11,9 @@
 //! caller's thread, and a copy of them into the card buffer is queued.
 //! Ahead of every host submission the copies queued so far go to the copy
 //! queue (`crate::host`, `Host::copy_send`), and the submission's queue
-//! waits for them (`Host::behind_copies`). Nothing comes back from the card
+//! waits for them (`Host::behind_copies`). The transient pool's finished pages
+//! are not taken: the copy queue reads them in title memory itself
+//! ([`inplace`]). Nothing comes back from the card
 //! and nothing is compared: the card's own writes live in the card buffer
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
@@ -62,6 +64,11 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
+/// `LARP_HEAP_IN_PLACE` (on by default): finished transient pages read in place.
+mod inplace;
+
+pub use inplace::{SectionShown, TitleSection, remapped, section_from};
+pub(crate) use inplace::check::{landing, signalled};
 
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
 /// CPU maps ([`direct`]).
@@ -245,6 +252,12 @@ pub(crate) fn refused(start: u64, len: u64, why: &str) {
     }
 }
 
+/// The fed heap's title range `[start, end)`, once its card buffer is made.
+fn range() -> Option<(usize, usize)> {
+    let end = RANGE[1].load(Ordering::Acquire) as usize;
+    (end != 0).then(|| (RANGE[0].load(Ordering::Acquire) as usize, end))
+}
+
 /// Whether the card buffer is made ([`fill`]).
 pub(crate) fn made() -> bool {
     RANGE[1].load(Ordering::Acquire) != 0
@@ -273,12 +286,12 @@ pub struct Region {
 
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
-/// buffer.
-struct Queued {
+/// buffer. (The buffer's type is a parameter for the tests' sake.)
+struct Queued<B = ID3D12Resource> {
     /// Its place among all copies queued, whichever shard queued it
     /// ([`SEQ`]): copies go to the card in this order.
     seq: u64,
-    buffer: ID3D12Resource,
+    buffer: B,
     offset: u64,
     arena: Option<usize>,
     /// Mapped address at the start of this piece, writable under the feed
@@ -290,6 +303,9 @@ struct Queued {
     pieces: u32,
     /// Mapped bytes available through the end of the last cut's padding.
     room: u64,
+    /// The source is title memory itself ([`inplace`]): `buffer` lies over the
+    /// title's section and stays for the run.
+    in_place: bool,
 }
 
 /// A later upload can update the last staged snapshot in place if it
@@ -994,7 +1010,7 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
+        self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room, in_place: false });
         if self.direct != 0 {
             direct::queued(at as usize, (at + len) as usize);
         }
@@ -1399,6 +1415,7 @@ fn flush_sharded_batch(
             len: len_u64,
             pieces: 1,
             room,
+            in_place: false,
         });
     }
     blocks.clear();
@@ -1558,6 +1575,18 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                     i += 1;
                     continue;
                 }
+                // A finished transient page: the copy queue reads it where it
+                // is, and nothing is taken here ([`inplace`]).
+                if byte_len > SMALL_MAX
+                    && let Some((buffer, offset)) = inplace::source(event, a, b)
+                {
+                    inplace::check::note(event, a, b);
+                    inplace::queue(&mut s.queued, next_seq(), buffer, offset, (a - start) as u64, byte_len as u64);
+                    s.counts[2 * event as usize] += 1;
+                    s.counts[2 * event as usize + 1] += byte_len as u64;
+                    i += 1;
+                    continue;
+                }
                 match s.staging.cut_from(byte_len as u64, &mut made) {
                     Ok(Piece { buffer, offset, data, arena }) => {
                         let generation = GENERATION.load(Ordering::Relaxed) & 1;
@@ -1580,7 +1609,18 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                             }
                         });
                         if !merged {
-                            s.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
+                            s.queued.push(Queued {
+                                seq,
+                                buffer,
+                                offset,
+                                arena,
+                                data: data as usize,
+                                at,
+                                len,
+                                pieces: 1,
+                                room,
+                                in_place: false,
+                            });
                         }
                         pending[n] = Some(Pending { src: a, dst: data, len: byte_len, writer: &writing[generation] });
                         n += 1;
@@ -1650,6 +1690,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             s.pending_max_end = 0;
         }
     }
+    inplace::check::sent(number);
     drop(held);
     merge_in_seq(feed_queued, queues, |q| q.seq);
     (generation, small_min, small_max)
@@ -1678,7 +1719,7 @@ struct Pending {
 impl Pending {
     fn take(self) {
         take(self.src, self.dst, self.len);
-        self.writer.fetch_sub(1, Ordering::Release);
+        landed(self.writer);
     }
 }
 
@@ -1707,35 +1748,101 @@ fn next_generation() -> usize {
     GENERATION.fetch_add(1, Ordering::Relaxed) & 1
 }
 
+/// `LARP_FEED_GATE`, on by default: a submission that has to wait for title
+/// threads still copying ([`writers_done`]) sleeps until the last of them wakes
+/// it, instead of asking again and again. (TENSOR)
+///
+/// The submitting thread has a higher priority than the writers. Between two
+/// looks `SwitchToThread` gives its processor to whichever thread is next, and
+/// the scheduler takes it back for the next look: from the writer waited for as
+/// well, and once that one is done the next look still has to come. In a trace
+/// of the town (GTX 1650, i5-10400F, 56.6 ms a frame) the submitting thread
+/// waited here 1.09 ms a frame, twice in three frames and 7.6 ms at the longest,
+/// and gave its processor away 11 times in each wait; 44 of the 140 times a
+/// writer lost its processor meanwhile, it lost it to the submitting thread.
+///
+/// `writers_gate_speed` below, a writer of 1 MB with two busy threads to each
+/// processor: 0.15 ms a wait instead of 0.23, nine in ten under 0.21 instead of
+/// 0.35.
+///
+/// (After VODKA 0.8.0, "optimize `WaitOnAddress` heap gates", which sleeps
+/// after the 256 turns of `SwitchToThread` that are most of the wait here.)
+static FEED_GATE: crate::live::Live = crate::live::Live::new("LARP_FEED_GATE", true);
+
+/// Submissions asleep in [`sleep_until_landed`].
+static ASLEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A writer counted in `writing` has its bytes in upload memory. The last one
+/// wakes the submission that sleeps until then.
+fn landed(writing: &std::sync::atomic::AtomicUsize) {
+    // These two, and the two in `sleep_until_landed`, have one order all
+    // threads see: either the sleeper is seen here, or it sees the count at
+    // zero before it sleeps.
+    if writing.fetch_sub(1, Ordering::SeqCst) == 1 && ASLEEP.load(Ordering::SeqCst) != 0 {
+        crate::fence::wake_address(writing.as_ptr().cast());
+    }
+}
+
+/// Sleeps until no writer is counted in `writing` ([`landed`]).
+fn sleep_until_landed(writing: &std::sync::atomic::AtomicUsize) {
+    ASLEEP.fetch_add(1, Ordering::SeqCst);
+    loop {
+        let count = writing.load(Ordering::SeqCst);
+        if count == 0 {
+            break;
+        }
+        // SAFETY: two live values of one width. The time is for a host without
+        // address waits, where this is a sleep of 1 ms as before.
+        unsafe {
+            crate::fence::wait_on_address(
+                writing.as_ptr().cast(),
+                std::ptr::from_ref(&count).cast(),
+                size_of::<usize>(),
+                1,
+            )
+        };
+    }
+    ASLEEP.fetch_sub(1, Ordering::SeqCst);
+}
+
 /// With the locks released: waits until every writer of `generation` has
 /// finished copying its bytes into upload memory.
 fn writers_done(generation: usize) {
+    let writing = std::iter::once(&WRITING[generation]).chain(SHARD_WRITING.iter().map(|w| &w.0[generation]));
+    if let Some(waited) = wait_landed(writing, FEED_GATE.on()) {
+        crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, waited.as_micros() as u64);
+        waited_long(waited);
+    }
+}
+
+/// Waits until no writer is counted in any of `writing`, which only fall from
+/// here on; how long, where a short spin was not enough. `gated`: asleep until
+/// the last writer's [`landed`].
+fn wait_landed<'a>(
+    writing: impl Iterator<Item = &'a std::sync::atomic::AtomicUsize> + Clone,
+    gated: bool,
+) -> Option<std::time::Duration> {
     let mut spins = 0u32;
-    let busy = || {
-        WRITING[generation].load(Ordering::Acquire) != 0
-            || SHARD_WRITING.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
-    };
     let mut since = None;
-    while busy() {
+    while let Some(busy) = writing.clone().find(|w| w.load(Ordering::Acquire) != 0) {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
+            continue;
+        }
+        since.get_or_insert_with(std::time::Instant::now);
+        if gated {
+            sleep_until_landed(busy);
         } else if spins < 320 {
-            since.get_or_insert_with(std::time::Instant::now);
             std::thread::yield_now();
         } else {
             // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep so
             // a higher-priority submitting thread cannot starve a lower-priority
             // title thread that is finishing its copy (@recompdev / issue #266).
-            since.get_or_insert_with(std::time::Instant::now);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
-    if let Some(since) = since {
-        let elapsed = since.elapsed();
-        crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, elapsed.as_micros() as u64);
-        waited_long(elapsed);
-    }
+    since.map(|since| since.elapsed())
 }
 
 const LONG_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
@@ -1871,6 +1978,31 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     let start = RANGE[0].load(Ordering::Acquire);
     let fed = FED.get()?;
     Some((fed.buffer.clone(), start, end - start))
+}
+
+/// TENSOR: the address on the card of the card buffer's first byte, the heap's, once it is made: what
+/// the root view of the heap's bytes is bound at (`larp_shader::emit::SLOT_RECORDS`). The same for the
+/// rest of the run, for every view heap: their heap views begin there too. As lock-free as
+/// [`card_buffer`].
+pub(crate) fn card_address() -> Option<u64> {
+    let end = RANGE[1].load(Ordering::Acquire);
+    let start = RANGE[0].load(Ordering::Acquire);
+    (end != 0).then(|| FED.get().map(|fed| fed.gpu(start))).flatten()
+}
+
+/// TENSOR: the bytes of a card buffer for a heap of `size`: with the zeros a read past the heap's end
+/// takes through the root view of its bytes, which has no end of its own
+/// (`larp_shader::emit::RECORDS_END`: from there on, and from the heap's end up to it, nobody writes
+/// them). A longer heap has no heap view then ([`reached_by_records`]) and is as before.
+pub(crate) fn with_zeros(size: u64) -> u64 {
+    use larp_shader::emit::{RECORDS_END, RECORDS_ZEROS, root_records};
+    if root_records() && reached_by_records(size) { u64::from(RECORDS_END) + u64::from(RECORDS_ZEROS) } else { size }
+}
+
+/// TENSOR: whether the programs' root view of a heap of `len` bytes holds zeros behind them
+/// ([`with_zeros`]); true with that view switched off.
+pub(crate) fn reached_by_records(len: u64) -> bool {
+    !larp_shader::emit::root_records() || len <= u64::from(larp_shader::emit::RECORDS_END)
 }
 
 const OUTSIDE_INLINE: usize = 4;
@@ -2136,6 +2268,12 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     }
     CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
     feed().cards_own = joined;
+}
+
+/// TENSOR: the bytes of the heap the card alone writes ([`cards_own`]).
+pub(crate) fn cards_own_bytes() -> usize {
+    let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+    own.as_ref().map_or(0, |own| own.iter().map(|&(from, to)| to - from).sum())
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -3084,6 +3222,7 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    inplace::line(frames);
     lie_line(frames);
     direct::line(frames);
 }
@@ -3339,6 +3478,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if crate::cardzones::times() {
         lie(&queued);
     }
+    if crate::heaps::tight_card() {
+        queued.iter().for_each(|q| crate::pieceuse::fed_written(q.at, q.len));
+    }
     const STACK_COPIES: usize = 64;
     if queued.len() <= STACK_COPIES {
         const { assert!(!std::mem::needs_drop::<CopyUp<&ID3D12Resource>>()); }
@@ -3374,9 +3516,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         send(&copies);
     }
     // A buffer of its own is kept until this submission has finished (its
-    // queue ran behind the copy); an arena's piece by its arena.
+    // queue ran behind the copy); an arena's piece by its arena, and the
+    // title's section for the run.
     for q in queued.drain(..) {
-        if q.arena.is_none() {
+        if q.arena.is_none() && !q.in_place {
             crate::host::retire(q.buffer);
         }
     }
@@ -4186,6 +4329,125 @@ mod tests {
             let last = copies.iter().filter(|c| (c.at..c.at + c.len).contains(&byte)).max_by_key(|c| c.seq);
             assert_eq!(got, last.map_or(0, |c| c.value), "byte {byte}");
         }
+    }
+
+    /// Writers counted in several places, a round after another: whichever way
+    /// the submission waits, every byte of the round is there when it goes on.
+    #[test]
+    fn a_submission_goes_on_with_the_last_writers_bytes_there_asleep_or_not() {
+        use std::sync::atomic::AtomicUsize;
+        const WRITERS: usize = 6;
+        const ROUNDS: usize = 300;
+        const LEN: usize = 48 * 1024;
+        static COUNTS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+        let sources: Vec<Vec<u8>> = (0..2).map(|n| (0..LEN).map(|i| (i % 251) as u8 ^ n).collect()).collect();
+        let mut uploads: Vec<Vec<u8>> = (0..WRITERS).map(|_| vec![0u8; LEN]).collect();
+        let at: Vec<usize> = uploads.iter_mut().map(|u| u.as_mut_ptr() as usize).collect();
+        let (start, checked) = (std::sync::Barrier::new(WRITERS + 1), std::sync::Barrier::new(WRITERS + 1));
+        std::thread::scope(|s| {
+            for (t, &dst) in at.iter().enumerate() {
+                let (sources, start, checked) = (&sources, &start, &checked);
+                s.spawn(move || {
+                    for round in 0..ROUNDS {
+                        start.wait();
+                        let src = sources[round % 2].as_ptr() as usize;
+                        Pending { src, dst: dst as *mut u8, len: LEN, writer: &COUNTS[t % 3] }.take();
+                        checked.wait();
+                    }
+                });
+            }
+            for round in 0..ROUNDS {
+                for t in 0..WRITERS {
+                    COUNTS[t % 3].fetch_add(1, Ordering::AcqRel);
+                }
+                start.wait();
+                wait_landed(COUNTS.iter(), round % 3 != 0);
+                for &dst in &at {
+                    // SAFETY: an upload of `LEN` bytes, written again only after `checked`.
+                    let bytes = unsafe { std::slice::from_raw_parts(dst as *const u8, LEN) };
+                    assert!(bytes == &sources[round % 2][..], "round {round}: gone on before the bytes were there");
+                }
+                checked.wait();
+            }
+        });
+        drop(uploads);
+    }
+
+    /// `cargo test -p larp-gpu writers_gate_speed -- --ignored --nocapture`: a
+    /// thread of the submitting thread's priority waits for one writer (1 MB)
+    /// while twice as many threads as there are processors work in short turns,
+    /// both ways.
+    #[test]
+    #[ignore = "a measurement"]
+    fn writers_gate_speed() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        const LEN: usize = 1 << 20;
+        const ROUNDS: usize = 300;
+        static COPYING: AtomicUsize = AtomicUsize::new(0);
+        let source = vec![7u8; 64 * LEN];
+        let mut upload = vec![0u8; LEN];
+        let dst = upload.as_mut_ptr() as usize;
+        let (stop, turn) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let mut took = std::thread::scope(|s| {
+            for n in 0..2 * std::thread::available_parallelism().map_or(12, |n| n.get()) {
+                let stop = &stop;
+                s.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let at = Instant::now();
+                        while at.elapsed() < Duration::from_micros(200 + 17 * n as u64) {
+                            std::hint::black_box((0..500u64).fold(n as u64, |a, b| a.wrapping_mul(31) ^ b));
+                        }
+                        std::thread::sleep(Duration::from_micros(120));
+                    }
+                });
+            }
+            s.spawn(|| {
+                let mut round = 0;
+                loop {
+                    while turn.load(Ordering::Acquire) == round {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    round += 1;
+                    let src = source[round % 64 * LEN..].as_ptr() as usize;
+                    Pending { src, dst: dst as *mut u8, len: LEN, writer: &COPYING }.take();
+                }
+            });
+            let waits = s.spawn(|| {
+                let mut took: [Vec<Duration>; 2] = [Vec::new(), Vec::new()];
+                // SAFETY: this thread's own priority.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+                for round in 0..2 * ROUNDS {
+                    let gated = round % 2 == 1;
+                    COPYING.fetch_add(1, Ordering::AcqRel);
+                    turn.fetch_add(1, Ordering::Release);
+                    let at = Instant::now();
+                    wait_landed(std::iter::once(&COPYING), gated);
+                    took[gated as usize].push(at.elapsed());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                stop.store(true, Ordering::Relaxed);
+                took
+            });
+            waits.join().unwrap()
+        });
+        for (way, took) in ["asking again", "asleep"].iter().zip(&mut took) {
+            took.sort_unstable();
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            println!(
+                "waiting for a writer of {LEN} bytes, {way}: {:.2} ms on average, the middle one {:.2}, nine in ten under \
+                 {:.2}, the longest {:.2}",
+                ms(took.iter().sum::<Duration>()) / took.len() as f64,
+                ms(took[took.len() / 2]),
+                ms(took[took.len() * 9 / 10]),
+                ms(took[took.len() - 1]),
+            );
+        }
+        drop(upload);
     }
 
     #[test]

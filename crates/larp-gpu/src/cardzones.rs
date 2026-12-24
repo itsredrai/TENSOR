@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -166,6 +166,16 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+/// What [`title_records`] said last on this thread.
+pub(crate) fn recording() -> Option<&'static str> {
+    SCOPE.get()
+}
+
+/// Whether the names given to [`title_records`] go anywhere in this run.
+pub fn names_phases() -> bool {
+    on()
+}
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,
@@ -183,6 +193,8 @@ struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// The draws and dispatches recorded under it ([`OnList::under`]).
+    draws: u32,
 }
 
 #[derive(Default)]
@@ -209,6 +221,8 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// Calls of [`mark`] since the last mark was taken: its draws.
+    under: AtomicU32,
     marks: Mutex<Marks>,
 }
 
@@ -223,6 +237,7 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.under.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
@@ -278,6 +293,7 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if list.zones.key.load(Ordering::Relaxed) != key {
         marked(&list.list, &list.zones, key, scope, name());
     }
+    list.zones.under.fetch_add(1, Ordering::Relaxed);
 }
 
 /// [`mark`] for work of the layer's own, by its name.
@@ -310,12 +326,16 @@ fn marked(
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let under = zones.under.swap(0, Ordering::Relaxed);
+    if let Some(last) = m.marks.last_mut() {
+        last.draws = under;
+    }
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { scope, name, draws: 0 });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -333,6 +353,10 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
         return;
+    }
+    let under = zones.under.swap(0, Ordering::Relaxed);
+    if let Some(last) = m.marks.last_mut() {
+        last.draws = under;
     }
     let Some(stamps) = &m.stamps else {
         return;
@@ -363,7 +387,7 @@ const PROBE_EVERY: u64 = 8;
 static PROBES: AtomicU64 = AtomicU64::new(0);
 
 /// What the measured read-backs took since the last report, per host queue.
-static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0 }) }; 2];
+static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0, draws: 0 }) }; 2];
 
 /// A list of the layer's own ([`layer`]), one recording of it: its one
 /// mark, the host queue that runs it, and where among its submission's
@@ -673,6 +697,8 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
         sum(queue, &m.marks, t);
+        timeline(queue, &m.marks, t, sent);
+        track(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -720,6 +746,172 @@ struct Sum {
     stretches: u64,
     ticks: u64,
     longest: u64,
+    /// Draws and dispatches in the stretches ([`Mark::draws`]).
+    draws: u64,
+}
+
+/// TENSOR: where every report goes whole (`LARP_CARD_TIMES_DIR`, a folder), since the log has the
+/// heaviest forty kinds only: `kinds-N.tsv`, all kinds of work, and `timeline-N.tsv`, the
+/// first [`TIMELINE_MOST`] stretches landed since the report before, in the order the card ran
+/// them. The last few reports stay.
+fn dump_dir() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("LARP_CARD_TIMES_DIR").map(std::path::PathBuf::from)).as_deref()
+}
+
+/// Reports kept in [`dump_dir`].
+const DUMPS_KEPT: u64 = 4;
+
+/// Stretches a report's timeline holds: a few frames of a heavy scene.
+const TIMELINE_MOST: usize = 16_000;
+
+/// One stretch of the timeline ([`dump_dir`]).
+struct Stretch {
+    queue: usize,
+    start: u64,
+    end: u64,
+    submission: u64,
+    draws: u32,
+    scope: Option<&'static str>,
+    name: Cow<'static, str>,
+}
+
+static TIMELINE: Mutex<Vec<Stretch>> = Mutex::new(Vec::new());
+
+/// Notes a landed list's stretches for the timeline.
+fn timeline(queue: usize, marks: &[Mark], t: &[u64], sent: Sending) {
+    if dump_dir().is_none() {
+        return;
+    }
+    let mut line = TIMELINE.lock().unwrap_or_else(|e| e.into_inner());
+    if line.len() >= TIMELINE_MOST {
+        return;
+    }
+    line.extend(marks.iter().enumerate().map(|(k, mark)| Stretch {
+        queue,
+        start: t[k],
+        end: t[k + 1],
+        submission: sent.submission,
+        draws: mark.draws,
+        scope: mark.scope,
+        name: mark.name.clone(),
+    }));
+}
+
+/// TENSOR: every stretch the card ran, all frames, to `track.tsv` of [`dump_dir`]
+/// (`LARP_CARD_TRACK=1`), while `track.on` stands beside it (looked for once a second). A line `n <id> <scope> <name>` names a kind of work at its
+/// first use, `<queue> <id> <start> <end>` is a stretch in ticks of the queue's clock, and
+/// `c <queue> <card> <ours> <hz>`, once a second, is one moment on that clock and on the
+/// CPU's (`QueryPerformanceCounter`). What the bus carried in a sample of 20 ms can then
+/// be laid against what ran in it.
+#[derive(Default)]
+struct Track {
+    ids: std::collections::HashMap<(usize, String), u32>,
+    text: String,
+    file: Option<std::fs::File>,
+    synced: [Option<std::time::Instant>; 2],
+    on: bool,
+}
+
+fn track(queue: usize, marks: &[Mark], t: &[u64]) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    static TRACK: OnceLock<Option<Mutex<Track>>> = OnceLock::new();
+    let Some(track) = TRACK.get_or_init(|| {
+        let dir = dump_dir().filter(|_| std::env::var("LARP_CARD_TRACK").is_ok_and(|v| v.trim() == "1"))?;
+        let _ = std::fs::create_dir_all(dir);
+        let file = std::fs::File::create(dir.join("track.tsv")).ok();
+        Some(Mutex::new(Track { file, ..Track::default() }))
+    }) else {
+        return;
+    };
+    let mut track = track.lock().unwrap_or_else(|e| e.into_inner());
+    let Track { ids, text, file, synced, on } = &mut *track;
+    if synced[queue].is_none_or(|at| at.elapsed().as_secs() >= 1) {
+        synced[queue] = Some(std::time::Instant::now());
+        *on = dump_dir().is_some_and(|dir| dir.join("track.on").exists());
+        if let Some((card, ours, hz)) = crate::host::host().filter(|_| *on).and_then(|h| h.queue_clocks(queue)) {
+            let _ = writeln!(text, "c\t{queue}\t{card}\t{ours}\t{hz}");
+        }
+    }
+    if !*on {
+        // (What is left of the last stretch asked for.)
+        if let Some(file) = file.as_mut().filter(|_| !text.is_empty()) {
+            let _ = file.write_all(text.as_bytes());
+        }
+        text.clear();
+        return;
+    }
+    let mut last: Option<(u32, u64, u64)> = None;
+    for (k, mark) in marks.iter().enumerate() {
+        let scope = mark.scope.unwrap_or("");
+        let key = (scope.as_ptr() as usize, mark.name.as_ref().to_owned());
+        let next = ids.len() as u32;
+        let id = *ids.entry(key).or_insert_with(|| {
+            let _ = writeln!(text, "n\t{next}\t{scope}\t{}", mark.name);
+            next
+        });
+        match &mut last {
+            Some((was, _, end)) if *was == id => *end = t[k + 1],
+            _ => {
+                if let Some((id, start, end)) = last {
+                    let _ = writeln!(text, "{queue}\t{id}\t{start}\t{end}");
+                }
+                last = Some((id, t[k], t[k + 1]));
+            }
+        }
+    }
+    if let Some((id, start, end)) = last {
+        let _ = writeln!(text, "{queue}\t{id}\t{start}\t{end}");
+    }
+    if text.len() > 1 << 19 {
+        if let Some(file) = file {
+            let _ = file.write_all(text.as_bytes());
+        }
+        text.clear();
+    }
+}
+
+/// Writes a report's `kinds` (ms a frame, stretches a frame, draws a frame, longest stretch, name)
+/// and the timeline to [`dump_dir`], on a thread of its own: the caller is presenting a frame.
+fn dump(dir: &'static std::path::Path, frames: f64, hz: [Option<u64>; 2], kinds: Vec<(f64, f64, f64, f64, String)>) {
+    static REPORTS: AtomicU64 = AtomicU64::new(0);
+    let n = REPORTS.fetch_add(1, Ordering::Relaxed);
+    let mut line = std::mem::take(&mut *TIMELINE.lock().unwrap_or_else(|e| e.into_inner()));
+    std::thread::spawn(move || {
+        use std::fmt::Write;
+        let _ = std::fs::create_dir_all(dir);
+        let mut text = format!("# frames {frames:.0}\nms\tstretches\tdraws\tlongest\tname\n");
+        for (ms, stretches, draws, longest, name) in &kinds {
+            let _ = writeln!(text, "{ms:.4}\t{stretches:.2}\t{draws:.2}\t{longest:.4}\t{name}");
+        }
+        let _ = std::fs::write(dir.join(format!("kinds-{n:04}.tsv")), text);
+        line.sort_by_key(|s| (s.queue, s.start));
+        let mut text = String::from("queue\tstart_ms\tms\tdraws\tsubmission\tscope\tname\n");
+        for queue in 0..2 {
+            let Some(hz) = hz[queue] else { continue };
+            let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+            let first = line.iter().find(|s| s.queue == queue).map_or(0, |s| s.start);
+            for s in line.iter().filter(|s| s.queue == queue) {
+                let _ = writeln!(
+                    text,
+                    "{queue}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}",
+                    ms(s.start - first),
+                    ms(s.end.saturating_sub(s.start)),
+                    s.draws,
+                    s.submission,
+                    s.scope.unwrap_or(""),
+                    s.name
+                );
+            }
+        }
+        let _ = std::fs::write(dir.join(format!("timeline-{n:04}.tsv")), text);
+        if n >= DUMPS_KEPT {
+            for kind in ["kinds", "timeline"] {
+                let _ = std::fs::remove_file(dir.join(format!("{kind}-{:04}.tsv", n - DUMPS_KEPT)));
+            }
+        }
+    });
 }
 
 /// [`Sum`]s by mark name, per host queue.
@@ -738,6 +930,7 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+        s.draws += u64::from(mark.draws);
     }
 }
 
@@ -875,6 +1068,9 @@ pub(crate) fn report() {
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
+    // TENSOR: all kinds with their draws, for the folder ([`dump_dir`]).
+    let mut kinds: Vec<(f64, f64, f64, f64, String)> = Vec::new();
+    let mut clocks: [Option<u64>; 2] = [None; 2];
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
     // program is in many pipelines, each too light for the forty.
@@ -883,6 +1079,7 @@ pub(crate) fn report() {
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        clocks[queue] = hz;
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
@@ -898,6 +1095,11 @@ pub(crate) fn report() {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
+        }
+        if dump_dir().is_some() {
+            kinds.extend(sums.iter().map(|(name, s)| {
+                (ms(s.ticks) / frames, s.stretches as f64 / frames, s.draws as f64 / frames, ms(s.longest), format!("{name}{tag}"))
+            }));
         }
         all.extend(
             sums.into_iter()
@@ -945,6 +1147,15 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if let Some(dir) = dump_dir() {
+        kinds.extend(
+            all.iter()
+                .filter(|(_, _, _, name)| name.starts_with(BETWEEN))
+                .map(|(ms, n, longest, name)| (*ms, *n, 0.0, *longest, name.clone())),
+        );
+        kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
+        dump(dir, frames, clocks, kinds);
+    }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();

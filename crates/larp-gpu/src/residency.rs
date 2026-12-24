@@ -149,9 +149,34 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
 /// The lists must be closed, valid for this queue, and their resources
 /// kept alive until the GPU completes the batch.
 pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    let _open = DOOR.read().unwrap_or_else(|e| e.into_inner());
     gate(queue);
     // SAFETY: the caller meets ExecuteCommandLists' requirements.
     unsafe { queue.ExecuteCommandLists(lists) };
+}
+
+/// TENSOR: [`execute`] for lists the graphics queue already waits for ([`crate::lightshow`]). They go through the shut door:
+/// whoever shut it waits for that queue, which stands still until they have run, and memory is let go of only behind it.
+///
+/// # Safety
+/// As for [`execute`]; the wait went to the graphics queue with the door open ([`open`]).
+pub(crate) unsafe fn execute_awaited(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    gate(queue);
+    // SAFETY: the caller meets ExecuteCommandLists' requirements.
+    unsafe { queue.ExecuteCommandLists(lists) };
+}
+
+/// TENSOR: the door stays open while this is held.
+pub(crate) fn open() -> std::sync::RwLockReadGuard<'static, ()> {
+    DOOR.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// TENSOR: shut while memory that lists name is not resident ([`shut`]).
+static DOOR: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// TENSOR: no list goes to a queue of the card while this is held (`crate::host` `at_rest`).
+pub(crate) fn shut() -> std::sync::RwLockWriteGuard<'static, ()> {
+    DOOR.write().unwrap_or_else(|e| e.into_inner())
 }
 
 fn gate(queue: &ID3D12CommandQueue) {
