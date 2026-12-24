@@ -33,7 +33,6 @@ SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 SamplerState s2 : register(s2, space0);
 
-static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
@@ -48,25 +47,18 @@ uint view_slot(uint table_base, uint byte_off)
     return min(table_word(table_base, byte_off), NULL_VIEW_SLOT);
 }
 
-ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
-{
-    uint w = table_word(table_base, byte_off);
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
-    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
-    return buf;
-}
-
 uint raw_shift(uint word)
 {
     return t_shifts.Load(min(word, SHIFT_MAX_SLOT) << 2u);
 }
 
-#define CB4(off) asfloat(cb.Load4(min(cbBase + (off##u), RAW_MAX_OFFSET)))
-#define CB3(off) asfloat(cb.Load3(min(cbBase + (off##u), RAW_MAX_OFFSET)))
-#define CB2(off) asfloat(cb.Load2(min(cbBase + (off##u), RAW_MAX_OFFSET)))
-#define CB1(off) asfloat(cb.Load(min(cbBase + (off##u), RAW_MAX_OFFSET)))
+// TENSOR: the constants through constant buffers (`constant_rows.hlsli`), the same bytes for a third of this
+// pass's time.
+#include "constant_rows.hlsli"
+#define CB4(off) ROW4(cb, cbBase, off##u)
+#define CB3(off) ROW3(cb, cbBase, off##u)
+#define CB2(off) ROW2(cb, cbBase, off##u)
+#define CB1(off) ROW1(cb, cbBase, off##u)
 
 float med3(float x, float a, float b)
 {
@@ -107,11 +99,12 @@ float4 main(PSInput inp) : SV_Target0
 
     // Main post-process constant buffer (table B + 0x540).
     uint cbBase;
-    ByteAddressBuffer cb = open_cbv(tabB, 1344u, cbBase);
+    ConstantBuffer<Rows> cb = open_rows(tabB, 1344u, cbBase);
 
     const float4 r510 = CB4(1296); // 0x510: .y = useTonemap3D, .w = power curve exponent
     const bool useTonemap3D = (asuint(r510.y) != 0u);
 
+#ifndef WITHOUT_EDGES
     // Spatial vertical & horizontal 3-stop grading gradients (rows 0x290..0x320 + texels (2,0) & (3,0) of B + 0x80).
     const float4 r310  = CB4(784);
     const float4 r290  = CB4(656);
@@ -123,11 +116,15 @@ float4 main(PSInput inp) : SV_Target0
     const float4 r2f0  = CB4(752);
     const float4 r300  = CB4(768);
     const float  cb320 = CB1(800);
+#endif
 
     Texture2D<float4> sceneTex = ResourceDescriptorHeap[view_slot(tabB, 1216u)];
     float3 sceneRGB = sceneTex.Sample(s1, uv).rgb;
 
     Texture2D<float4> lutParamTex = ResourceDescriptorHeap[view_slot(tabB, 128u)];
+#ifdef WITHOUT_EDGES
+    float3 color = sceneRGB;
+#else
     float3 t20 = lutParamTex.Load(int3(2, 0, 0)).rgb;
     float3 t30 = lutParamTex.Load(int3(3, 0, 0)).rgb;
 
@@ -152,11 +149,13 @@ float4 main(PSInput inp) : SV_Target0
     float3 gradX = mad(xHigh - xLow, uv.x, xLow);
 
     float3 color = (gradY * sceneRGB) * gradX;
+#endif
 
     // Vignette falloff (row 0x260) and optional blur/bloom pre-blend (row 0x50).
     const float2 r050 = CB2(80);
-    const float4 r260 = CB4(608);
     float vigWeight = 0.0f;
+#ifndef WITHOUT_EDGES
+    const float4 r260 = CB4(608);
     [branch]
     if (asuint(r260.w) != 0u)
     {
@@ -178,6 +177,7 @@ float4 main(PSInput inp) : SV_Target0
         }
         vigWeight = r260.w * falloff;
     }
+#endif
 
     [branch]
     if (asuint(r050.x) != 0u)
@@ -200,11 +200,13 @@ float4 main(PSInput inp) : SV_Target0
     const float lumaTerm = 0.039999999105930328369140625f * rcp(0.039999999105930328369140625f + luma);
 
     // Apply vignette color tint.
+#ifndef WITHOUT_EDGES
     [branch]
     if (asuint(r260.w) != 0u)
     {
         color = mad(mad(r260.xyz, color, -color), vigWeight, color);
     }
+#endif
 
     // Blue-noise 2D array (table A + 0x2a0) & temporal slice (table A + 0xc0, +0x5f0).
     // Sample (ix, iy) ONCE here and reuse for both bloom jitter and final output dither.
@@ -252,8 +254,8 @@ float4 main(PSInput inp) : SV_Target0
         float3 r520 = CB3(1312);
 
         uint cb520Base;
-        ByteAddressBuffer cb520 = open_cbv(tabB, 1312u, cb520Base);
-        float2 jitterScale = asfloat(cb520.Load2(min(cb520Base + 64u, RAW_MAX_OFFSET)));
+        ConstantBuffer<Rows> cb520 = open_rows(tabB, 1312u, cb520Base);
+        float2 jitterScale = cb520.r[cb520Base + 4u].xy;
         float noiseB = mad(noiseTex.Load(int4(iy, ix, noiseLayer, 0)).x, 2.0f, -1.0f);
         float2 bloomUV = mad(jitterScale * r040.y, float2(noiseA, noiseB), uv);
 
@@ -359,7 +361,7 @@ float4 main(PSInput inp) : SV_Target0
     else
     {
         // Legacy auto-exposure computation (sunk here since autoExp is only used in !useTonemap3D).
-        bool useAutoExpLut = (cb.Load(min(cbBase + 1040u, RAW_MAX_OFFSET)) != 0u);
+        bool useAutoExpLut = (asuint(cb.r[cbBase + 65u].x) != 0u);
         float2 expWeights;
         [branch]
         if (useAutoExpLut)
@@ -470,12 +472,12 @@ float4 main(PSInput inp) : SV_Target0
 
     // Output transfer CBV (table B + 0x500): optional sRGB encode when !useTonemap3D, plus SDR clamp flag at +0x0c.
     uint cb500Base;
-    ByteAddressBuffer cb500 = open_cbv(tabB, 1280u, cb500Base);
+    ConstantBuffer<Rows> cb500 = open_rows(tabB, 1280u, cb500Base);
     [branch]
     if (!useTonemap3D)
     {
         // Bytes +44..+59: .x = linSlope (0x2c), .y = gammaExp (0x30), .z = gammaScale (0x34), .w = gammaBias (0x38).
-        float4 srgb = asfloat(cb500.Load4(min(cb500Base + 44u, RAW_MAX_OFFSET)));
+        float4 srgb = float4(cb500.r[cb500Base + 2u].w, cb500.r[cb500Base + 3u].xyz);
         float3 linPart = srgb.x * color;
         float3 powPart = mad(exp2(srgb.y * log2(color)), srgb.z, -srgb.w);
         color = select(color < 0.003130800090730190277099609375f, linPart, powPart);
@@ -520,7 +522,7 @@ float4 main(PSInput inp) : SV_Target0
     const float outLuma = mad(0.07209999859333038330078125f, color.b,
                               mad(0.2125000059604644775390625f, color.r,
                                   0.7153999805450439453125f * color.g));
-    const bool isSDR = (cb500.Load(min(cb500Base + 12u, RAW_MAX_OFFSET)) == 0u);
+    const bool isSDR = (asuint(cb500.r[cb500Base].w) == 0u);
 
     [branch]
     if (isSDR)

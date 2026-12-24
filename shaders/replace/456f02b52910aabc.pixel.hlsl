@@ -41,15 +41,7 @@ uint table_word(uint table_base, uint byte_off)
     return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
 }
 
-ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
-{
-    uint w = table_word(table_base, byte_off);
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
-    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
-    return buf;
-}
+#include "constant_rows.hlsli"
 
 ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
@@ -95,7 +87,7 @@ float4 main(PSInput input) : SV_Target0
 
     // Open DoF constant buffer (table B + 0xc0).
     uint cb1Base;
-    ByteAddressBuffer cb1 = open_cbv(tabB, 192u, cb1Base);
+    ConstantBuffer<Rows> cb1 = open_rows(tabB, 192u, cb1Base);
 
     float alpha;
     float3 dofParams = float3(0.0f, 0.0f, 0.0f);
@@ -129,19 +121,19 @@ float4 main(PSInput input) : SV_Target0
         Texture2D<float4> depthTex = ResourceDescriptorHeap[min(table_word(tabB, 160u), NULL_VIEW_SLOT)];
         float rawDepth = depthTex.SampleLevel(s1, uv, 0.0f).x;
 
-        float2 depthProj = asfloat(cb1.Load2(min(cb1Base + 8u, RAW_MAX_OFFSET)));
+        float2 depthProj = ROW2(cb1, cb1Base, 8u);
         float linDepth = depthProj.x * rcp(depthProj.y + (1.0f - rawDepth));
 
         // Load cb_dc (0xdc) and dofMode (0xe8) in a single Load4 at +220.
-        uint4 cb_dc_mode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
+        uint4 cb_dc_mode = asuint(ROW4(cb1, cb1Base, 220u));
         uint dofMode = cb_dc_mode.w;
-        float2 artisticScale = asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET))); // 0x90 (.xy)
+        float2 artisticScale = ROW2(cb1, cb1Base, 144u); // 0x90 (.xy)
 
         float coc = 0.0f;
         [branch]
         if (dofMode != 0u)
         {
-            float4 ranges = asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET))); // 0x50
+            float4 ranges = ROW4(cb1, cb1Base, 80u); // 0x50
             if (linDepth < ranges.y)
             {
                 float t = saturate((linDepth - ranges.x) * rcp(ranges.y - ranges.x));
@@ -157,7 +149,7 @@ float4 main(PSInput input) : SV_Target0
         else
         {
             // Load sensorScale (0xa8) and cb_b4 (0xb4) in a single Load4 at +168.
-            float4 cb_lens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
+            float4 cb_lens = ROW4(cb1, cb1Base, 168u);
             const float sensorScale = cb_lens.x;
             const float cb_b4       = cb_lens.w;
             const float cb_dc       = asfloat(cb_dc_mode.x);
@@ -178,7 +170,7 @@ float4 main(PSInput input) : SV_Target0
             [branch]
             if (!(artisticScale.x <= 0.0f && artisticScale.y <= 0.0f))
             {
-                float4 ranges = asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET))); // 0x50
+                float4 ranges = ROW4(cb1, cb1Base, 80u); // 0x50
                 if (linDepth < ranges.y)
                 {
                     float t = saturate((linDepth - ranges.x) * rcp(ranges.y - ranges.x));
@@ -209,11 +201,11 @@ float4 main(PSInput input) : SV_Target0
 
     // Open CBV2 (table B + 0xe0): bokeh dimensions (and jitter params when active).
     uint cb2Base;
-    ByteAddressBuffer cb2 = open_cbv(tabB, 224u, cb2Base);
-    float4 bokehSizeInfo = asfloat(cb2.Load4(min(cb2Base, RAW_MAX_OFFSET))); // .xy = invSize, .zw = size
+    ConstantBuffer<Rows> cb2 = open_rows(tabB, 224u, cb2Base);
+    float4 bokehSizeInfo = ROW4(cb2, cb2Base, 0u); // .xy = invSize, .zw = size
 
     // Win 1D: Check uniform jitterScale == 0 before computing maxCoc or touching dofBuf/blue-noise.
-    float jitterScale = asfloat(cb1.Load(min(cb1Base + 252u, RAW_MAX_OFFSET))); // 0xfc
+    float jitterScale = ROW1(cb1, cb1Base, 252u); // 0xfc
     float2 sampleUV = uv;
     [branch]
     if (jitterScale != 0.0f)
@@ -232,15 +224,15 @@ float4 main(PSInput input) : SV_Target0
         [branch]
         if (focalLen < focusDist)
         {
-            uint4 cb_dc_mode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
+            uint4 cb_dc_mode = asuint(ROW4(cb1, cb1Base, 220u));
             float rawMax;
             if (cb_dc_mode.w != 0u)
             {
-                rawMax = asfloat(cb1.Load(min(cb1Base + 148u, RAW_MAX_OFFSET)));
+                rawMax = ROW1(cb1, cb1Base, 148u);
             }
             else
             {
-                float4 cb_lens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
+                float4 cb_lens = ROW4(cb1, cb1Base, 168u);
                 float infCocNorm = clamp(cb_lens.x * ((focalLen * aperInv) * rcp(focusDist - focalLen)), -1.0f, 1.0f);
                 rawMax = cb_lens.w * (0.5f * (asfloat(cb_dc_mode.x) * infCocNorm));
             }
@@ -253,8 +245,8 @@ float4 main(PSInput input) : SV_Target0
         [branch]
         if (jitterAmp != 0.0f)
         {
-            float2 jitterUVScale = asfloat(cb2.Load2(min(cb2Base + 24u, RAW_MAX_OFFSET))); // 0x18
-            uint2 screenDim      = cb2.Load2(min(cb2Base + 40u, RAW_MAX_OFFSET));          // 0x28
+            float2 jitterUVScale = ROW2(cb2, cb2Base, 24u); // 0x18
+            uint2 screenDim      = asuint(ROW2(cb2, cb2Base, 40u));          // 0x28
 
             uint frmBase;
             ByteAddressBuffer frmBuf = open_raw(tabA, 192u, frmBase);

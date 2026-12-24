@@ -1,0 +1,13 @@
+// TENSOR: adc5c689b0552cc2 (rigid prop foliage) with the wind found once a plant instead of at every vertex. No program
+// has this hash: the layer loads the file in place of adc5c689b0552cc2's while LARP_FOLIAGE_WIND_ONCE is on
+// (crates/larp-gpu/src/shader_replace.rs, RETURNED_FOLIAGE).
+#define FOLIAGE_SHADOW         0
+#define FOLIAGE_SKINNED        0
+#define FOLIAGE_CUR_INST_OFF   128u
+#define FOLIAGE_MESHLET_OFF    160u
+#define FOLIAGE_JITTER_OFF     192u
+#define FOLIAGE_INST_META_OFF  224u
+#define FOLIAGE_CULL_MASK_OFF  256u
+#define FOLIAGE_WIND_CURVE_OFF 288u
+#define FOLIAGE_CAM_CBV_OFF    320u
+#include "foliage_mesh_fast.hlsli"

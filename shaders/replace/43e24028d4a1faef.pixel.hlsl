@@ -2,7 +2,7 @@
 // Runs ~95 draws/frame across buildings, props, roads, vehicles, and world geometry (0.452 ms/frame).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (16 dwords): ud[2].x = tabA, ud[2].y = tabB, ud[2].z = tabC, ud[3].z = matOff
+// - b0, space0: UserData (20 dwords, user_data.hlsli): row 2: x = tabA, y = tabB, z = tabC; row 3: z = matOff
 // - s0, space0: SamplerComparisonState (rain PCF shadow)
 // - s1, space0: SamplerState (rain height map)
 // - t252, space1: descriptor table slot lists
@@ -20,10 +20,7 @@
 // - Vectorizes 5 scalar material texture-slot loads into Load4 + Load2 and merges duplicate buffer loads.
 // - Replaces manual sin/cos range reductions with native sincos() and scalar sRGB branches with vector math.
 
-cbuffer UserData : register(b0, space0)
-{
-    uint4 ud[4];
-};
+#include "user_data.hlsli"
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
@@ -42,15 +39,7 @@ uint table_word(uint table_base, uint byte_off)
     return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
 }
 
-ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
-{
-    uint w = table_word(table_base, byte_off);
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
-    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
-    return buf;
-}
+#include "constant_rows.hlsli"
 
 ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
@@ -97,10 +86,10 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    const uint tabA   = user_row(2u).x;
+    const uint tabB   = user_row(2u).y;
+    const uint tabC   = user_row(2u).z;
+    const uint matOff = user_row(3u).z;
 
     // 1. Vectorized load of all 5 material texture slots (matOff + 0, +4, +12, +16, +20).
     uint matBase;
@@ -141,8 +130,8 @@ PSOutput main(PSInput input)
     ) * input.pos.w;
 
     uint cbB160Base;
-    ByteAddressBuffer cbB160 = open_cbv(tabB, 160u, cbB160Base);
-    float3 camPos = asfloat(cbB160.Load3(min(cbB160Base + 192u, RAW_MAX_OFFSET)));
+    ConstantBuffer<Rows> cbB160 = open_rows(tabB, 160u, cbB160Base);
+    float3 camPos = ROW3(cbB160, cbB160Base, 192u);
     float3 relPos = input.tc3 - camPos;
 
     // 4. Wetness / rain shadow occlusion (tabA + 1600).
@@ -185,18 +174,18 @@ PSOutput main(PSInput input)
 
     // 5. Material constant buffer (tabC + 0).
     uint cbCBase;
-    ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    float  cbC0w  = asfloat(cbC.Load(min(cbCBase + 12u, RAW_MAX_OFFSET)));
-    float4 cbC16  = asfloat(cbC.Load4(min(cbCBase + 16u, RAW_MAX_OFFSET)));
-    float3 cbC32  = asfloat(cbC.Load3(min(cbCBase + 32u, RAW_MAX_OFFSET)));
-    float  cbC96w = asfloat(cbC.Load(min(cbCBase + 108u, RAW_MAX_OFFSET)));
-    float  cbC128y = asfloat(cbC.Load(min(cbCBase + 132u, RAW_MAX_OFFSET)));
-    float2 cbC144zw = asfloat(cbC.Load2(min(cbCBase + 152u, RAW_MAX_OFFSET)));
-    float3 cbC160 = asfloat(cbC.Load3(min(cbCBase + 160u, RAW_MAX_OFFSET)));
-    float4 cbC176 = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
-    float4 cbC192 = asfloat(cbC.Load4(min(cbCBase + 192u, RAW_MAX_OFFSET)));
-    float3 cbC208 = asfloat(cbC.Load3(min(cbCBase + 208u, RAW_MAX_OFFSET)));
-    float  cbC224w = asfloat(cbC.Load(min(cbCBase + 236u, RAW_MAX_OFFSET)));
+    ConstantBuffer<Rows> cbC = open_rows(tabC, 0u, cbCBase);
+    float  cbC0w  = ROW1(cbC, cbCBase, 12u);
+    float4 cbC16  = ROW4(cbC, cbCBase, 16u);
+    float3 cbC32  = ROW3(cbC, cbCBase, 32u);
+    float  cbC96w = ROW1(cbC, cbCBase, 108u);
+    float  cbC128y = ROW1(cbC, cbCBase, 132u);
+    float2 cbC144zw = ROW2(cbC, cbCBase, 152u);
+    float3 cbC160 = ROW3(cbC, cbCBase, 160u);
+    float4 cbC176 = ROW4(cbC, cbCBase, 176u);
+    float4 cbC192 = ROW4(cbC, cbCBase, 192u);
+    float3 cbC208 = ROW3(cbC, cbCBase, 208u);
+    float  cbC224w = ROW1(cbC, cbCBase, 236u);
 
     // 6. TBN frame (direct float32, zero f16 round-trips).
     float3 N  = input.tc1;
@@ -226,7 +215,7 @@ PSOutput main(PSInput input)
         float sliceIdx = cbC192.y;
         if (cbC192.y < 0.0f)
         {
-            uint3 tbl = cbC.Load3(min(cbCBase + 240u, RAW_MAX_OFFSET));
+            uint3 tbl = asuint(ROW3(cbC, cbCBase, 240u));
             uint sh = ((uint)(16.0f * maskS.y)) << 1u;
             uint id = ((tbl.x >> sh) & 3u) | (((tbl.y >> sh) & 3u) << 2u) | (((tbl.z >> sh) & 3u) << 4u);
             sliceIdx = (float)id;

@@ -8,7 +8,8 @@ place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLAC
 names another. The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
-  "shader translated").
+  "shader translated"). Two files here have a hash of no program, `adc5c689b0552cc3` and `89a622617919c92b`: each is
+  a second form of the program before it (`RETURNED_FOLIAGE` in `shader_replace.rs`).
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
@@ -66,6 +67,7 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(259)` | the bytes (0 to 15) the raw view bound for that root view begins before the title's address: add it to every byte offset through that view |
 | `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
+| `Other(266)` | always 0. NVIDIA's driver returns stale root constants for reads at a row the code names, in the programs of mesh-shader pipelines (objects black or flashing), so on NVIDIA every other user-data read of a vertex, pixel or mesh program adds this dword to its row. A replacement for such a program must do the same: `user_row(row)` of `user_data.hlsli`, for the programs `RETURNED` and `RETURNED_FOLIAGE` name in `shader_replace.rs` (those get the dword on every card, and are refused if it is not at dword 17) |
 
 A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USER_*`,
 `emit::sites::USER_RTAS`.
@@ -103,6 +105,9 @@ typed-format loads, and indexed ones at index x the console descriptor's stride)
 below the console view's start: add the slot's shift from `t253` to every byte offset through it, unless the
 sum passes 2^32, and take it from a size (`shifted(slot, offset)` in the files here). Texture atomics: `R32_UINT`
 (`RWTexture*<uint>`) for 32-bit, `R32G32_UINT` (`RWTexture*<uint2>`) for 64-bit operations.
+Halves moved with `buffer_load_format_d16` / `buffer_store_format_d16` go through `Buffer<uint4>` /
+`RWBuffer<uint4>` in a translation, which is shown those views in an unsigned format; a replacement is not and
+reads them as floats, unless `HALVES` in `crates/larp-gpu/src/shader_replace.rs` names it.
 
 ### Root views: `space1`, register = the title's root parameter index
 

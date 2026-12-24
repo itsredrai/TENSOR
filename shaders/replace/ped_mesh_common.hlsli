@@ -4,8 +4,8 @@
 //                               per-decal UV channel selection via decal[+96], TEXCOORD18.zw = UV3)
 //
 // Interface (matches translated DXIL 1:1):
-// - b0, space0: UserData (16 dwords):
-//     ud[2].x = tab0, ud[2].y = tab1, ud[3].y = meshletParam (bit 28: indirect meshlet list)
+// - b0, space0: UserData (20 dwords, user_data.hlsli):
+//     row 2: x = tab0, y = tab1; row 3: y = meshletParam (bit 28: indirect meshlet list)
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - t3,   space1: vertex buffer raw SRV
@@ -22,10 +22,7 @@
 // - Deduplicates the double decal-index fallback lookup and defers fbBuf/decalBuf/uv1 opens until needed.
 // - Replaces GCN software sin/cos range reduction with native sincos() and shares decode helpers.
 
-cbuffer UserData : register(b0, space0)
-{
-    uint4 ud[4];
-};
+#include "user_data.hlsli"
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
@@ -230,6 +227,31 @@ struct VertexOut
     float  col1 : COLOR1;        // r12.w
 };
 
+// TENSOR: stores vertex `v` at `i`, but for what none of the title's pixel programs reads of it: TEXCOORD1.w,
+// TEXCOORD3.xyz, TEXCOORD12 and TEXCOORD18.xy. A GeForce keeps every stored component of all 128 vertices as long as
+// the group lives, and a shader module of it has 48 KB for that: with all 52 a single group ran there at a time, with
+// these 43 two do. (A pipeline whose pixel program reads one of them after all is made of the translations:
+// `pipeline::host`'s `outputs_read`.)
+#define STORE_VERTEX(i, v) \
+    verts[i].pos     = v.pos;      \
+    verts[i].tc0     = v.tc0;      \
+    verts[i].tc1.xyz = v.tc1.xyz;  \
+    verts[i].tc2     = v.tc2;      \
+    verts[i].tc3.w   = v.tc3.w;    \
+    verts[i].tc4     = v.tc4;      \
+    verts[i].tc7     = v.tc7;      \
+    verts[i].tc5     = v.tc5;      \
+    verts[i].tc8     = v.tc8;      \
+    verts[i].tc6     = v.tc6;      \
+    verts[i].tc14    = v.tc14;     \
+    verts[i].tc11    = v.tc11;     \
+    verts[i].tc15    = v.tc15;     \
+    verts[i].tan0    = v.tan0;     \
+    verts[i].tc16    = v.tc16;     \
+    verts[i].tc18.zw = v.tc18.zw;  \
+    verts[i].tan1    = v.tan1;     \
+    verts[i].col1    = v.col1
+
 [OutputTopology("triangle")]
 [numthreads(128, 1, 1)]
 void main(
@@ -238,9 +260,9 @@ void main(
     out vertices VertexOut verts[128],
     out indices uint3 tris[128])
 {
-    const uint tab0         = ud[2].x;
-    const uint tab1         = ud[2].y;
-    const uint meshletParam = ud[3].y;
+    const uint tab0         = user_row(2u).x;
+    const uint tab1         = user_row(2u).y;
+    const uint meshletParam = user_row(3u).y;
     const uint gid          = groupId.x;
 
     uint meshletBase;
@@ -340,7 +362,7 @@ void main(
     {
         VertexOut deadV = (VertexOut)0;
         deadV.pos = float4(0.0f, 0.0f, -1.0f, 1.0f);
-        verts[tid] = deadV;
+        STORE_VERTEX(tid, deadV);
         return;
     }
 
@@ -666,5 +688,5 @@ void main(
 #endif
     v.tan1 = bAniso;
     v.col1 = 1.0f - maskB_z;
-    verts[tid] = v;
+    STORE_VERTEX(tid, v);
 }

@@ -3,9 +3,9 @@
 //   - 64ea0f3428db6a24.pixel.hlsl (FOLIAGE_JITTER_TABLE_B_OFF = 192u, FOLIAGE_CAM_CBV_TABLE_B_OFF = 320u)
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (16 dwords):
-//     ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B), ud[2].z = slot 2 table (C),
-//     ud[3].z = slot 4 Constants dword 1 (matByteOff).
+// - b0, space0: UserData (20 dwords, user_data.hlsli):
+//     row 2: x = slot 0 table (A), y = slot 1 table (B), z = slot 2 table (C),
+//     row 3: z = slot 4 Constants dword 1 (matByteOff).
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - No static samplers (uses SamplerDescriptorHeap[82, 75, 67]).
@@ -24,10 +24,7 @@
 // - Skips ~48% of the 27 voxel taps (`d2 >= 2.25f` when `falloffExp > 0`, where weight == 0 exactly).
 // - Eliminates all 67 v_mul_legacy_f32 5-inst sequences and 3 bogus WaveReadLaneFirst calls.
 
-cbuffer UserData : register(b0, space0)
-{
-    uint4 ud[4];
-};
+#include "user_data.hlsli"
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
@@ -43,15 +40,7 @@ uint table_word(uint table_base, uint byte_off)
     return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
 }
 
-ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
-{
-    uint w = table_word(table_base, byte_off);
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
-    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
-    return buf;
-}
+#include "constant_rows.hlsli"
 
 ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
@@ -111,10 +100,10 @@ struct PSOutput
 
 PSOutput main(PSInput inp)
 {
-    const uint tabA       = ud[2].x;
-    const uint tabB       = ud[2].y;
-    const uint tabC       = ud[2].z;
-    const uint matByteOff = ud[3].z;
+    const uint tabA       = user_row(2u).x;
+    const uint tabB       = user_row(2u).y;
+    const uint tabC       = user_row(2u).z;
+    const uint matByteOff = user_row(3u).z;
 
     const float2 uv = inp.tc0.xy;
     const float faceSign = (inp.isFrontFace != 0u) ? 1.0f : -1.0f;
@@ -134,15 +123,15 @@ PSOutput main(PSInput inp)
 
     // Open material CBV (table C + 0x000) and check Kill #1 (grazing-angle / alpha cutoff).
     uint cbCBase;
-    ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    float2 grazingParams = asfloat(cbC.Load2(min(cbCBase + 160u, RAW_MAX_OFFSET))); // 0xa0: (exp, maxCutoff)
+    ConstantBuffer<Rows> cbC = open_rows(tabC, 0u, cbCBase);
+    float2 grazingParams = ROW2(cbC, cbCBase, 160u); // 0xa0: (exp, maxCutoff)
     const float grazingExp = grazingParams.x;
     const float maxCutoff  = grazingParams.y;
 
     [branch]
     if (grazingExp != 0.0f)
     {
-        float baseCutoff = asfloat(cbC.Load(min(cbCBase + 156u, RAW_MAX_OFFSET))); // 0x9c
+        float baseCutoff = ROW1(cbC, cbCBase, 156u); // 0x9c
         float3 dpdx = ddx_coarse(inp.tc11);
         float3 dpdy = ddy_coarse(inp.tc11);
         float3 faceN = safe_normalize(cross(dpdx, dpdy));
@@ -156,7 +145,7 @@ PSOutput main(PSInput inp)
     }
     else
     {
-        float baseCutoff = asfloat(cbC.Load(min(cbCBase + 156u, RAW_MAX_OFFSET))); // 0x9c
+        float baseCutoff = ROW1(cbC, cbCBase, 156u); // 0x9c
         [branch]
         if (baseCutoff != 0.0f)
         {
@@ -192,8 +181,8 @@ PSOutput main(PSInput inp)
     if ((voxGlobalFlags & 1u) == 1u && (objFlags & 16u) == 0u && !IsHelperLane())
     {
         uint camBase;
-        ByteAddressBuffer camCb = open_cbv(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
-        float3 camOrigin = asfloat(camCb.Load3(min(camBase + 192u, RAW_MAX_OFFSET)));
+        ConstantBuffer<Rows> camCb = open_rows(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
+        float3 camOrigin = ROW3(camCb, camBase, 192u);
         float3 relPos = inp.tc4 - camOrigin;
 
         uint volCount = min(objVoxBuf.Load(raw_off(objVoxBase, objOff)), 128u);
@@ -380,8 +369,8 @@ PSOutput main(PSInput inp)
     float4 specSample = specTex.Sample(sampSpec, uv);
 
     // Material constants from cbC.
-    float2 c20 = asfloat(cbC.Load2(min(cbCBase + 32u, RAW_MAX_OFFSET)));  // 0x20: tintStrength, lumaScale
-    float3 c84 = asfloat(cbC.Load3(min(cbCBase + 132u, RAW_MAX_OFFSET))); // 0x84: normalScale, grazingRoughScale, alphaScale
+    float2 c20 = ROW2(cbC, cbCBase, 32u);  // 0x20: tintStrength, lumaScale
+    float3 c84 = ROW3(cbC, cbCBase, 132u); // 0x84: normalScale, grazingRoughScale, alphaScale
 
     // Tangent-space normal -> world-space normal.
     float2 nTS_xy = mad(normRG, 2.0f, -1.0f);
@@ -434,7 +423,7 @@ PSOutput main(PSInput inp)
     [branch]
     if ((objFlags & 2u) == 0u)
     {
-        uint fadeEnable = cbC.Load(min(cbCBase + 152u, RAW_MAX_OFFSET)); // 0x98
+        uint fadeEnable = asuint(ROW1(cbC, cbCBase, 152u)); // 0x98
         [branch]
         if (fadeEnable != 0u)
         {

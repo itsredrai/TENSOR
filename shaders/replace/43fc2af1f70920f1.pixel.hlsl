@@ -2,7 +2,7 @@
 // Paired with mesh shader a6a6702e5c2a8ba9 (MS_VS_TransformTerrainNormalTint).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (16 dwords): ud[2].x = tabA, ud[2].y = tabB, ud[2].z = tabC, ud[3].z = matOff
+// - b0, space0: UserData (20 dwords, user_data.hlsli): row 2: x = tabA, y = tabB, z = tabC; row 3: z = matOff
 // - t252, space1: descriptor table slot lists
 // - t253, space1: per-slot raw buffer view byte shifts
 // - SamplerDescriptorHeap[67] and SamplerDescriptorHeap[82]
@@ -19,10 +19,7 @@
 // - Vectorizes 3 scalar material texture-slot loads into a single Load3 and eliminates duplicate cbC+176 load.
 // - Drops unused SV_Barycentrics system value.
 
-cbuffer UserData : register(b0, space0)
-{
-    uint4 ud[4];
-};
+#include "user_data.hlsli"
 
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
@@ -38,15 +35,7 @@ uint table_word(uint table_base, uint byte_off)
     return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
 }
 
-ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
-{
-    uint w = table_word(table_base, byte_off);
-    bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
-    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
-    return buf;
-}
+#include "constant_rows.hlsli"
 
 ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
@@ -87,10 +76,10 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    const uint tabA   = user_row(2u).x;
+    const uint tabB   = user_row(2u).y;
+    const uint tabC   = user_row(2u).z;
+    const uint matOff = user_row(3u).z;
 
     // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
     uint frameBase;
@@ -109,8 +98,8 @@ PSOutput main(PSInput input)
 
     // 2. Material CBV (tabC + 0) + depth fade dither #2.
     uint cbCBase;
-    ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    uint depthFadeEnabled = cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET));
+    ConstantBuffer<Rows> cbC = open_rows(tabC, 0u, cbCBase);
+    uint depthFadeEnabled = asuint(ROW1(cbC, cbCBase, 200u));
 
     // Sample LOD before potential depth-fade discard so derivatives remain valid across quads.
     uint matBase;
@@ -142,9 +131,9 @@ PSOutput main(PSInput input)
     float3 specSample = specTex.Sample(samp67, input.tc5).xyz;
 
     // 4. Load remaining uniform parameters (instance, material CBV, screen size, camera offset).
-    float  normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
-    float4 cbC176            = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
-    float  grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
+    float  normalScale       = ROW1(cbC, cbCBase, 44u);
+    float4 cbC176            = ROW4(cbC, cbCBase, 176u);
+    float  grazingRoughBoost = ROW1(cbC, cbCBase, 256u);
 
     uint alphaBase;
     ByteAddressBuffer alphaBuf = open_raw(tabA, 1600u, alphaBase);
@@ -184,7 +173,8 @@ PSOutput main(PSInput input)
     float3 Nfaced = input.isFrontFace ? N : -N;
 
     float2 nxy = normSample * 2.0f - 1.0f;
-    float  nzMap = sqrt(max(1e-4f, 1.0f - nxy.y * nxy.y - nxy.x * nxy.x));
+    // TENSOR: the title's quick square root (0x3f8, by the float's bits), up to 3.5 % off the exact one.
+    float  nzMap = asfloat((asuint(max(1e-4f, 1.0f - nxy.y * nxy.y - nxy.x * nxy.x)) >> 1u) + 0x1fbd1df5u);
     float3 mappedN = (normalScale * nxy.x) * T + (normalScale * nxy.y) * B + nzMap * Nfaced;
 
     uint instBase;
@@ -198,8 +188,8 @@ PSOutput main(PSInput input)
 
     // 8. Grazing-angle roughness boost + Toksvig normal-variance specular AA.
     uint cbB288Base;
-    ByteAddressBuffer cbB288 = open_cbv(tabB, 288u, cbB288Base);
-    float3 camOffset = asfloat(cbB288.Load3(min(cbB288Base + 192u, RAW_MAX_OFFSET)));
+    ConstantBuffer<Rows> cbB288 = open_rows(tabB, 288u, cbB288Base);
+    float3 camOffset = ROW3(cbB288, cbB288Base, 192u);
     float3 viewDir = normalize(input.tc6 + camOffset);
 
     float rough0 = saturate(input.tc2.w + specSample.y);
