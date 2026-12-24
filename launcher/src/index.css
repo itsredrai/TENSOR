@@ -1,0 +1,193 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/onest';
+@import '@fontsource-variable/unbounded';
+@import '@fontsource-variable/geist-mono';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* One look: white over the sunset at home, over black everywhere else. `background` is what lies on white, and under a list that opens. */
+:root {
+  --background: #1c181e;
+  --foreground: #ffffff;
+  --raised: rgb(0 0 0 / 0.24);
+  --hover: rgb(255 255 255 / 0.14);
+  --muted: rgb(255 255 255 / 0.8);
+  --faint: rgb(255 255 255 / 0.7);
+  --border: rgb(255 255 255 / 0.17);
+  --strong: rgb(255 255 255 / 0.36);
+  color-scheme: dark;
+}
+
+/* On black a darker ground does not show, so what a control lies on is lighter instead. */
+.on-black {
+  --raised: rgb(255 255 255 / 0.1);
+  --muted: rgb(255 255 255 / 0.66);
+  --faint: rgb(255 255 255 / 0.55);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-raised: var(--raised);
+  --color-hover: var(--hover);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-border: var(--border);
+  --color-strong: var(--strong);
+  --font-sans: 'Onest Variable', 'Segoe UI', sans-serif;
+  --font-display: 'Unbounded Variable', 'Onest Variable', sans-serif;
+  --font-mono: 'Geist Mono Variable', Consolas, monospace;
+  --animate-in: in 0.14s ease-out;
+}
+
+@keyframes in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+/* Trophies: light from above, a bright rim, the picture dark as if engraved. */
+.metal {
+  color: rgb(0 0 0 / 0.78);
+  background-image: linear-gradient(160deg, var(--light), var(--metal) 52%, var(--shade));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.55),
+    inset 0 -1px 0 rgb(0 0 0 / 0.25);
+}
+.metal-bronze {
+  --light: #e3a878;
+  --metal: #b8733f;
+  --shade: #8a4f27;
+}
+.metal-silver {
+  --light: #f2f3f5;
+  --metal: #b7bbc1;
+  --shade: #868b93;
+}
+.metal-gold {
+  --light: #fbe39a;
+  --metal: #dcae3c;
+  --shade: #a87a1a;
+}
+.metal-platinum {
+  --light: #ffffff;
+  --metal: #c5d9ea;
+  --shade: #8fb0cc;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  button,
+  [role='option'],
+  [role='switch'] {
+    cursor: default;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--foreground);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: var(--foreground);
+    color: var(--background);
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--border);
+    background-clip: content-box;
+    border: 3px solid transparent;
+    border-radius: 99px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--strong);
+  }
+
+  input[type='number']::-webkit-inner-spin-button {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* The sunset under everything, and the glass over it. The glass does not blur what is behind it anew with every
+   frame: it shows the same picture blurred beforehand, held to the window as the picture is. It costs the card
+   nothing while the game runs. */
+.sunset,
+.glass,
+.glass-dock {
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+  /* A little left of the middle. */
+  background-position: calc(50% - 2vw) 100%;
+  background-size: max(104vw, 199.1vh) auto;
+}
+.sunset {
+  background-color: #6d2a78;
+  background-image: url('./assets/sunset.jpg');
+}
+.glass {
+  background-image: linear-gradient(rgb(255 255 255 / 0.1), rgb(255 255 255 / 0.1)), linear-gradient(rgb(20 16 22 / 0.3), rgb(20 16 22 / 0.3)), url('./assets/sunset-glass.jpg');
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.32),
+    inset 0 0 0 1px rgb(255 255 255 / 0.12),
+    0 22px 60px rgb(20 0 20 / 0.28);
+}
+.glass-dock {
+  background-image: linear-gradient(rgb(255 255 255 / 0.14), rgb(255 255 255 / 0.14)), linear-gradient(rgb(20 16 22 / 0.22), rgb(20 16 22 / 0.22)), url('./assets/sunset-glass.jpg');
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.36),
+    inset 0 0 0 1px rgb(255 255 255 / 0.14),
+    0 16px 44px rgb(40 0 20 / 0.26);
+}
+/* The small window over the game: no box, a shade out of the screen's corner. */
+html:has(.notice),
+html:has(.notice) body {
+  background: transparent;
+}
+.notice {
+  background: radial-gradient(ellipse at 100% 100%, rgb(0 0 0 / 0.9), transparent 70%);
+}
+/* What opens over the glass for a moment. */
+.glass-pop {
+  background: rgb(26 22 28 / 0.78);
+  backdrop-filter: blur(28px) saturate(1.5);
+}
