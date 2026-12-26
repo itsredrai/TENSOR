@@ -1159,9 +1159,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
         return false;
     }
-    let (Some(from), Some(to), Some(host)) =
-        (crate::shadow::find(src, len), crate::shadow::find(dst, len), crate::host::host())
-    else {
+    let (Some(from), Some(to)) = (crate::shadow::find(src, len), crate::shadow::find(dst, len)) else {
         // Only a buffer object's source: done in title memory, which holds
         // its bytes.
         if !owned_side {
@@ -1197,7 +1195,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         if std::sync::Arc::ptr_eq(&from, &to) {
             // One buffer: through one of the list's own.
             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
+            let Some(through) = list.through(len) else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
@@ -1209,7 +1207,6 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             )]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
-            list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
@@ -1374,7 +1371,7 @@ extern "system" fn copy_texture_region(
         };
         // Memory the GPU owns: from its host copy, on the card.
         let (buffer, offset) = if crate::regions::owned(data as usize, bytes as usize) {
-            let Some(placed) = owned_footprint_source(list, host, data as u64, bytes) else {
+            let Some(placed) = owned_footprint_source(list, data as u64, bytes) else {
                 return;
             };
             placed
@@ -1457,7 +1454,6 @@ extern "system" fn copy_texture_region(
 /// there is no host copy.
 fn owned_footprint_source(
     list: &crate::host::HostList,
-    host: &crate::host::Host,
     data: u64,
     bytes: u64,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
@@ -1476,7 +1472,7 @@ fn owned_footprint_source(
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
-    let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
+    let Some(through) = list.through(bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
@@ -1490,7 +1486,6 @@ fn owned_footprint_source(
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         )]);
     }
-    list.keep(&through);
     Some((through, 0))
 }
 
@@ -2379,18 +2374,25 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
-            s.draw(list, vertices, instances, first, first_instance)
+            s.draw(list, vertices, instances, first, first_instance);
+            s.note_shadows(false, None);
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state(this, |list, s| {
+            s.dispatch(list, x, y, z, false);
+            s.note_shadows(true, None);
+        });
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state(this, |list, s| {
+            s.dispatch(list, x, y, z, threads);
+            s.note_shadows(true, None);
+        });
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2401,7 +2403,10 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            s.dispatch_mesh(list, x);
+            s.note_shadows(false, None);
+        });
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2420,7 +2425,10 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            s.dispatch_mesh(list, x);
+            s.note_shadows(false, None);
+        });
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2433,7 +2441,8 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
-            s.draw_indexed(list, indices, instances, first, base, first_instance)
+            s.draw_indexed(list, indices, instances, first, base, first_instance);
+            s.note_shadows(false, None);
         });
     }
 }
@@ -2451,7 +2460,7 @@ fn count_draw() {
 /// signature, the title passes none), run as a plain dispatch. They run
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
-/// once per signature).
+/// once for each program that asks: [`tally`]).
 extern "system" fn execute_indirect(
     this: This,
     signature: This,
@@ -2464,11 +2473,13 @@ extern "system" fn execute_indirect(
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        tally::indirect(Indirect::Lost("no signature"), std::ptr::null(), (None, 0, max));
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let mut end = Indirect::Lost("no host list");
+    let mut pipeline: This = std::ptr::null();
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2476,12 +2487,20 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            pipeline = s.bound_pipeline();
+            end = s.execute_indirect(list, (kind, stride, max), address, counter);
+            let ran = end == Indirect::Ran;
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
+            // (One left out on purpose is not missed.)
+            if end != Indirect::LeftOut {
+                s.note_shadows(kind == DISPATCH, Some(ran));
+            }
         });
     } else {
+        end = Indirect::Lost("a signature of several arguments, or arguments or a count in no title buffer");
+        with_state(this, |_, s| pipeline = s.bound_pipeline());
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2489,40 +2508,19 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
-        return;
-    }
-    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    thread_local! {
-        static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
-    }
-    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
-    let key = signature as usize;
-    let first = RECENT.with(|recent| {
-        let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
-        let slot = &recent[index];
-        if slot.replace(Some(key)) == Some(key) {
-            return false;
-        }
-        SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
-    });
-    if first {
-        tracing::warn!(
-            stride,
-            ?args,
-            max,
-            address = ?address.map(|a| format!("{a:#x}")),
-            counted = !count.is_null(),
-            "indirect execution: dropped (said once per signature)"
-        );
-    }
+    tally::indirect(end, pipeline, (args.first().map(|arg| arg[0]), stride, max));
 }
 
-/// Indirect executions dropped since the last call.
-pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
+/// What became of indirect executions, and the shadows' draws and dispatches, counted.
+pub(crate) mod tally;
+use tally::Indirect;
+pub use tally::shadow_settings;
+
+/// Whether the title's rays are walked in software (`LARP_SOFT_RT`): the card traces none.
+pub fn soft_rt() -> bool {
+    larp_shader::soft_rt()
 }
-static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn count_dispatch() {
     crate::draw::count_call(true);
 }

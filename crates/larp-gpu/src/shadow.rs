@@ -91,7 +91,7 @@ pub(crate) struct Shadow {
     verified: Mutex<Vec<u64>>,
     /// Clean spans `(from, to) -> (guarded, asked_at, region_epoch)` for O(1)
     /// skip checks without scanning `copied`.
-    clean_spans: Mutex<std::collections::HashMap<(usize, usize), (bool, u64, u64)>>,
+    clean_spans: Mutex<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
     /// Whether the memory is write-watched: unknown, yes, no, or guarded view.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -123,6 +123,8 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
+    /// TENSOR: of one of [`CARD_LEAST`] and more the frame a list last
+    /// named it in ([`Shadow::named`]).
     seen: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
@@ -179,7 +181,7 @@ pub(crate) struct Shadow {
 /// (`crate::poolheap::fed_row`).
 enum Under {
     Heap(ID3D12Heap),
-    Row(crate::poolheap::Tiled),
+    Row,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -681,11 +683,16 @@ pub(crate) fn relay_fetched(number: u64) {
 ///
 /// `closed` holds the ranges declared only by [`Shadow::closing`]: closed
 /// to refreshes and with no snapshot (nothing of them is put back).
+///
+/// The sets, and the maps of [`Flights`] and the clean spans, hash as the
+/// per-list maps do (`crate::host::FastSet`; vodka #4270, Finesse9x, by
+/// AURA 1.1.6): each declaration asks them two to four times. Nothing goes
+/// by a set's own order: what is walked is `list`.
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
-    set: std::collections::HashSet<(usize, usize)>,
-    closed: std::collections::HashSet<(usize, usize)>,
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -725,7 +732,7 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -1960,6 +1967,14 @@ impl Drop for Shadow {
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             OWNED_LIVE[1].fetch_sub(crate::ownedslab::room(self.len), Ordering::Relaxed);
+            // TENSOR: (Not the alias pool's: its heaps are the pool's.)
+            let size = crate::ownedslab::room(self.len).next_multiple_of(1 << 16);
+            if !window
+                && crate::regions::pool_range_of(self.start as usize).is_none()
+                && crate::poolheap::in_pieces(&self.buffer, size)
+            {
+                crate::recycle::buffer_over(&self.buffer, size);
+            }
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
@@ -2190,8 +2205,28 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
+        self.named();
         if self.window {
             crate::host::note_used(&self.used);
+        }
+    }
+
+    /// TENSOR: the copies [`large_copies`] counts; the others are
+    /// [`note_small`]'s.
+    #[inline]
+    fn large(&self) -> bool {
+        self.len.next_multiple_of(1 << 16) >= CARD_LEAST
+    }
+
+    /// TENSOR: a list names the copy in this frame.
+    #[inline]
+    fn named(&self) {
+        if self.large() {
+            let frame = crate::frame::current();
+            // (Read first, as [`note_small`] does.)
+            if self.seen.load(Ordering::Relaxed) != frame {
+                self.seen.store(frame, Ordering::Relaxed);
+            }
         }
     }
 
@@ -2233,6 +2268,7 @@ impl Shadow {
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
         self.place.asked(ask.who());
+        self.named();
         // The layer's card buffer: only held.
         if self.owned {
             self.owned_use(list, address, len, ask);
@@ -2316,6 +2352,7 @@ impl Shadow {
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
         self.place.asked(ask.who());
+        self.named();
         if self.owned {
             self.owned_use(list, address, len, ask);
             return;
@@ -2512,7 +2549,7 @@ impl Shadow {
             // TENSOR: over a row of small heaps on a small card: Windows brings back what it moved out of a full card
             // only in blocks of up to some 40 MB.
             None => match crate::poolheap::fed_row(host, room) {
-                Some((buffer, row)) => (buffer, Under::Row(row), 0),
+                Some(buffer) => (buffer, Under::Row, 0),
                 None => {
                     let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, room)?;
                     (buffer, Under::Heap(heap), 0)
@@ -2597,7 +2634,7 @@ impl Shadow {
         let buffer = match &lines.under {
             Under::Heap(heap) => host()?.uav_buffer_from(heap, from, bytes)?,
             // (A line is a tile.)
-            Under::Row(row) => crate::poolheap::buffer_over(host()?, row, k as u32, bytes)?,
+            Under::Row => crate::poolheap::fed::over(host()?, k as u32, bytes)?,
         };
         crate::host::name(&buffer, || {
             format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element")
@@ -2698,10 +2735,12 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
+        self.named();
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
         if self.fed {
+            crate::poolheap::fed::touched(address.saturating_sub(self.start), len);
             list.hold_copy(self);
             return;
         }
@@ -3031,7 +3070,7 @@ impl Shadow {
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-        let free: std::collections::HashSet<(usize, usize)> = free.into_iter().collect();
+        let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
         pending.retain(|r| !free.contains(r));
         if !pending.is_empty() || self.card.is_some() {
             return;
@@ -5287,9 +5326,52 @@ fn windows_in_heaps() -> (u64, u64) {
         .fold((0, 0), |(n, bytes), s| (n + 1, bytes + s.len))
 }
 
+/// TENSOR: a copy of [`CARD_LEAST`] bytes and more, as [`large_copies`] finds it.
+pub(crate) struct Large {
+    pub(crate) start: u64,
+    pub(crate) len: u64,
+    pub(crate) card: bool,
+    /// The frames since a list last named it.
+    pub(crate) unnamed: u64,
+}
+
+/// TENSOR: every such copy with memory of its own, once: not a buffer of the streamed geometry's pieces, the fed heap or a
+/// member of the alias pool. `read`: title memory the lists of the last frames read through views they took, in order, no
+/// two ranges touching: what lies there counts as named now.
+pub(crate) fn large_copies(read: &[(usize, usize)]) -> Vec<Large> {
+    let now = crate::frame::current();
+    let mut known = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut add = |s: &Arc<Shadow>| {
+        if !s.large() || s.pieces || s.fed || !known.insert(Arc::as_ptr(s) as usize) {
+            return;
+        }
+        // (One no list has named yet counts from now on.)
+        if s.seen.load(Ordering::Relaxed) == u64::MAX
+            || crate::pieceuse::touches(read, s.start as usize, (s.start + s.len) as usize)
+        {
+            s.named();
+        }
+        let unnamed = now.saturating_sub(s.seen.load(Ordering::Relaxed));
+        out.push(Large { start: s.start, len: s.len, card: s.owned || s.mapped || s.card.is_some(), unnamed });
+    };
+    for entry in buffers().values() {
+        if let Some(s) = &entry.shadow
+            && s.large()
+            && !(s.owned && crate::regions::pool_range_of(s.start as usize).is_some() && crate::poolheap::lies_in(&s.buffer))
+        {
+            add(s);
+        }
+    }
+    for s in LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        add(s);
+    }
+    out
+}
+
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
-    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
+    if !shadow.owned && !shadow.mapped && !shadow.large() {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
         let frame = crate::frame::current();
@@ -6054,6 +6136,82 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// The tables of the ranges shaders may be writing against lists searched from the start, which is what they stand for.
+#[cfg(test)]
+mod range_table_tests {
+    use super::*;
+
+    /// Ranges as lists declare them: few beside one another, each many times over.
+    fn ranges() -> impl Iterator<Item = (usize, usize)> {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        std::iter::repeat_with(move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let from = 0x1_4000_0000 + (seed % 97) as usize * PAGE;
+            (from, from + 256 * (1 + (seed >> 32) as usize % 3))
+        })
+    }
+
+    #[test]
+    fn pending_ranges_stay_in_the_order_declared_each_once() {
+        let mut pending = Pending::default();
+        let (mut list, mut closed): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+        for (n, range) in ranges().take(4000).enumerate() {
+            let there = list.contains(&range);
+            assert_eq!(pending.contains(&range), there);
+            pending.push(range);
+            if !there {
+                list.push(range);
+                if n % 5 == 0 {
+                    pending.closed.insert(range);
+                    closed.push(range);
+                }
+            }
+            if n % 50 == 49 {
+                let keep = |r: &(usize, usize)| r.0 / PAGE % 3 != n % 3;
+                pending.retain(keep);
+                list.retain(keep);
+                closed.retain(keep);
+            }
+            assert_eq!(pending[..], list[..]);
+            assert_eq!(pending.set.len(), list.len());
+        }
+        assert!(!list.is_empty());
+        for range in &list {
+            assert_eq!(pending.closed(range), closed.contains(range));
+        }
+    }
+
+    #[test]
+    fn a_range_is_free_with_the_last_submission_that_declared_it() {
+        let mut flights = Flights::default();
+        let mut ranges = ranges();
+        // The submissions in the air, the oldest first, each with its ranges (each once).
+        let mut air: std::collections::VecDeque<Vec<(usize, usize)>> = Default::default();
+        let mut held = 0;
+        for number in 1..=200 {
+            let mut declared: Vec<(usize, usize)> = Vec::new();
+            for range in ranges.by_ref().take(40) {
+                flights.declare(range, number);
+                if !declared.contains(&range) {
+                    declared.push(range);
+                }
+            }
+            air.push_back(declared);
+            if air.len() == 4
+                && let Some(done) = air.pop_front()
+            {
+                let free: Vec<(usize, usize)> =
+                    done.iter().copied().filter(|r| !air.iter().any(|flight| flight.contains(r))).collect();
+                held += done.len() - free.len();
+                assert_eq!(flights.done(&done), free);
+            }
+        }
+        assert!(held > 0);
+    }
 }
 
 /// Lock-free `card_dirty` fast path and its acquire/release protocol,

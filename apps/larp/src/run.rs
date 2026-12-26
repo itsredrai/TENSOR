@@ -5,18 +5,50 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 /// Writes the counters of a `-Cprofile-generate` build out while the title runs (as VODKA 0.8 does).
+///
+/// The file's name has `%m` in it (rustc's own does; one given by `LLVM_PROFILE_FILE` must have it
+/// too, or each write replaces the last), so a write first adds what the file holds to
+/// the counters in memory, and writes the sums. Each write therefore starts the counters anew: left
+/// as they were, every write doubled all that came before it, and after ten of them, five minutes,
+/// the start weighed 1000 times the last half minute of play. They start anew also when the world is
+/// first drawn: what the load ran since the last write is not kept.
 #[cfg(feature = "pgo-flush")]
 fn start_pgo_flusher() {
+    use std::time::{Duration, Instant};
     unsafe extern "C" {
         fn __llvm_profile_write_file() -> i32;
+        fn __llvm_profile_reset_counters();
     }
+    const EVERY: Duration = Duration::from_secs(30);
+    // Draws a frame from which on a frame shows the world: the menus have two to some hundred, the town 5,000.
+    const WORLD_DRAWS: u64 = 400;
     let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
+        let (mut written, mut world, mut was) = (Instant::now(), false, larp_hle::dlss::frames_and_draws());
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::thread::sleep(Duration::from_secs(1));
+            let now = larp_hle::dlss::frames_and_draws();
+            let [frames, draws] = [now[0].saturating_sub(was[0]), now[1].saturating_sub(was[1])];
+            was = now;
+            if !world && frames > 0 && draws / frames >= WORLD_DRAWS {
+                world = true;
+                // SAFETY: as below.
+                unsafe { __llvm_profile_reset_counters() };
+                written = Instant::now();
+                tracing::info!(draws_a_frame = draws / frames, "profile: the world is drawn, counted anew from here");
+            }
+            if written.elapsed() < EVERY {
+                continue;
+            }
+            written = Instant::now();
             // SAFETY: the profiler runtime is linked into every build with `-Cprofile-generate`,
             // the only one this feature is for; the call takes nothing and may come from any thread.
             let code = unsafe { __llvm_profile_write_file() };
-            tracing::info!(code, "profile written out");
+            // (A write that failed keeps what was counted for the next.)
+            if code == 0 {
+                // SAFETY: as above. (What other threads count between the two calls is lost.)
+                unsafe { __llvm_profile_reset_counters() };
+            }
+            tracing::info!(code, world, "profile written out");
         }
     });
 }
@@ -262,6 +294,7 @@ pub fn run(
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    larp_hle::dev::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
@@ -274,6 +307,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
+    crate::hair::install(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());

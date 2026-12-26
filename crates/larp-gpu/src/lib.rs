@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod stands;
 mod submitahead;
 mod marks;
 pub mod framewaits;
@@ -98,7 +99,9 @@ pub mod frame;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
+pub mod changeline;
 pub mod cadence;
+mod cuts;
 mod fillclose;
 mod formatviews;
 mod halves;
@@ -106,6 +109,7 @@ mod host;
 mod indirect;
 pub mod list;
 pub mod live;
+mod coarse;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
@@ -119,6 +123,7 @@ mod queues;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
+mod recycle;
 mod residency;
 /// TENSOR: on a full card, room for what every frame needs.
 mod room;
@@ -134,9 +139,12 @@ pub mod shader_replace;
 pub mod sharpen;
 pub mod light;
 mod uprecord;
+mod uploadtell;
 mod memory;
+pub mod memsum;
 mod shadow;
 mod safecopy;
+mod samebytes;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
@@ -147,16 +155,20 @@ pub mod signature;
 pub mod texevents;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
+mod pictures;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod texture;
 mod titleviews;
 mod twins;
+mod depthshown;
 mod unmade;
+mod waits;
 mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+mod vendor;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
@@ -167,10 +179,15 @@ mod writers;
 pub use host::{
     alt_enter, ask_display_mode, display_mode_status, on_background_thread, on_every_report,
     on_failure, on_frame_thread, set_frame_threads,
-    on_report, on_window_input, window_input,
+    on_report, on_window_input, title_streamed, title_waited, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+/// The draws the title has asked for so far, run on the host or not: by them the runtime tells a frame of the
+/// world from one of a menu (`larp_hle::settings`).
+pub fn draw_calls() -> u64 {
+    draw::calls()[0]
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.

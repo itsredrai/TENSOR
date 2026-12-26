@@ -2468,6 +2468,15 @@ pub(crate) fn each_texture(mut f: impl FnMut(&ID3D12Resource, bool)) {
     });
 }
 
+/// TENSOR: as [`each_texture`], for one who asks beside [`crate::heapuse`]: what was read by every pixel stays noted for that.
+pub(crate) fn each_read(mut f: impl FnMut(&ID3D12Resource)) {
+    each_kept(|kept| {
+        if let Some(texture) = kept.staged.resource.as_ref().filter(|_| kept.is_texture) {
+            f(texture);
+        }
+    });
+}
+
 /// TENSOR: `f` for the title's bytes each staged buffer view the lists of the last frames took is of: their
 /// address and how many. Under the same locks as [`each_texture`].
 pub(crate) fn each_buffer(mut f: impl FnMut(u64, u64)) {

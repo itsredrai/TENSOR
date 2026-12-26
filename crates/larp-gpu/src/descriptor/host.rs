@@ -113,6 +113,11 @@ pub(crate) enum By {
     Write,
     /// A draw that reads the slot through a table, or a pass for one.
     Draw,
+    /// TENSOR: the pass over the heap's buffer views (`crate::draw`): as a draw, but
+    /// a slot it makes is not among those the next pass has to look at
+    /// ([`HostHeap::buffer_changes`]), since it has just seen what the slot shows. With
+    /// them the pass after a heap's first looked at all 68,937 once more: 58 ms.
+    Pass,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
@@ -461,7 +466,7 @@ impl HostHeap {
                     // memory, as the lists' scratch memory.
                     let made = host
                         .card_mapped_buffer(crate::hostmem::Pool::Bind, bytes)
-                        .or_else(|| crate::nvvisible::buffer(host, crate::hostmem::Pool::Bind, bytes));
+                        .or_else(|| crate::nvvisible::table(host, crate::hostmem::Pool::Bind, bytes));
                     let (buffer, data) = match made {
                         Some(made) => made,
                         None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
@@ -1476,7 +1481,7 @@ impl HostHeap {
                 && crate::texevents::linger_over(start + step * u64::from(index))
                 && self.keeps(index)
             {
-                self.clear_stale(&mut made, index);
+                self.clear_stale(&mut made, index, true);
                 cleared += 1;
             }
         }
@@ -1486,16 +1491,27 @@ impl HostHeap {
     /// Invalidate the draw fast path before replacing the descriptor.
     /// make_null clears the shift and retires the old resource via keep.
     /// note_buffer also invalidates the stride and the cached buffer picks.
-    fn clear_stale(&self, made: &mut crate::renderopt::MadeSlot<'_>, index: u32) {
+    /// (`tell` as there.)
+    fn clear_stale(&self, made: &mut crate::renderopt::MadeSlot<'_>, index: u32, tell: bool) {
         made.set(0);
         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
         self.make_null(index);
-        self.note_buffer(index, None);
+        self.note_buffer(index, None, tell);
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    /// TENSOR: the host resource title slot `index` holds, as a number, and whether it holds one; `None` past the title's
+    /// slots (`crate::pictures`).
+    pub(crate) fn shown(&self, index: u32) -> Option<Option<usize>> {
+        use windows::core::Interface;
+        if index >= self.count {
+            return None;
+        }
+        self.kept.get(index as usize).map(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.as_raw() as usize))
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1590,8 +1606,9 @@ impl HostHeap {
 
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
-    /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    /// it is a buffer view at all. `tell`: the next [`HostHeap::buffer_changes`]
+    /// gives the slot (not to the pass that makes it itself, [`By::Pass`]).
+    fn note_buffer(&self, index: u32, view: Option<&View>, tell: bool) {
         if self.sampler {
             return;
         }
@@ -1631,7 +1648,7 @@ impl HostHeap {
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
         }
-        if was {
+        if was && tell {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1946,8 +1963,8 @@ impl HostHeap {
 
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
-    /// views are made only for draws ([`By::Draw`]), which also copy their
-    /// data: a host copy of a buffer is made on first use.
+    /// views are made only for draws ([`By::Draw`], [`By::Pass`]), which also
+    /// copy their data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
         self.make_from(index, handle, by, false)
     }
@@ -1969,7 +1986,8 @@ impl HostHeap {
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
-        let for_draw = by == By::Draw;
+        let for_draw = matches!(by, By::Draw | By::Pass);
+        let tell = by != By::Pass;
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]
@@ -2118,11 +2136,11 @@ impl HostHeap {
                         });
                     }
                 }
-                self.clear_stale(&mut made, index);
+                self.clear_stale(&mut made, index, tell);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, tell);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2179,7 +2197,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), tell);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -3789,13 +3807,13 @@ fn make_inner(
                     .read_unaligned()
             });
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            unsafe { crate::mip_bias::make(device, &desc, at) };
             Some((None, 0, None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::mip_bias::adjust_console(words);
             // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            unsafe { crate::mip_bias::make(device, &desc, at) };
             Some((None, 0, None))
         }
         View::Placed(unordered, resource, desc) => {

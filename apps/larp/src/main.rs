@@ -4,9 +4,11 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod allocstat;
 mod awake;
 mod census;
 mod copyback;
+mod hair;
 mod heap_events;
 mod heapprofile;
 mod hooks;
@@ -217,6 +219,7 @@ fn main() -> Result<()> {
     tune_allocator();
     larp_core::logging::init();
     heapprofile::start();
+    larp_gpu::memsum::allocator(allocstat::figures);
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "aura build");
     larp_tracy::thread_name("larp-main");

@@ -348,6 +348,7 @@ pub(crate) fn light(list: &HostList, lit: This, colour: This, rect: RECT) -> boo
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetGraphicsRootSignature(&pass.root);
         l.SetPipelineState(&pipeline);
+        crate::coarse::every_pixel(l);
         l.SetGraphicsRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
         l.SetGraphicsRootDescriptorTable(1, gpu);
         l.SetGraphicsRootUnorderedAccessView(2, cells.GetGPUVirtualAddress());

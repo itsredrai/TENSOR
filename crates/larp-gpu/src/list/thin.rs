@@ -338,6 +338,7 @@ impl Front {
             return;
         }
         self.worked = true;
+        crate::submitzones::recorded();
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         // (Each chunk names its phase and frame anew: another thread may translate it.)
@@ -880,6 +881,7 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// and lets the submitting thread steal & translate any queued recording in
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    let _at_work = crate::submitzones::at_work();
     let thin_t0 = std::time::Instant::now();
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
