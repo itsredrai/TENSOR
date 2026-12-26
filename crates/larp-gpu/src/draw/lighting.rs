@@ -25,6 +25,7 @@ use super::{Root, State};
 use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
 use crate::descriptor::View;
 use crate::host::HostList;
+use crate::list::tally::Shadows;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
@@ -73,6 +74,34 @@ fn water_test(layer: u32, enabled: bool, miss_only: bool, rays_found: bool) -> b
 }
 
 impl State {
+    /// The title's pipeline bound.
+    pub(crate) fn bound_pipeline(&self) -> This {
+        self.pipeline as This
+    }
+
+    /// TENSOR: after a draw or dispatch with the bound pipeline: counted if it is of the title's shadows
+    /// (`crate::list::tally`). `ran`: whether the host runs it; unknown, whether the pipeline is made.
+    pub(crate) fn note_shadows(&self, compute: bool, ran: Option<bool>) {
+        // (What throws shadows is drawn without colour targets: no other draw's programs are looked at.)
+        if !compute && !self.target_views.is_empty() {
+            return;
+        }
+        let Some(part) = crate::pipeline::shadow_part(self.pipeline as This) else { return };
+        let ran = ran.unwrap_or_else(|| {
+            crate::pipeline::peek_host_pipeline(self.pipeline as This).is_some()
+                && !(compute && crate::pipeline::rests(self.pipeline as This))
+        });
+        match part {
+            Shadows::Sun => crate::list::tally::sun(ran),
+            Shadows::Caster => {
+                if let Some(map) = self.depth_view.map(|view| view.resource).filter(|map| !map.is_null()) {
+                    // (Until the targets are set again on a new host list, `depth` says nothing.)
+                    crate::list::tally::caster(ran, self.depth != 0 || self.pending_replay, map);
+                }
+            }
+        }
+    }
+
     /// Which surfaces a dispatch of the reflections' miss program is of: its first root
     /// constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if
     /// unknown.
@@ -122,6 +151,25 @@ impl State {
                         && crate::ambient::on(Role::Miss)
                 },
             )
+    }
+
+    /// TENSOR: in place of a dispatch of `p`, if that is the reflections' miss program and what it writes would be
+    /// written over by the light around right after it (`crate::ambient::miss_filled_over`): only that. Whether it was.
+    /// (The program writes the rays' image and nothing else.)
+    pub(super) fn miss_filled(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        let Some(Role::Miss) = p.stages.first().and_then(|s| s.shader.lighting.ambient) else { return false };
+        if !crate::ambient::miss_filled_over()
+            || !matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            || !self.bind(list, p, true)
+        {
+            return false;
+        }
+        list.note_gpu_work();
+        if !self.ambient(list, p, Role::Miss) {
+            return false;
+        }
+        self.host_compute_lost();
+        true
     }
 
     /// After a dispatch of `p` of `role` (`crate::ambient`): the stand-in's passes, if they
@@ -306,7 +354,14 @@ impl State {
                 && of.Format.0 == R11G11B10_FLOAT
                 && crate::ambient::without_depth(
                     list,
-                    &Views { image, depth: image, size: [of.Width as u32, of.Height], slices: 1, depth_size: [of.Width as u32, of.Height] },
+                    &Views {
+                        image,
+                        depth: image,
+                        size: [of.Width as u32, of.Height],
+                        slices: 1,
+                        depth_size: [of.Width as u32, of.Height],
+                        sheens: [None; 3],
+                    },
                 )
         };
         // The light around in every texel of the rays' image, whatever depth the tables hold
@@ -355,10 +410,30 @@ impl State {
             }
             return false;
         }
+        // TENSOR: what the probes reflect on rough surfaces, in textures of the picture's size: packed as the light is, or
+        // colours (R11G11B10_FLOAT, R16G16B16A16_FLOAT).
+        let sheens = if role == Role::Resolve {
+            let found = crate::ambient::SHEENS.map(|places| places.into_iter().find_map(|at| entry(ResourceType::Uav, at)));
+            once!(formats = ?found.each_ref().map(|v| v.as_ref().map(|(d, _)| (d.Format.0, d.Width, d.Height))), "what the probes reflect on rough surfaces");
+            found.map(|v| {
+                let (desc, handle) = v?;
+                let whole = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && (desc.Width, desc.Height) == (of.Width, of.Height);
+                (whole && matches!(desc.Format.0, 42 | R11G11B10_FLOAT | 10)).then_some((handle, desc.Format.0 == 42))
+            })
+        } else {
+            [None; 3]
+        };
         let ran = crate::ambient::after(
             list,
             role,
-            &Views { image, depth, size: [of.Width as u32, of.Height], slices: u32::from(of.DepthOrArraySize), depth_size: [seen.Width as u32, seen.Height] },
+            &Views {
+                image,
+                depth,
+                size: [of.Width as u32, of.Height],
+                slices: u32::from(of.DepthOrArraySize),
+                depth_size: [seen.Width as u32, seen.Height],
+                sheens,
+            },
         );
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));

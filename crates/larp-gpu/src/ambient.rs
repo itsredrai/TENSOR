@@ -72,8 +72,14 @@
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
+//!
+//! TENSOR: surfaces too rough for rays of their own reflect what the screen probes hold. That is the sky in every
+//! direction the picture does not show, and each texel draws one probe by lot, so house fronts seen along a street
+//! glittered white. After the resolve it is held to a little over the light left there (`hold_sheen` in [`SOURCE`],
+//! `LARP_AMBIENT_SHEEN`).
 
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering as AtomicOrdering};
 
 use std::sync::{Mutex, OnceLock};
 
@@ -124,12 +130,15 @@ const ROLES: RoleTexts = RoleTexts {
 
 /// A program's parts in the stand-ins, found once when its container is first seen
 /// (`crate::pipeline` keeps them with the shader).
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub(crate) struct Parts {
     /// A compute program's role here.
     pub(crate) ambient: Option<Role>,
     /// A pixel program's part in a mirror's view (`crate::mirror`).
     pub(crate) mirror: Option<crate::mirror::Part>,
+    /// TENSOR: its part in the title's shadows, looked for at its first use
+    /// (`crate::pipeline::shadow_part`): most programs of a pipeline list are never drawn with.
+    pub(crate) shadows: OnceLock<Option<crate::list::tally::Shadows>>,
 }
 
 impl Parts {
@@ -137,6 +146,7 @@ impl Parts {
         Self {
             ambient: (stage == "compute").then(|| role(container)).flatten(),
             mirror: (stage == "pixel").then(|| crate::mirror::part(container)).flatten(),
+            shadows: OnceLock::new(),
         }
     }
 }
@@ -176,6 +186,10 @@ fn is_miss(container: &[u8], miss: Text) -> bool {
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
+/// TENSOR: where the resolve writes what the probes reflect on rough surfaces: the mean it goes on with, that of the first
+/// layer as the lighting takes it, and that of the second (skin, a coat of lacquer). The title has two views of each of the
+/// last two, one for colours and one for packed ones.
+pub(crate) const SHEENS: [[(u8, u32); 2]; 3] = [[(1, 192), (1, 192)], [(1, 200), (1, 152)], [(1, 168), (1, 160)]];
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where the alpha layer's spatial filter writes the light of transparent surfaces and
@@ -216,6 +230,12 @@ const DEFAULT_AIR: &str = "1";
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
     *SET.get_or_init(|| parse(&std::env::var("LARP_AMBIENT").unwrap_or_else(|_| DEFAULT_SHARE.to_owned())))
+}
+
+/// TENSOR: whether the title's diffuse light is held to the estimate for the whole run ([`held`]): no ray finds anything
+/// under `LARP_SOFT_RT`, and an estimate or a constant is set.
+pub(crate) fn holds() -> bool {
+    larp_shader::soft_rt() && set() != Set::Off
 }
 
 /// Whether the stand-in runs after the title's program of `role`: set, and
@@ -497,6 +517,26 @@ fn held(soft_rt: bool, capped: bool, rays: bool) -> bool {
 /// TENSOR: `capped` of [`held`]. `LARP_AMBIENT_CAP_TITLE=0`: up to four times the estimate without `LARP_SOFT_RT`.
 static CAP_TITLE: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_CAP_TITLE", true);
 
+/// TENSOR: whether a reflection that found nothing keeps more of the title's sky the more open the sky is over the
+/// camera ([`miss_sky`]), where the pass knows no depth ([`without_depth`]). A wet street then mirrors the sky and
+/// not the light of the walls alone. Off: how it looks in the game is not judged yet.
+static SKY_MISS: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_SKY_MISS", false);
+
+/// The share of the sky with [`SKY_MISS`] in a street (`LARP_AMBIENT_SKY_MISS_SHARE`; unset: 0.5).
+fn sky_miss_share() -> f32 {
+    static SHARE: OnceLock<f32> = OnceLock::new();
+    *SHARE.get_or_init(|| {
+        let asked = std::env::var("LARP_AMBIENT_SKY_MISS_SHARE").ok().and_then(|v| v.trim().parse::<f32>().ok());
+        asked.filter(|v| v.is_finite()).map_or(0.5, |v| v.clamp(0.0, 1.0))
+    })
+}
+
+/// The share of the title's sky left in a reflection that found nothing: `sky`, or outdoors up to `street` where that
+/// is more. In a room, and without a grid that says where the camera is, it stays `sky`.
+fn miss_sky(sky: f32, street: f32, outdoors: Option<f32>) -> f32 {
+    outdoors.map_or(sky, |out| sky.max(street * out))
+}
+
 /// The share of the outdoors' light that the shade of a street gets (`LARP_AMBIENT_SKY`; unset: 0.8).
 /// Under an open sky the light of the sky alone is about what sunlit ground sends back.
 fn sky() -> f32 {
@@ -538,13 +578,12 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), DescriptorTable(UAV(u3))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
-// The points' grid: 160 x 90, or 80 x 46 for a picture of 480 rows or fewer (`coarse`), a point for each
-// 8 x 8 texels of 640 x 368, as 1280 x 720 has. The gather notes its own beside the readiness, and what
-// reads the points asks there (`grid`).
+// The points' grid, 160 x 90 at most (`points_for`): the gather is told it (`asked_grid`) and notes it beside the
+// readiness, and what reads the points asks there (`grid`).
 static uint PX = 160;
 static uint PY = 90;
 cbuffer Set : register(b0) {
@@ -569,6 +608,9 @@ Texture2D<float> depth : register(t0);
 #define BLOCKS (CELLS / 16)
 #define BLOCK_AT (OUTDOORS + 1)
 #define SMALL_AT (BLOCK_AT + 3 * BLOCKS)
+// Then, with `LARP_AMBIENT_TELL`, two for the air and two for particles: the mean of what the title's probes give them,
+// and the least and the most of it.
+#define AIR_SKY (SMALL_AT + 3 * (CELLS / 4))
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -579,6 +621,8 @@ void grid() {
     float4 made = points[POINTS_READY];
     if (made.x > 0.0) { PX = uint(made.y); PY = uint(made.z); }
 }
+// Bits 8 to 15 across, 16 to 23 down.
+void asked_grid() { PX = (chroma_scrub >> 8) & 255; PY = (chroma_scrub >> 16) & 255; }
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // `LARP_AMBIENT_HOLD` (#305): the slow mean's share of a point's light (0:
 // the old 0.2), and the mean falls four times slower than it rises, so a lamp
@@ -639,6 +683,11 @@ void keep(uint3 at : SV_DispatchThreadID) {
 groupshared float3 sent_all[CELLS];
 groupshared uint far_all[32 * 3];
 groupshared float held_all[32];
+groupshared float4 sky_all[32];
+// The share of the sky's light that the outdoors' has at least, and how much slower what is darker is taken up where
+// no sky is seen (`LARP_AMBIENT_SKY_HELD`).
+#define SKY_LEAST 0.5
+#define STAYS (1.0 / 64.0)
 [RootSignature(RS)]
 [numthreads(32, 1, 1)]
 void mean(uint lane : SV_GroupIndex) {
@@ -647,19 +696,23 @@ void mean(uint lane : SV_GroupIndex) {
     // three times the rest at most in the mean that the bound in `raise` follows, or the bound would rise with it.
     // The outdoors' light has all of it: the sky around a low sun and the glints on the sea belong there.
     float held = 0, most_far = cells[OUTDOORS].a > 0.0 ? far_times(3.0) : 1e30;
+    float4 sky = 0;
     [fastopt] for (uint row = 0; row < CELLS / 32; row += 8) {
         [unroll] for (uint r = 0; r < 8; r++) {
             uint i = (row + r) * 32 + lane;
             float3 c = cells[i].rgb;
             sent_all[i] = c;
-            bool far = cells[CELLS + 1 + i].z > 40.0 && any(c > 0.0);
+            float away = cells[CELLS + 1 + i].z;
+            bool far = away > 40.0 && any(c > 0.0);
             held += far ? min(dot(c, LUMA), most_far) : 0.0;
+            sky += far && away >= 999.0 ? float4(c, 1.0) : 0.0;
             uint bit = far ? 1u << ((row + r) & 31) : 0;
             mine |= (row + r) >> 5 == uint3(0, 1, 2) ? bit.xxx : uint3(0, 0, 0);
         }
     }
     far_all[lane * 3] = mine.x; far_all[lane * 3 + 1] = mine.y; far_all[lane * 3 + 2] = mine.z;
     held_all[lane] = held;
+    sky_all[lane] = sky;
     GroupMemoryBarrierWithGroupSync();
     if (lane != 0) return;
     float3 sum = 0, distant = 0;
@@ -682,9 +735,26 @@ void mean(uint lane : SV_GroupIndex) {
     if (n >= CELLS / 50) {
         float4 before = cells[OUTDOORS];
         held = 0;
-        [unroll] for (uint other = 0; other < 32; other++) held += held_all[other];
+        sky = 0;
+        [unroll] for (uint other = 0; other < 32; other++) {
+            held += held_all[other];
+            sky += sky_all[other];
+        }
         float4 seen_now = float4(distant / n, max(held / n, 1e-6));
-        cells[OUTDOORS] = before.a > 0.0 ? lerp(before, seen_now, follow) : seen_now;
+        float soon = follow;
+        [branch] if (chroma_scrub & 16) {
+            // Houses in the shade at the end of a street do not say how bright the sky over it is: they get no light
+            // but this one, so it went out with them within two seconds, by day, until some sky came into the picture.
+            // However little of the sky is seen, it counts for half of itself at least; where there is none, what is
+            // darker than what was seen last is taken up 64 times slower, so the evening comes there too. Not so in a
+            // new shot (bit 5).
+            float3 above = sky.rgb / max(sky.a, 1.0) * SKY_LEAST;
+            float bright = dot(above, LUMA);
+            bool some = sky.a >= CELLS / 100;
+            if (some && bright > dot(seen_now.rgb, LUMA)) seen_now = float4(above, max(seen_now.a, bright));
+            if (!some && !(chroma_scrub & 32) && dot(seen_now.rgb, LUMA) < dot(before.rgb, LUMA)) soon *= STAYS;
+        }
+        cells[OUTDOORS] = before.a > 0.0 ? lerp(before, seen_now, soon) : seen_now;
     }
 }
 #endif
@@ -758,7 +828,8 @@ void place_tree(uint3 at : SV_DispatchThreadID, uint3 group : SV_GroupID, uint l
 void gather(uint3 at : SV_DispatchThreadID) {
     // The CPU can record a keep ahead of a gather that executes first.
     if (cells[CELLS].a == 0.0) return;
-    if (chroma_scrub & 2) { PX = 80; PY = 46; }
+    asked_grid();
+    if (at.x >= PX || at.y >= PY) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -794,7 +865,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
 // else its four small blocks, else the cells. Its weights count from their middle and its light from the
 // light's own: with both from one middle a few bright lamps at night came out up to 16 % off. The light
 // differs from the gather's over all cells by at most 0.7 % in such a scene and by 0.2 % at the settings a
-// run has by day, and it takes 0.35 ms and not 0.8.
+// run has by day, and it takes 0.35 ms and not 0.8. With bit 3 (`FEWER`) a fifth of the distance will do: 0.6 %
+// more at worst, a tenth of the time less.
 #ifdef GATHER_TREE
 #define ADD(W, WL, D, DD) { float q = rcp(DD + r2); float3 dir = D * (q * rsqrt(DD + 0.25 * r2)); whole += W * q; toward += W * dir; light += WL * q; red += WL.r * dir; green += WL.g * dir; blue += WL.b * dir; }
 // The weights from their middle, the light from its own.
@@ -804,19 +876,21 @@ void gather(uint3 at : SV_DispatchThreadID) {
 void gather_tree(uint3 at : SV_DispatchThreadID) {
     // The CPU can record a keep ahead of a gather that executes first.
     if (cells[CELLS].a == 0.0) return;
-    if (chroma_scrub & 2) { PX = 80; PY = 46; }
+    asked_grid();
+    if (at.x >= PX || at.y >= PY) return;
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    const float near_enough = chroma_scrub & 8 ? 0.04 : 0.02;
     // `[fastopt]`: the same code from fxc, in 0.2 s and not 2.2 at every start (as in `mean`).
     [fastopt] for (uint b = 0; b < BLOCKS; b++) {
         float4 c = cells[BLOCK_AT + 3 * b], l = cells[BLOCK_AT + 3 * b + 1];
         float3 e = cells[BLOCK_AT + 3 * b + 2].xyz - p;
         float3 d = c.xyz - p;
         float dd = dot(d, d);
-        [branch] if (l.a <= 0.02 * (dd + r2)) {
+        [branch] if (l.a <= near_enough * (dd + r2)) {
             FAR(c.w, l.rgb, d, dd, e)
         } else {
             for (uint m = 0; m < 4; m++) {
@@ -824,7 +898,7 @@ void gather_tree(uint3 at : SV_DispatchThreadID) {
                 e = cells[SMALL_AT + 3 * (b * 4 + m) + 2].xyz - p;
                 d = c.xyz - p;
                 dd = dot(d, d);
-                [branch] if (l.a <= 0.02 * (dd + r2)) {
+                [branch] if (l.a <= near_enough * (dd + r2)) {
                     FAR(c.w, l.rgb, d, dd, e)
                 } else {
                     uint first = ((b / (CX / 4)) * 4 + (m & 2)) * CX + (b % (CX / 4)) * 4 + (m & 1) * 2;
@@ -886,6 +960,36 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
+}
+#endif
+
+#ifdef AIRSKY
+RWTexture3D<float3> scattered : register(u0);
+groupshared float4 taken[64];
+// What the title's probes give the air (0) and particles (1) before `clear_air` holds it back (`LARP_AMBIENT_TELL`).
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void air_sky(uint3 at : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    uint w, h, d;
+    scattered.GetDimensions(w, h, d);
+    float4 mine = 0;
+    for (uint k = 0; k < 4; k++) {
+        float3 c = scattered[uint3((float3(at.xy, k) + 0.5) / float3(8, 8, 4) * float3(w, h, d))];
+        if (!any(isnan(c)) && !any(isinf(c))) mine += float4(max(c, 0.0), 1.0);
+    }
+    taken[lane] = mine;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0) return;
+    float4 all = 0;
+    float least = 1e30, top = 0;
+    for (uint i = 0; i < 64; i++) {
+        all += taken[i];
+        float l = dot(taken[i].rgb, LUMA) / max(taken[i].a, 1.0);
+        least = min(least, l);
+        top = max(top, l);
+    }
+    cells[AIR_SKY + 2 * AIRSKY] = float4(all.rgb / max(all.a, 1.0), 1.0);
+    cells[AIR_SKY + 2 * AIRSKY + 1] = float4(least, top, 0.0, 1.0);
 }
 #endif
 
@@ -951,8 +1055,10 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 RWTexture2D<float3> reflected : register(u0);
 // The same image where the scene's depth was not among the program's tables
 // (no point, no normal, so no reflected direction): each texel takes the
-// light the points around the surface seen there hold, whatever its
-// direction, and the room's slow mean before any point was gathered.
+// light the four points around the surface seen there hold, mixed by how
+// near they are (of the nearest alone smooth paint showed squares as large
+// as the points lie apart), whatever its direction, and the room's slow
+// mean before any point was gathered.
 // `level` and `constant` as above.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -961,13 +1067,25 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float4 room = cells[CELLS];
-    if (room.a == 0.0) return;
+    // (Nothing of the title's is kept: nor is it here, where its program may have been left out.)
+    if (room.a == 0.0) {
+        if (constant == 0.0) reflected[at.xy] = 0.0;
+        return;
+    }
     float3 found = room.rgb;
     grid();
     if (points[POINTS_READY].x > 0.0) {
-        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-        uint at0 = (q.y * PX + q.x) * 3;
-        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        float2 to = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+        int2 first = int2(floor(to));
+        float2 past = to - float2(first);
+        float3 seen_there = 0;
+        [unroll] for (uint k = 0; k < 4; k++) {
+            int2 o = int2(k & 1, k >> 1);
+            uint2 q = uint2(clamp(first + o, int2(0, 0), int2(PX - 1, PY - 1)));
+            float2 share = o ? past : 1.0 - past;
+            uint at0 = (q.y * PX + q.x) * 3;
+            seen_there += share.x * share.y * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        }
         found = lerp(seen_there, found, 0.2);
     }
     found *= level;
@@ -980,8 +1098,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
-RWTexture2D<uint> light : register(u0);
+#if defined(RAISE) || defined(SHEEN)
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -994,11 +1111,73 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#ifdef SHEEN
+// What the title's probes reflect on surfaces too rough for rays of their own (1: packed as the light is). No ray of
+// theirs finds anything, so they hold the sky in every direction that the picture does not show, and each texel draws
+// one of them by lot: of a house front seen along the street one texel in five was white with a sky that the houses
+// across hide, others in every frame. No more of it than so many times the light `raise` has left there, and the
+// farther away the more: a tower of glass shows little else than that sky, and `raise` knows the light on it only in
+// patches of a dozen texels, dark ones among them.
+#define SHEEN_MOST 2.5
+#define SHEEN_FAR 100.0
+RWTexture2D<uint> light : register(u3);
+#if SHEEN
+RWTexture2D<uint> sheen : register(u0);
+#else
+RWTexture2D<float4> sheen : register(u0);
+#endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
+void hold_sheen(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
+#if SHEEN
+    float3 was = unpack(sheen[at.xy]);
+#else
+    float4 had = sheen[at.xy];
+    float3 was = had.rgb;
+#endif
+    float far = min(near / max(depth[at.xy], 1e-7), 1000.0) / SHEEN_FAR;
+    float has = dot(was, LUMA), most = SHEEN_MOST * (1.0 + far * far) * dot(unpack(light[at.xy]), LUMA);
+    // What is not above it keeps its bits; what is no number is dropped.
+    if (has <= most) return;
+    was = has < 1e30 ? max(was, 0.0) * (most / has) : 0.0;
+#if SHEEN
+    sheen[at.xy] = pack(was);
+#else
+    sheen[at.xy] = float4(was, had.a);
+#endif
+}
+#endif
+
+#ifdef RAISE
+RWTexture2D<uint> light : register(u0);
+// With `RAISE_SHARED` (`LARP_AMBIENT_SHARED`) four texels share the taps of the openness: each takes a quarter of
+// 16 and counts those of the others that lie on one plane with it. The taps far apart in the depth are what the pass
+// costs: 0.27 ms and not 0.42 at 1120 x 624 on a GTX 1650, and against 256 taps the light of a texel is 1.2 % off in
+// the mean square and not 1.4 (over 3 x 3 texels 0.6 and not 0.3).
+#ifdef RAISE_SHARED
+#define TAPS 16
+groupshared float4 near_plane[64];
+groupshared float near_hides[64];
+// How much what the tap `i` finds stands above the plane of `c`.
+float hides(int i, float turn, int2 p, float2 size, float3 c, float3 n, float px) {
+    float a = i * 2.399963 + turn;
+    float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / TAPS) * px);
+    float3 v = seen(p + int2(round(o)), size) - c;
+    float vv = dot(v, v);
+    float over = dot(v, n) - 0.004 * c.z - 0.005;
+    return max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+}
+#endif
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void raise(uint3 at : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    float2 size = float2(width, height);
+#ifndef RAISE_SHARED
+    if (at.x >= width || at.y >= height) return;
+#endif
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
@@ -1011,6 +1190,31 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+#ifdef RAISE_SHARED
+    bool worth = strength > 0.0 && px >= 1.5 && c.z < 400.0 && at.x < width && at.y < height;
+    float hidden = 0.0;
+    if (worth) {
+        float turn = frac(52.9829189 * frac(dot(float2(p >> 1), float2(0.06711056, 0.00583715)))) * 6.2831853;
+        for (int i = (p.x & 1) + 2 * (p.y & 1); i < TAPS; i += 4) hidden += hides(i, turn, p, size, c, n, px);
+    }
+    near_plane[lane] = float4(n, dot(n, c));
+    near_hides[lane] = worth ? hidden : -1.0;
+    GroupMemoryBarrierWithGroupSync();
+    if (at.x >= width || at.y >= height) return;
+    if (worth) {
+        float count = 1.0;
+        for (uint j = 1; j < 4; j++) {
+            uint other = lane ^ ((j & 1) + 8 * (j >> 1));
+            float4 plane = near_plane[other];
+            float s = near_hides[other];
+            if (s >= 0.0 && dot(plane.xyz, n) > 0.9 && abs(dot(plane.xyz, c) - plane.w) < 0.004 * c.z + 0.005) {
+                hidden += s;
+                count += 1.0;
+            }
+        }
+        open = saturate(1.0 - strength * 2.0 * hidden * 4.0 / (TAPS * count));
+    }
+#else
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
         const int N = 12;
@@ -1024,6 +1228,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
+#endif
     float3 found;
     if (constant > 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
@@ -1121,7 +1326,9 @@ const LOWEST: usize = 15;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1 + TREE) * 16;
+const OUTDOORS: u64 = 2 * CELLS + 1 + 25 * CELLS;
+const AIR_SKY: u64 = OUTDOORS + 1 + TREE;
+const CELL_BYTES: u64 = (AIR_SKY + 4) * 16;
 /// The tree's elements behind them (`BLOCK_AT`, `SMALL_AT` in [`SOURCE`]): three a block of 4 x 4 cells and three a block of 2 x 2.
 const TREE: u64 = 3 * (CELLS / 16) + 3 * (CELLS / 4);
 // Includes the readiness element at POINTS_READY in the shaders.
@@ -1145,12 +1352,29 @@ fn air_room_asked() -> bool {
     switch_on("LARP_AMBIENT_AIR_ROOM")
 }
 
-/// TENSOR: whether the points of a picture of `rows` rows are gathered on the coarser grid (`PX`, `PY` in
-/// [`SOURCE`]): each point goes over all the cells, and on 640 x 368 the grid made for 1080p had one for
-/// every 4 x 4 texels, 1.5 ms of a GTX 1650's frame. `LARP_AMBIENT_GRID=fine`: never.
-fn coarse(rows: u32) -> bool {
+/// TENSOR: whether a picture smaller than 1600 x 900 gets fewer points, one for each 10 x 10 texels, and the gather over
+/// the tree takes a block whole a little sooner: 0.17 ms and not 0.36 at 1120 x 624 on a GTX 1650. The light of a
+/// surface differs by 0.3 to 0.4 % in the mean, at the edges of things by more. `LARP_AMBIENT_FEWER=0`: as before.
+static FEWER: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_FEWER", true);
+
+/// TENSOR: whether four texels share the taps of the openness (`RAISE_SHARED` in [`SOURCE`]).
+/// `LARP_AMBIENT_SHARED=0`: as before, 12 taps for each.
+static SHARED: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_SHARED", true);
+
+/// TENSOR: the points' grid for a picture (`PX`, `PY` in [`SOURCE`]): each point goes over the cells, and the 160 x 90
+/// made for 1080p, a point for 12 x 12 texels, had one for every 4 x 4 on 640 x 368, 1.5 ms of a GTX 1650's frame, so
+/// 480 rows or fewer have 80 x 46. `LARP_AMBIENT_GRID=fine`: always 160 x 90.
+fn points_for(size: [u32; 2]) -> [u32; 2] {
     static FINE: OnceLock<bool> = OnceLock::new();
-    rows <= 480 && !*FINE.get_or_init(|| std::env::var("LARP_AMBIENT_GRID").is_ok_and(|v| v.trim() == "fine"))
+    grid_for(size, *FINE.get_or_init(|| std::env::var("LARP_AMBIENT_GRID").is_ok_and(|v| v.trim() == "fine")), FEWER.on())
+}
+
+fn grid_for(size: [u32; 2], fine: bool, fewer: bool) -> [u32; 2] {
+    match (fine, fewer) {
+        (false, _) if size[1] <= 480 => [80, 46],
+        (false, true) => [size[0].div_ceil(10).clamp(1, 160), size[1].div_ceil(10).clamp(1, 90)],
+        _ => [160, 90],
+    }
 }
 
 /// TENSOR: whether the points are gathered over the tree of the cells (`gather_tree` in [`SOURCE`]) and not
@@ -1162,6 +1386,82 @@ static OVER_TREE: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_TREE"
 /// without it.
 static BOUNDED: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_BOUND", true);
 
+/// TENSOR: whether the light of the outdoors outlives a picture without sky (`mean` in [`SOURCE`]). Kept from what is
+/// far away in the picture, it went out by day in every street whose end lies in the shade, and only people, who have the
+/// title's own light of the sky, stayed bright: white before a black street. `LARP_AMBIENT_SKY_HELD=0`: as before.
+static SKY_HELD: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_SKY_HELD", true);
+
+/// TENSOR: whether what the probes reflect on rough surfaces is held to the light around (`hold_sheen` in [`SOURCE`]).
+/// Measured on a house front in the shade, seen along its street, the man standing still: the picture there changed 3.5
+/// times as much from one frame to the next without it. `LARP_AMBIENT_SHEEN=0`: as the title has it.
+static SHEEN: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_SHEEN", true);
+
+/// How long after a cut, a load or a jump to another place the outdoors' light follows down as fast as up: what was seen
+/// last is of another place, or of another hour.
+const NEW_SHOT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// `LARP_AMBIENT_TELL=1`: every two seconds the log says what the estimate goes by.
+struct Tell {
+    /// Takes the mean of the air's light and of the particles'.
+    taken: [ID3D12PipelineState; 2],
+    back: ID3D12Resource,
+    at: *const f32,
+    said: Mutex<std::time::Instant>,
+}
+
+/// What is told: from which element of the cells' buffer on, and how many.
+const TOLD: [(u64, u64); 3] = [(OUTDOORS, 1), (CELLS, 1), (AIR_SKY, 4)];
+
+impl Tell {
+    fn made(device: &ID3D12Device, taken: [ID3D12PipelineState; 2]) -> Option<Tell> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: TOLD.iter().map(|(_, many)| many * 16).sum(),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut back: Option<ID3D12Resource> = None;
+        let mut at = std::ptr::null_mut();
+        // SAFETY: plain creation; a read-back buffer may stay mapped.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                .ok()?;
+            back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        }
+        Some(Tell { taken, back: back?, at: at.cast_const().cast(), said: Mutex::new(std::time::Instant::now()) })
+    }
+
+    /// Copies the numbers as they are at this place in `list`, and says those an earlier frame left.
+    fn say(&self, list: &ID3D12GraphicsCommandList, cells: &ID3D12Resource) {
+        let [used, copied] = [D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE];
+        // SAFETY: an open list; both buffers live as long as the passes, which are never let go.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(cells, used, copied)]);
+            let mut to = 0;
+            for (from, many) in TOLD {
+                list.CopyBufferRegion(&self.back, to, cells, from * 16, many * 16);
+                to += many * 16;
+            }
+            list.ResourceBarrier(&[crate::host::transition(cells, copied, used)]);
+        }
+        let mut said = self.said.lock().unwrap_or_else(|e| e.into_inner());
+        if said.elapsed().as_secs() < 2 {
+            return;
+        }
+        *said = std::time::Instant::now();
+        // SAFETY: mapped, as many floats as were asked for; the card may write them meanwhile, and a torn number is only told.
+        let v: [[f32; 4]; 6] = std::array::from_fn(|i| std::array::from_fn(|k| unsafe { self.at.add(i * 4 + k).read_volatile() }));
+        tracing::info!(outdoors = ?v[0], room = ?v[1], air = ?v[2], air_least_most = ?&v[3][..2], particles = ?v[4], particles_least_most = ?&v[5][..2],
+            open = ?crate::rtproxy::outdoors(), "the ambient light goes by");
+    }
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
@@ -1170,23 +1470,27 @@ struct Pass {
     gather: ID3D12PipelineState,
     /// `place` and `gather` with the tree.
     tree: [ID3D12PipelineState; 2],
-    raise: ID3D12PipelineState,
+    /// Each texel with its own taps, and with those of its neighbours (`RAISE_SHARED`).
+    raise: [ID3D12PipelineState; 2],
+    /// What the probes reflect in a texture of colours, and in one of packed colours (`SHEEN`).
+    sheen: [ID3D12PipelineState; 2],
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    tell: Option<Tell>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(device: &ID3D12Device, text: &str, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n#define HOLD {:?}\n{SOURCE}", hold()), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n#define HOLD {:?}\n{text}", hold()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1205,12 +1509,18 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let tree = [pipeline("PLACE_TREE", s!("place_tree"))?, pipeline("GATHER_TREE", s!("gather_tree"))?];
-    let raise = pipeline("RAISE", s!("raise"))?;
+    let raise = [pipeline("RAISE", s!("raise"))?, pipeline("RAISE\n#define RAISE_SHARED", s!("raise"))?];
+    let sheen = [pipeline("SHEEN 0", s!("hold_sheen"))?, pipeline("SHEEN 1", s!("hold_sheen"))?];
     let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
+    let tell = if switch_on("LARP_AMBIENT_TELL") {
+        Tell::made(device, [pipeline("AIRSKY 0", s!("air_sky"))?, pipeline("AIRSKY 1", s!("air_sky"))?])
+    } else {
+        None
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1220,11 +1530,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         tree,
         raise,
+        sheen,
         air,
         reflect,
         bound,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        tell,
     })
 }
 
@@ -1233,9 +1545,42 @@ static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 fn build() -> Option<Pass> {
     let host = host()?;
     // Readiness starts at zero in fresh committed buffers.
-    make(&host.device, |bytes| host.uav_buffer(crate::hostmem::Pool::Bind, bytes))
+    let made = make(&host.device, SOURCE, |bytes| host.uav_buffer(crate::hostmem::Pool::Bind, bytes))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
-        .ok()
+        .ok()?;
+    if let Some(file) = std::env::var_os("LARP_AMBIENT_HLSL").filter(|v| !v.is_empty()) {
+        follow_file(PathBuf::from(file), made.cells.clone(), made.points.clone());
+    }
+    Some(made)
+}
+
+/// The passes made last from the file `LARP_AMBIENT_HLSL` names; none freed, the card may be at work with them.
+static FROM_FILE: AtomicPtr<Pass> = AtomicPtr::new(std::ptr::null_mut());
+
+/// `LARP_AMBIENT_HLSL=<file>`: takes the passes from a file and again whenever it changes, for the bench. What the
+/// buffers hold stays.
+fn follow_file(file: PathBuf, cells: ID3D12Resource, points: ID3D12Resource) {
+    let follow = move || {
+        let mut from = None;
+        loop {
+            let now = std::fs::metadata(&file).and_then(|about| about.modified()).ok();
+            if let (true, Some(host)) = (now.is_some() && now != from, host()) {
+                from = now;
+                let made = std::fs::read_to_string(&file).map_err(windows::core::Error::from).and_then(|text| {
+                    make(&host.device, &text, |bytes| Some(if bytes == CELL_BYTES { cells.clone() } else { points.clone() }))
+                });
+                match made {
+                    Ok(pass) => {
+                        FROM_FILE.store(Box::into_raw(Box::new(pass)), AtomicOrdering::Release);
+                        tracing::info!("the ambient light: its passes were taken from the file");
+                    }
+                    Err(e) => tracing::warn!("the ambient light: the file's passes were not made, the old ones stay ({e})"),
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    };
+    let _ = std::thread::Builder::new().name("ambient-file".into()).spawn(follow);
 }
 
 /// Whether the passes are made by a thread of ours and left out until they
@@ -1251,6 +1596,11 @@ fn aside() -> bool {
 }
 
 fn pass() -> Option<&'static Pass> {
+    let from_file = FROM_FILE.load(AtomicOrdering::Acquire);
+    if !from_file.is_null() {
+        // SAFETY: `follow_file` made it and nobody frees it.
+        return Some(unsafe { &*from_file });
+    }
     if !aside() {
         return PASS.get_or_init(build).as_ref();
     }
@@ -1428,6 +1778,23 @@ pub(crate) fn fill_asked() -> bool {
     *ON.get_or_init(|| switch_on("LARP_AMBIENT_SPECULAR_FILL")) && specular().is_some()
 }
 
+/// TENSOR: `LARP_RAYMISS_FILLED` (on; a live switch): the reflections' miss program is left out where every texel it
+/// writes gets the light around right after it, and none of the title's is kept.
+static MISS_FILLED: crate::live::Live = crate::live::Live::new("LARP_RAYMISS_FILLED", true);
+
+/// TENSOR: whether what the miss program writes for opaque and transparent surfaces is written over whole by
+/// [`without_depth`]: every ray misses, the fill is on and can run, and no share of the title's sky is kept.
+pub(crate) fn miss_filled_over() -> bool {
+    larp_shader::soft_rt_miss()
+        && !larp_shader::soft_rt_voxels()
+        && MISS_FILLED.on()
+        && fill_asked()
+        && !SKY_MISS.on()
+        && specular().is_some_and(|s| s.sky == 0.0)
+        && on(Role::Miss)
+        && pass().is_some_and(|pass| pass.bound.is_some())
+}
+
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
     /// The image the title's program just wrote.
@@ -1439,6 +1806,8 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// For [`Role::Resolve`]: what the probes reflect on rough surfaces ([`SHEENS`]), and whether its colours are packed.
+    pub(crate) sheens: [Option<(D3D12_GPU_DESCRIPTOR_HANDLE, bool)>; 3],
 }
 
 /// What came of a dispatch the diffuse stand-ins follow, for the line every ten seconds
@@ -1623,6 +1992,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
             "a stand-in for reflections without the scene's depth (LARP_AMBIENT_SPECULAR_BOUND=1)"
         );
     });
+    let sky = if SKY_MISS.on() { miss_sky(sky, sky_miss_share(), crate::rtproxy::outdoors()) } else { sky };
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let mut words = [0u32; 12];
@@ -1642,6 +2012,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootDescriptorTable(5, views.image);
         l.SetPipelineState(bound);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
@@ -1699,9 +2070,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[SKY_SHARE] = sky_share.to_bits();
     words[LOWEST] = lowest.to_bits();
     words[11] = once_word(once()).to_bits();
-    let coarse = coarse(views.depth_size[1]);
-    words[12] = u32::from(chroma_scrub()) | u32::from(coarse) << 1 | u32::from(BOUNDED.on()) << 2;
-    let [across, down] = if coarse { [80 / 16, 46 / 2] } else { [160 / 16, 90 / 2] };
+    let [px, py] = points_for(views.depth_size);
+    words[12] = u32::from(chroma_scrub()) | u32::from(BOUNDED.on()) << 2 | u32::from(FEWER.on()) << 3 | px << 8 | py << 16;
+    words[12] |= u32::from(SKY_HELD.on()) << 4 | u32::from(crate::cuts::lately(NEW_SHOT)) << 5;
+    let [across, down] = [px.div_ceil(16), py.div_ceil(2)];
     let [place, gather] = if OVER_TREE.on() { pass.tree.each_ref() } else { [&pass.place, &pass.gather] };
     words[LEAST] = least.to_bits();
     let l = &list.list;
@@ -1716,6 +2088,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootDescriptorTable(5, views.image);
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
@@ -1725,8 +2098,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
+                if let Some(tell) = &pass.tell {
+                    tell.say(l, &pass.cells);
+                }
             }
             Role::Air | Role::Alpha => {
+                if let Some(tell) = &pass.tell {
+                    run(&tell.taken[usize::from(role == Role::Alpha)], 1, 1, 1);
+                }
                 run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
             }
             Role::Resolve => {
@@ -1734,7 +2113,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(place, 8, 9, 1);
                     run(gather, across, down, 1);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(&pass.raise[usize::from(SHARED.on())], views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                // (With rays the probes hold what is there.)
+                if SHEEN.on() && !crate::rt::rays_found() {
+                    for (sheen, packed) in views.sheens.iter().flatten() {
+                        l.SetComputeRootDescriptorTable(2, *sheen);
+                        l.SetPipelineState(&pass.sheen[usize::from(*packed)]);
+                        l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    }
+                    uav_barrier(l);
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1765,10 +2153,15 @@ mod tests {
             ("PLACE_TREE", s!("place_tree")),
             ("GATHER_TREE", s!("gather_tree")),
             ("RAISE", s!("raise")),
+            ("RAISE\n#define RAISE_SHARED", s!("raise")),
+            ("SHEEN 0", s!("hold_sheen")),
+            ("SHEEN 1", s!("hold_sheen")),
             ("AIR", s!("clear_air")),
             ("AIR\n#define AIR_ROOM", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
             ("BOUND", s!("bound_light")),
+            ("AIRSKY 0", s!("air_sky")),
+            ("AIRSKY 1", s!("air_sky")),
         ];
         for (part, entry) in passes {
             let code = crate::host::compile(&format!("#define {part}
@@ -1889,6 +2282,21 @@ mod tests {
         assert_eq!(bounds_of(None, false), (1.0, 4.0));
     }
 
+    /// The points' grid by the picture's size, never past what the buffer holds and the words' bits take.
+    #[test]
+    fn the_grid_of_the_points() {
+        assert_eq!(grid_for([1120, 624], false, true), [112, 63]);
+        assert_eq!(grid_for([960, 540], false, true), [96, 54]);
+        assert_eq!(grid_for([1920, 1080], false, true), [160, 90]);
+        assert_eq!(grid_for([3840, 2160], false, true), [160, 90]);
+        for fewer in [false, true] {
+            assert_eq!(grid_for([640, 368], false, fewer), [80, 46]);
+            assert_eq!(grid_for([640, 368], true, fewer), [160, 90]);
+            assert_eq!(grid_for([1120, 624], fewer, false), [160, 90]);
+        }
+        assert_eq!(POINT_BYTES, (160 * 90 * 3 + 1) * 16);
+    }
+
     /// Without rays every role as before; with them only the diffuse
     /// light's keep and raise, and only with the band and the estimate on:
     /// the title's reflections and air stay its own.
@@ -1961,6 +2369,56 @@ mod tests {
         };
         assert!(settled(10.0, true) > 4.0, "{}", settled(10.0, true));
         assert!(settled(10.0, false) < 0.7, "{}", settled(10.0, false));
+    }
+
+    /// A street in the shade, turned from the sky to the houses at its end (reflectance 0.25), which get four fifths of the
+    /// outdoors' light and nothing else: how much of it is left after so many frames.
+    #[test]
+    fn a_street_keeps_the_light_of_a_sky_that_left_the_picture() {
+        assert!(SOURCE.contains("#define STAYS (1.0 / 64.0)") && SOURCE.contains("if (!some && !(chroma_scrub & 32) && dot(seen_now.rgb, LUMA) < dot(before.rgb, LUMA)) soon *= STAYS;"));
+        let left = |frames: u32, held: bool| {
+            let mut out = 1.0f32;
+            for _ in 0..frames {
+                let houses = 0.25 * 0.8 * out;
+                out += (houses - out) * 0.04 * if held { 1.0 / 64.0 } else { 1.0 };
+            }
+            out
+        };
+        // Five seconds at 20 frames a second, then two minutes.
+        assert!(left(100, false) < 0.05, "{}", left(100, false));
+        assert!(left(100, true) > 0.94, "{}", left(100, true));
+        assert!((0.2..0.4).contains(&left(2400, true)), "{}", left(2400, true));
+    }
+
+    /// A house front in the shade (its light 0.3), of whose texels one in five draws a probe that holds the sky (4) and the
+    /// others the houses across (0.25): how far a texel is from itself a frame later, in the mean, as the title mixes
+    /// them (a third of the frame before stays).
+    #[test]
+    fn a_house_front_does_not_glitter_with_a_sky_it_cannot_see() {
+        assert!(SOURCE.contains("#define SHEEN_MOST 2.5") && SOURCE.contains("if (has <= most) return;"));
+        let restless = |most: f32| {
+            let (mut kept, mut sum, mut lot) = (0.25f32, 0.0f32, 1u32);
+            for _ in 0..4000 {
+                lot = lot.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let drawn = if lot >> 16 < 13107 { 4.0 } else { 0.25 };
+                let now = (kept / 3.0 + drawn * 2.0 / 3.0).min(most);
+                sum += (now - kept).abs();
+                kept = now;
+            }
+            sum / 4000.0
+        };
+        assert!(restless(f32::MAX) > 0.7, "{}", restless(f32::MAX));
+        assert!(restless(2.5 * 0.3) < 0.2, "{}", restless(2.5 * 0.3));
+    }
+
+    /// The places of the numbers told are the shader's.
+    #[test]
+    fn what_is_told_lies_where_the_shader_puts_it() {
+        assert_eq!(OUTDOORS, (2 * CELLS + 1) + 25 * CELLS);
+        assert_eq!(AIR_SKY, OUTDOORS + 1 + 3 * (CELLS / 16) + 3 * (CELLS / 4));
+        assert!(SOURCE.contains("#define SHARES (2 * CELLS + 1)") && SOURCE.contains("#define OUTDOORS (SHARES + 25 * CELLS)"));
+        assert!(SOURCE.contains("#define BLOCK_AT (OUTDOORS + 1)") && SOURCE.contains("#define AIR_SKY (SMALL_AT + 3 * (CELLS / 4))"));
+        assert_eq!(CELL_BYTES, (AIR_SKY + 4) * 16);
     }
 
     /// A room by its lamps' light, and in the title's image what the map left there (20 everywhere): let through up to
@@ -2206,6 +2664,16 @@ mod tests {
         assert_eq!(scrub([0.2, -0.5, 0.9]), [0.2, 0.0, 0.9]);
     }
 
+
+    #[test]
+    fn a_missed_reflection_keeps_more_sky_only_outdoors() {
+        assert_eq!(miss_sky(0.0, 0.5, None), 0.0);
+        assert_eq!(miss_sky(0.2, 0.5, Some(0.0)), 0.2);
+        assert_eq!(miss_sky(0.0, 0.5, Some(1.0)), 0.5);
+        assert_eq!(miss_sky(0.0, 0.5, Some(0.5)), 0.25);
+        // More was asked for already.
+        assert_eq!(miss_sky(0.8, 0.5, Some(1.0)), 0.8);
+    }
 
     #[test]
     fn chroma_scrub_is_opt_in() {

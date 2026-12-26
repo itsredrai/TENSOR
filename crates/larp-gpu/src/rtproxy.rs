@@ -81,6 +81,12 @@ const STILL_MOST: [f32; 3] = [12.0, 12.0, 4.0];
 const STILL_GONE_MS: u128 = 1000;
 /// ... and at least this often.
 const STILL_OLD_MS: u128 = 10_000;
+/// TENSOR: where only the sky over the camera is read from the grid ([`sky_only`]), nothing wholly
+/// lower than this (metres from where the still grid was made) is placed. [`open_above`] looks from
+/// the camera and up alone, and a camera that comes lower has the still grid made anew, so the
+/// answer is the same to the last ray. (On six cores a whole grid took 23 to 44 ms, the thread 9%
+/// of a core.) `LARP_RT_PROXY_BELOW=1`: everything is placed.
+const UNSEEN: f32 = -3.0;
 /// An instance this near (metres, each axis) its place of the last top level stands still.
 const SAME_PLACE: f32 = 0.03;
 /// One that stands still may be this far from where the still grid has it.
@@ -266,6 +272,12 @@ pub(crate) fn voxels_on() -> bool {
     larp_shader::soft_rt_miss() && larp_shader::soft_rt_voxels()
 }
 
+/// Whether nothing is read from the grid but [`outdoors`]: no shader marches it, and it is not
+/// written to files (`dumps`).
+fn sky_only(dumps: bool) -> bool {
+    !voxels_on() && !dumps && !std::env::var("LARP_RT_PROXY_BELOW").is_ok_and(|v| v.trim() == "1")
+}
+
 fn env_f32(name: &str, default: f32) -> f32 {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(default)
 }
@@ -419,6 +431,13 @@ fn worker(rx: Receiver<Msg>) {
     if let Some(d) = &dump {
         let _ = std::fs::create_dir_all(d);
     }
+    if sky_only(dump.is_some()) {
+        layers.lowest = UNSEEN;
+        tracing::info!(
+            lowest_m = UNSEEN,
+            "ray tracing proxies: only the sky over the camera is read from the grid, what lies lower is left out (LARP_RT_PROXY_BELOW=1: all is placed)"
+        );
+    }
     let mut dumped = 0u64;
     let mut last_dump: Option<Instant> = None;
     while let Ok(m) = rx.recv() {
@@ -453,7 +472,7 @@ fn worker(rx: Receiver<Msg>) {
             placed
         } else {
             grid.fill(0);
-            fill(&mut grid, origin, &instances, &bottoms)
+            fill(&mut grid, origin, layers.lowest, &instances, &bottoms)
         };
         let (open, was) = (open_above(&grid, origin, at), f32::from_bits(SKY_OPEN.load(Relaxed)));
         SKY_OPEN.store(if was.is_finite() { was + settles(top_every_ms()) * (open - was) } else { open }.to_bits(), Relaxed);
@@ -593,11 +612,13 @@ struct Layers {
     last_eye: [f32; 3],
     /// Instances with cells in `still` that moved or went since.
     gone: u64,
+    /// What lies wholly lower in `still`'s space is not placed ([`UNSEEN`]).
+    lowest: f32,
 }
 
 impl Layers {
     fn new() -> Self {
-        Layers { still: vec![0u64; NX * NY * NZ / 64], made: None, offset: [0.0; 3], last: HashMap::new(), last_eye: [0.0; 3], gone: 0 }
+        Layers { still: vec![0u64; NX * NY * NZ / 64], made: None, offset: [0.0; 3], last: HashMap::new(), last_eye: [0.0; 3], gone: 0, lowest: f32::MIN }
     }
 
     /// How far the instances' space moved since the last top level: the move most of the
@@ -667,7 +688,10 @@ impl Layers {
             None => true,
             Some(when) => {
                 let age = when.elapsed().as_millis();
-                offset.iter().zip(STILL_MOST).any(|(o, most)| !(o.abs() < most)) || (self.gone > 0 && age >= STILL_GONE_MS) || age >= STILL_OLD_MS
+                offset.iter().zip(STILL_MOST).any(|(o, most)| !(o.abs() < most))
+                    || offset[2] < self.lowest
+                    || (self.gone > 0 && age >= STILL_GONE_MS)
+                    || age >= STILL_OLD_MS
             }
         };
         if anew {
@@ -682,7 +706,7 @@ impl Layers {
         let pick = |still: bool| -> Vec<usize> { (0..instances.len()).filter(|&i| stands[i].0 == still && stands[i].1.is_none()).collect() };
         let (add, moving) = (pick(true), pick(false));
         let of = |which: &[usize]| -> Vec<&[u32; 16]> { which.iter().map(|&i| &instances[i]).collect() };
-        let added = fill_at(&mut self.still, origin, offset, &of(&add), bottoms);
+        let added = fill_at(&mut self.still, origin, offset, self.lowest, &of(&add), bottoms);
         for (&i, p) in add.iter().zip(&added) {
             if *p != Placed::Missing {
                 let at = place_of(&instances[i]);
@@ -690,7 +714,7 @@ impl Layers {
             }
         }
         grid.copy_from_slice(&self.still);
-        let over = fill_at(grid, origin, offset, &of(&moving), bottoms);
+        let over = fill_at(grid, origin, offset, self.lowest, &of(&moving), bottoms);
         let count = |v: &[Placed], what: Placed| v.iter().filter(|p| **p == what).count() as u64;
         C[C_ADDED].fetch_add(count(&added, Placed::Cells), Relaxed);
         C[C_MOVING].fetch_add(count(&over, Placed::Cells), Relaxed);
@@ -709,17 +733,17 @@ impl Layers {
 enum Placed {
     /// It meets the grid.
     Cells,
-    /// It is outside the grid, or the title hides it.
+    /// It is outside the grid or under what is placed, or the title hides it.
     Nothing,
     /// Its bottom level is not known.
     Missing,
 }
 
-/// Places in `grid` (origin: its first cell) every triangle of the instances that meets it; the
-/// instances placed.
-fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> u64 {
+/// Places in `grid` (origin: its first cell) every triangle of the instances that meets it and is not
+/// wholly under `lowest`; the instances placed.
+fn fill(grid: &mut [u64], origin: [i32; 3], lowest: f32, instances: &[[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> u64 {
     let all: Vec<&[u32; 16]> = instances.iter().collect();
-    let placed = fill_at(grid, origin, [0.0; 3], &all, bottoms);
+    let placed = fill_at(grid, origin, [0.0; 3], lowest, &all, bottoms);
     let count = |what: Placed| placed.iter().filter(|p| **p == what).count() as u64;
     C[C_MISSING].store(count(Placed::Missing), Relaxed);
     count(Placed::Cells)
@@ -727,9 +751,16 @@ fn fill(grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], bottoms: &H
 
 /// Adds to `grid` the instances, moved by `offset`; what came of each. [`threads`] threads take
 /// every so manyth instance each, in grids of their own that are joined after.
-fn fill_at(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], instances: &[&[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> Vec<Placed> {
+fn fill_at(
+    grid: &mut [u64],
+    origin: [i32; 3],
+    offset: [f32; 3],
+    lowest: f32,
+    instances: &[&[u32; 16]],
+    bottoms: &HashMap<u64, Arc<Bottom>>,
+) -> Vec<Placed> {
     if instances.len() <= FEW {
-        return instances.iter().map(|d| place(grid, origin, offset, d, bottoms)).collect();
+        return instances.iter().map(|d| place(grid, origin, offset, lowest, d, bottoms)).collect();
     }
     let mut out = vec![Placed::Nothing; instances.len()];
     let of = threads();
@@ -740,7 +771,7 @@ fn fill_at(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], instances: &[&[
                     lower_priority();
                     let mut own = vec![0u64; NX * NY * NZ / 64];
                     let placed: Vec<Placed> =
-                        instances.iter().skip(t).step_by(of).map(|d| place(&mut own, origin, offset, d, bottoms)).collect();
+                        instances.iter().skip(t).step_by(of).map(|d| place(&mut own, origin, offset, lowest, d, bottoms)).collect();
                     (own, placed)
                 })
             })
@@ -758,10 +789,18 @@ fn fill_at(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], instances: &[&[
     out
 }
 
-/// Adds one instance, moved by `offset`, to `grid`.
-fn place(grid: &mut [u64], origin: [i32; 3], offset: [f32; 3], d: &[u32; 16], bottoms: &HashMap<u64, Arc<Bottom>>) -> Placed {
-    let lo = origin.map(|o| o as f32 * CELL);
+/// Adds one instance, moved by `offset`, to `grid`, less its triangles wholly under `lowest`.
+fn place(
+    grid: &mut [u64],
+    origin: [i32; 3],
+    offset: [f32; 3],
+    lowest: f32,
+    d: &[u32; 16],
+    bottoms: &HashMap<u64, Arc<Bottom>>,
+) -> Placed {
+    let mut lo = origin.map(|o| o as f32 * CELL);
     let hi = [lo[0] + NX as f32 * CELL, lo[1] + NY as f32 * CELL, lo[2] + NZ as f32 * CELL];
+    lo[2] = lo[2].max(lowest);
     let outside = |c: [f32; 3], r: f32| !c.iter().all(|v| v.is_finite()) || (0..3).any(|k| c[k] + r < lo[k] || c[k] - r > hi[k]);
     // InstanceID (24) | InstanceMask (8) at +48.
     let blas = u64::from(d[14]) | u64::from(d[15]) << 32;
@@ -1162,7 +1201,7 @@ mod tests {
         d[14] = 0x2000;
         let mut grid = vec![0u64; NX * NY * NZ / 64];
         let origin = [-((NX / 2) as i32), -((NY / 2) as i32), -((NZ / 2) as i32)];
-        assert_eq!(fill(&mut grid, origin, &[d], &bottoms), 1);
+        assert_eq!(fill(&mut grid, origin, f32::MIN, &[d], &bottoms), 1);
         let on = |x: i32, y: i32, z: i32| {
             let (x, y, z) = ((x - origin[0]) as usize, (y - origin[1]) as usize, (z - origin[2]) as usize);
             let i = (z * NY + y) * NX + x;
@@ -1245,7 +1284,7 @@ mod tests {
             // As a grid placed whole about the same point.
             let (about, bottoms) = scene(made, car);
             whole.fill(0);
-            assert_eq!(fill(&mut whole, ORIGIN, &about, &bottoms), placed, "step {step}");
+            assert_eq!(fill(&mut whole, ORIGIN, f32::MIN, &about, &bottoms), placed, "step {step}");
             assert_eq!(cells_about(&grid, made), cells_about(&whole, made), "step {step}");
             let ahead = [car[0], car[1], 0.0].map(|v| (v / CELL).floor() as i32);
             assert!(cells_about(&grid, made).iter().any(|c| c[0] == ahead[0] && c[1] == ahead[1]), "the car is not where it is");
@@ -1275,8 +1314,37 @@ mod tests {
         layers.made = layers.made.map(|t| t - std::time::Duration::from_millis(1100));
         let (_, made) = layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
         let mut whole = vec![0u64; NX * NY * NZ / 64];
-        fill(&mut whole, ORIGIN, &instances, &bottoms);
+        fill(&mut whole, ORIGIN, f32::MIN, &instances, &bottoms);
         assert_eq!(cells_about(&grid, made), cells_about(&whole, eye));
+    }
+
+    #[test]
+    fn what_lies_under_the_camera_is_left_out_and_the_sky_is_the_same() {
+        let mut layers = Layers { lowest: UNSEEN, ..Layers::new() };
+        let mut grid = vec![0u64; NX * NY * NZ / 64];
+        let mut whole = vec![0u64; NX * NY * NZ / 64];
+        // The first cells from `UNSEEN` up.
+        let from = ((UNSEEN / CELL) as i32 - ORIGIN[2]) as usize * NX * NY / 64;
+        let filled = |grid: &[u64]| grid.iter().map(|w| w.count_ones()).sum::<u32>();
+        let (mut left_out, mut least) = (0, 1.0f32);
+        for step in 0..40 {
+            // Down half a metre a top level, from 10 m over the boxes to 10 m under them.
+            let eye = [1030.0, 2020.0, 10.0 - 0.5 * step as f32];
+            let car = [1031.25, 2020.75, 0.25];
+            let (instances, bottoms) = scene(eye, car);
+            let (_, made) = layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
+            // As a grid placed whole about the same point.
+            let (about, bottoms) = scene(made, car);
+            whole.fill(0);
+            fill(&mut whole, ORIGIN, f32::MIN, &about, &bottoms);
+            let at: [f32; 3] = std::array::from_fn(|k| eye[k] - made[k]);
+            let open = open_above(&grid, ORIGIN, at);
+            assert_eq!(open, open_above(&whole, ORIGIN, at), "step {step}");
+            assert!(grid[from..] == whole[from..], "step {step}");
+            left_out += filled(&whole) - filled(&grid);
+            least = least.min(open);
+        }
+        assert!(left_out > 0 && least < 1.0, "{left_out} cells left out, the sky {least} at least");
     }
 
     /// The time of a drive's grids, whole and in layers: `cargo test --release -- --ignored --nocapture layers_cost`.
@@ -1321,7 +1389,7 @@ mod tests {
                     .collect();
                 let began = Instant::now();
                 grid.fill(0);
-                fill(&mut grid, ORIGIN, &instances, &bottoms);
+                fill(&mut grid, ORIGIN, f32::MIN, &instances, &bottoms);
                 let whole = began.elapsed().as_secs_f64();
                 let began = Instant::now();
                 layers.top(&mut grid, ORIGIN, &instances, [x, 0.0, 0.0], &bottoms);
