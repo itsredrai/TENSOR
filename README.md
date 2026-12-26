@@ -15,13 +15,14 @@ it is built and tested on a GTX 1650 with 4 GB.
 | Feature | What it does |
 |---|---|
 | **TENSOR upscaler** | The game is drawn smaller and brought up to your resolution. Lighter than FSR, no RTX card needed |
-| **TENSOR frame generation** | 2x to 6x, no RTX card needed. Shadows and moving cars are handled separately |
+| **TENSOR frame generation** | 2x to 6x, no RTX card needed. On a 60 Hz screen 3x is enough. Shadows and moving cars are handled separately |
 | **Made for 4 GB** | Less card memory used and less traffic between the card and the PC |
 | **F10 in the game** | All the settings over the game. What you change there shows in the launcher too, and the other way round |
 | **F9 in the game** | Real FPS in large figures, frames on the screen beside them. Press again for the details |
 | **Shaders ahead of time** | "Prepare shaders" makes the shaders of the whole map before you play, so that they do not stop the game on the road. Takes about 12 GB of disk |
+| **For my PC** | A page that looks at your card, processor, memory and screen and picks the settings: smoother, balanced or a better picture. Nothing changes until you press Apply |
 | **Ready profiles** | From "Most FPS" to "As on PS5" |
-| **Saves** | Brings your progress over from AURA and VODKA. The old saves stay where they are |
+| **Saves** | Finds your progress in other launchers and brings it over. The old saves stay where they are |
 | **Trophies** | The launcher shows what you have earned |
 | **Updates** | "Check for updates" downloads a new version and installs it. Only signed ones are accepted |
 
@@ -46,8 +47,8 @@ it is built and tested on a GTX 1650 with 4 GB.
 4. Point the launcher to the folder with your game and press Play. The first start is slow: shaders are built
    for your card.
 
-**Few FPS?** Close the browser and Discord, they take the card's memory. Then choose "Balanced" or "Most FPS" in
-Graphics > Performance. Water and waves move only in real frames, so watch the large figure in F9.
+**Few FPS?** Close the browser and Discord, they take the card's memory. Then open Graphics > For my PC and choose
+"Smoothness". Water and waves move only in real frames, so watch the large figure in F9.
 
 ## Build
 

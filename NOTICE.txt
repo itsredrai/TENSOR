@@ -24,8 +24,41 @@ Taken over from newer VODKA releases, by their authors:
   HDR textures of two formats kept apart in the pool         rison1337, vodka#443; adwen-007, vodka#729
   the water's search keeps to the rays it found              TibixDev, iceboerg00/larp-amd#720
 
+Taken over for 1.8.6, by their authors. AURA and tequila are under the GNU GPL v3, and what they carry came with them:
+  ray tracing in less card memory: ready-made structures
+  compacted, build buffers used again, 22 ray programs and
+  trace_shadow_rays.hlsli                                    AURA 1.1.6, nogueiraaaabb (fa2c113, 4bb4b3f, 5230412)
+  what that ray tracing code itself carries                  VODKA 0.7.0 to 0.8.0; ka1qux (Clancy); fantastic-candy,
+                                                             vodka#2892 and #2844; necrobytes, vodka#3295;
+                                                             ddxsuperman, vodka-rdna; VGLALALA, vodka#1160 and #1568;
+                                                             iceboerg00, larp-amd; SousaTrashBin; lysergia25,
+                                                             larpcity/larp#6204; dekrom, larpcity/larp#4021;
+                                                             vaststudios, vodka#669; larpcity/larp#6757 and #5464;
+                                                             larp-more-better 0.6.3
+  vector loads and kept view shifts in the shadow programs   ZerefDragnee1l, larpcity/larp#3765, by way of tequila
+  ballots taken before the branch in them                    Hoernchen, larpcity/larp#3958
+  the DLSS upscaler beside Ray Reconstruction let go in time AURA 1.1.6; Foam0, vodka#3238; Xmarc and recompdev
+  one thread at a time makes the first bind of a pipeline    HombaGay420, vodka#2656, by way of AURA
+  a faster hash for the ranges shaders write                 Finesse9x, vodka#4270, by way of AURA 1.1.6
+  the look over the heap's buffer views shared between
+  threads                                                    recompdev, tequila (6edf4e9, f69774b, 29c6767, 86a13da);
+                                                             the gate after VODKA 0.7.7
+  the card's budget asked only where an allocation is held
+  to it                                                      recompdev, tequila (520ac57)
+  pooled targets the title never wrote cleared, as on the
+  console                                                    AURA 1.1.6, which has it from clancy-larp 1.9.8
+  walks over ray structures nobody builds left out on AMD    VODKA 0.8.1
+
+The developer's menu (crates/larp-hle/src/dev, off without LARP_DEV_MENU=1) has its table of function names, numbers
+and arguments, and how they are called, from:
+  ViceHook      https://github.com/0x000NULL/vicehook         MIT, Copyright (c) 2026 Ethan Aldrich; no code of it is here
+  GTA VI NativeDB, from ScriptHook VI (modpapi), as ViceHook has it
+                CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+                Changed: 51 of its entries, as a table in Rust with their places in the program
+
 Changes of TENSOR: less card memory and PCIe traffic on 4 GB cards; compute, shadow and plant programs
-written anew for cards that run 32 threads a wave; an upscaler of its own; panels of its own on F9 and F10; frame rate caps of 90
-and 120; more compile threads when memory is short; achievements told in the log; the window's name and icon.
+written anew for cards that run 32 threads a wave; an upscaler and a frame generator of its own; panels of its own on F9
+and F10; frame rate caps of 90 to 240; more compile threads when memory is short; achievements told in the log; the
+window's name and icon.
 Whoever received this program may ask its sender for its source.
 Not affiliated with Rockstar Games, Take-Two, Microsoft or Sony.
