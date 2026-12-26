@@ -1227,6 +1227,8 @@ pub struct Hooks {
     /// (`apps/larp` `hooks.rs` `lod_scale`).
     pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
+    /// TENSOR: what a head of hair gets by its distance (`apps/larp` `hair.rs`).
+    pub hair: Option<Hair>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
@@ -1279,6 +1281,18 @@ pub struct LodScale {
     pub scale: usize,
     /// Offset in the image of the distance made of it (a f32).
     pub metres: usize,
+}
+
+/// TENSOR: the title's one decision on how detailed a head of hair is (`apps/larp` `hair.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct Hair {
+    /// `hair_level(scale, size, file, points, distance, coverage, seen, shadow, third, fixed, 9 results) -> bool`:
+    /// false where it gets no strands. A function of its arguments and of the title's globals, without other effects;
+    /// its one caller goes through the hair of each model it draws.
+    pub level: Function,
+    /// Offset in the image of twice the tangent of half the camera's field of view (a f32, written every frame),
+    /// which the function multiplies the distance with.
+    pub lens: usize,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1738,6 +1752,11 @@ const HOOKS: &[Hooks] = &[Hooks {
     // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
     // +0x5c7c855) and the metres global it is made into (AURA).
     lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
+    hair: Some(Hair {
+        // push r15, r14, r12; push rsi and three more follow.
+        level: Function { rva: 0x4F2_2240, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+        lens: 0x69C_3F2C,
+    }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },

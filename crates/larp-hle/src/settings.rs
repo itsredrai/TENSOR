@@ -22,6 +22,7 @@
 //! at the launch by its environment variable and is in neither the file nor
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
+pub(crate) mod devmenu;
 mod en;
 mod file;
 mod lang;
@@ -35,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
+pub use devmenu::input_of_both;
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys, lever,
@@ -70,6 +72,13 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+    }
+
+    /// Whether the title gets less than was chosen, or than its own value, as its rays find nothing
+    /// ([`most_without_rays`]).
+    fn lowered(&self, held: bool) -> bool {
+        let chosen = (self.env.as_ref().map(|e| e.1)).or_else(|| self.wanted.map(|i| self.def.choices[i].value));
+        held && (most_without_rays(self.def.key).zip(chosen.or(self.title))).is_some_and(|(most, v)| v > most)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -578,6 +587,14 @@ pub fn lod_scale_once() {
 /// are counted here: [`asking`] runs once a frame of the world. Draws follow
 /// the scale (0.5 drew about a quarter fewer than 1.0 on a GTX 1660), so a
 /// heavy street costs distance of detail instead of frame rate.
+///
+/// Only frames of the world count. The map, the pause menu and a load run far over `high` or show nothing: on a
+/// GTX 1650 the map's 69 FPS brought the scale from 0.5 to 0.75 in ten seconds, and once it was closed the farther
+/// objects were there for the five seconds it took back. `LARP_DYN_LOD_WORLD=0`: every frame counts.
+///
+/// In a scene the distance is `max`, whatever the rate (`LARP_DYN_LOD_SCENES=0`: it follows the rate there too), and
+/// its frames count for nothing: at 0.5 people a few metres before the camera were their coarsest models, bare of
+/// textures, and a scene has fewer draws than a street.
 mod dyn_lod {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -586,6 +603,11 @@ mod dyn_lod {
     const WINDOW: Duration = Duration::from_secs(2);
     /// A frame longer than this (a load, a pause, a menu) starts a new window.
     const GAP: Duration = Duration::from_millis(400);
+    /// Draws a frame from which on it shows the world: there it has 1,409 to 7,360, in the menus 100 to 387.
+    const WORLD_DRAWS: u64 = 800;
+
+    static IN_THE_WORLD: larp_gpu::live::Live = larp_gpu::live::Live::new("LARP_DYN_LOD_WORLD", true);
+    static SCENES: larp_gpu::live::Live = larp_gpu::live::Live::new("LARP_DYN_LOD_SCENES", true);
 
     #[derive(Clone, Copy)]
     struct Config {
@@ -604,6 +626,9 @@ mod dyn_lod {
         /// The window's frame times (ms): its median decides, so the long
         /// frames of a camera cut or a load inside the window do not.
         times: Vec<f32>,
+        /// The title's draws at the last frame, and how many a frame has lately.
+        drawn: Option<u64>,
+        a_frame: u64,
     }
 
     /// The lowest scale the governor holds, whatever `min` says: under 0.5
@@ -639,7 +664,67 @@ mod dyn_lod {
         })
     }
 
-    /// One frame of the world: the scale to hold from now on, as f32 bits,
+    impl Gov {
+        fn new(scale: f32) -> Gov {
+            Gov { scale, last: None, start: None, frames: 0, changes: 0, times: Vec::new(), drawn: None, a_frame: 0 }
+        }
+
+        /// Whether the frames of late show the world, by the title's draws so far. A quarter of it is the last
+        /// frame's: other threads count them, and one frame's may fall into the next. The world is seen so with
+        /// its first to third frame, and a menu within some eight, a tenth of a second.
+        fn world(&mut self, drawn: u64) -> bool {
+            let since = self.drawn.replace(drawn).map_or(0, |last| drawn.saturating_sub(last));
+            self.a_frame = (self.a_frame * 3 + since) / 4;
+            self.a_frame >= WORLD_DRAWS
+        }
+
+        /// One frame, at `now`, of the `world` or not. A change of the scale: the FPS it was made for, and the
+        /// scale before.
+        fn frame(&mut self, c: Config, now: Instant, world: bool) -> Option<(f32, f32)> {
+            let since = self.last.map(|last| now.duration_since(last));
+            self.last = Some(now);
+            if since.is_none_or(|d| d > GAP) || !world || self.start.is_none() {
+                self.start = world.then_some(now);
+                self.frames = 0;
+                self.times.clear();
+                return None;
+            }
+            self.frames += 1;
+            if let Some(d) = since {
+                self.times.push(d.as_secs_f32() * 1000.0);
+            }
+            let start = *self.start.get_or_insert(now);
+            let elapsed = now.duration_since(start);
+            if elapsed < WINDOW {
+                return None;
+            }
+            let mean_fps = self.frames as f32 / elapsed.as_secs_f32();
+            self.times.sort_by(f32::total_cmp);
+            let median_ms = self.times.get(self.times.len() / 2).copied().unwrap_or(0.0);
+            let fps = if median_ms > 0.0 { 1000.0 / median_ms } else { mean_fps };
+            self.times.clear();
+            self.start = Some(now);
+            self.frames = 0;
+            let was = self.scale;
+            let next = if fps < c.low {
+                // Far under: a bigger step down, never past the floor.
+                let step = if fps < c.low - 3.0 { 0.87 } else { 0.93 };
+                (was * step).max(c.min)
+            } else if fps > c.high {
+                (was * 1.08).min(c.max)
+            } else {
+                was
+            };
+            if (next - was).abs() <= 1e-4 {
+                return None;
+            }
+            self.scale = next;
+            self.changes += 1;
+            Some((fps, was))
+        }
+    }
+
+    /// One frame of the title's: the scale to hold from now on, as f32 bits,
     /// when the governor is on (`None` when it is off).
     pub(super) fn tick(asked: u32) -> Option<u32> {
         // Frames are counted only where the hold runs once a frame (the
@@ -652,57 +737,77 @@ mod dyn_lod {
         let mut slot = GOV.lock().unwrap_or_else(|e| e.into_inner());
         let g = slot.get_or_insert_with(|| {
             let from = if asked == 0 { c.max } else { f32::from_bits(asked) };
-            Gov { scale: from.clamp(c.min, c.max), last: None, start: None, frames: 0, changes: 0, times: Vec::new() }
+            Gov::new(from.clamp(c.min, c.max))
         });
-        let since = g.last.map(|last| now.duration_since(last));
-        let gap = since.is_none_or(|d| d > GAP) ;
-        g.last = Some(now);
-        if gap {
-            g.start = Some(now);
-            g.frames = 0;
-            g.times.clear();
-            return Some(g.scale.to_bits());
+        let scene = crate::vehicle::is_scene() && SCENES.on();
+        let world = (g.world(larp_gpu::draw_calls()) || !IN_THE_WORLD.on()) && !scene;
+        if let Some((fps, was)) = g.frame(c, now, world)
+            && (g.changes <= 30 || g.changes % 25 == 0)
+        {
+            tracing::info!(
+                fps = format_args!("{fps:.1}"),
+                from = format_args!("{was:.3}"),
+                to = format_args!("{:.3}", g.scale),
+                changes = g.changes,
+                "dynamic object detail distance"
+            );
         }
-        g.frames += 1;
-        if let Some(d) = since {
-            g.times.push(d.as_secs_f32() * 1000.0);
-        }
-        let start = *g.start.get_or_insert(now);
-        let elapsed = now.duration_since(start);
-        if elapsed < WINDOW {
-            return Some(g.scale.to_bits());
-        }
-        let mean_fps = g.frames as f32 / elapsed.as_secs_f32();
-        g.times.sort_by(f32::total_cmp);
-        let median_ms = g.times.get(g.times.len() / 2).copied().unwrap_or(0.0);
-        let fps = if median_ms > 0.0 { 1000.0 / median_ms } else { mean_fps };
-        g.times.clear();
-        g.start = Some(now);
-        g.frames = 0;
-        let was = g.scale;
-        let next = if fps < c.low {
-            // Far under: a bigger step down, never past the floor.
-            let step = if fps < c.low - 3.0 { 0.87 } else { 0.93 };
-            (was * step).max(c.min)
-        } else if fps > c.high {
-            (was * 1.08).min(c.max)
-        } else {
-            was
-        };
-        if (next - was).abs() > 1e-4 {
-            g.scale = next;
-            g.changes += 1;
-            if g.changes <= 30 || g.changes % 25 == 0 {
-                tracing::info!(
-                    fps = format_args!("{fps:.1}"),
-                    from = format_args!("{was:.3}"),
-                    to = format_args!("{next:.3}"),
-                    changes = g.changes,
-                    "dynamic object detail distance"
-                );
+        Some(if scene { c.max.max(g.scale) } else { g.scale }.to_bits())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const C: Config = Config { low: 28.0, high: 32.0, min: 0.5, max: 0.75 };
+
+        /// `seconds` of frames of `ms` with `draws` each, from `at` on: the scale at their end.
+        fn run(g: &mut Gov, at: &mut Instant, drawn: &mut u64, seconds: u64, ms: u64, draws: u64) -> f32 {
+            for _ in 0..seconds * 1000 / ms {
+                *at += Duration::from_millis(ms);
+                *drawn += draws;
+                let world = g.world(*drawn);
+                g.frame(C, *at, world);
             }
+            g.scale
         }
-        Some(g.scale.to_bits())
+
+        #[test]
+        fn a_menu_neither_raises_nor_lowers_the_distance() {
+            let (mut g, mut at, mut drawn) = (Gov::new(0.75), Instant::now(), 0);
+            assert_eq!(run(&mut g, &mut at, &mut drawn, 10, 77, 5000), 0.5, "13 FPS in the world");
+            assert_eq!(run(&mut g, &mut at, &mut drawn, 60, 14, 387), 0.5, "the map at 69");
+            assert_eq!(run(&mut g, &mut at, &mut drawn, 20, 100, 1), 0.5, "a load");
+            assert_eq!(run(&mut g, &mut at, &mut drawn, 10, 77, 1409), 0.5);
+            assert_eq!(g.changes, 3);
+            // A fast place of the world raises it, a slow menu leaves it there.
+            assert_eq!(run(&mut g, &mut at, &mut drawn, 20, 14, 2000), 0.75);
+            assert_eq!(run(&mut g, &mut at, &mut drawn, 20, 77, 200), 0.75);
+        }
+
+        #[test]
+        fn the_window_begins_with_the_first_frame_of_the_world() {
+            let (mut g, mut at, mut drawn) = (Gov::new(0.5), Instant::now(), 0);
+            run(&mut g, &mut at, &mut drawn, 5, 14, 300);
+            assert_eq!((g.start, g.frames), (None, 0));
+            run(&mut g, &mut at, &mut drawn, 1, 1000, 4000);
+            assert_eq!((g.start, g.frames), (Some(at), 0));
+            run(&mut g, &mut at, &mut drawn, 1, 50, 4000);
+            assert_eq!(g.frames, 20);
+        }
+
+        #[test]
+        fn a_frame_whose_draws_fall_into_the_next_is_still_the_worlds() {
+            let mut g = Gov::new(0.5);
+            let mut drawn = 0;
+            let seen: Vec<bool> = [0, 3000, 200, 2600, 100, 2700, 1400, 1400]
+                .map(|draws| {
+                    drawn += draws;
+                    g.world(drawn)
+                })
+                .to_vec();
+            assert_eq!(seen, [false, false, false, true, true, true, true, true]);
+        }
     }
 }
 
@@ -969,6 +1074,67 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
     }
 }
 
+/// The title's settings for shadows it traces: of the sun, of lamps, of distant lamps, of people and cars.
+const TRACED_SHADOWS: [&str; 4] =
+    ["rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows"];
+
+/// Whether the title gets the least of [`TRACED_SHADOWS`] whatever was chosen: where its rays are walked in software
+/// (`LARP_SOFT_RT`) they meet nothing, so what it traces has no shadow, and it asks less of the maps it draws in their
+/// place. (With `LARP_SOFT_RT_VOXELS` a few programs march a coarse grid of the scene, and are held all the same.)
+/// `LARP_RT_SHADOWS_HELD=0` gives it what was chosen.
+fn shadows_held() -> bool {
+    static HELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HELD.get_or_init(|| {
+        larp_gpu::list::soft_rt() && !std::env::var("LARP_RT_SHADOWS_HELD").is_ok_and(|v| v.trim() == "0")
+    })
+}
+
+/// The most the title gets of option `key` while its rays find nothing: "low" of the two with a quality, "off" of the
+/// two switches; none for every other option.
+fn most_without_rays(key: &str) -> Option<f64> {
+    TRACED_SHADOWS.contains(&key).then_some(0.0)
+}
+
+/// The title's own value of option `key` once an apply's block holds `was`, `kept` being the one known so far: a
+/// block that holds what we left of it ([`hold_shadows`]) says nothing new.
+fn own_value(key: &str, kept: Option<f64>, was: f64, held: bool) -> f64 {
+    match (kept, most_without_rays(key)) {
+        (Some(kept), Some(most)) if held && kept > most && was == most => kept,
+        _ => was,
+    }
+}
+
+/// Lowers [`TRACED_SHADOWS`] in `block` to the most the title gets of them, whoever chose more; the options it lowered.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn hold_shadows(block: *mut u8) -> Vec<&'static str> {
+    let mut lowered = Vec::new();
+    for def in SETTINGS {
+        let Some(most) = most_without_rays(def.key) else { continue };
+        // SAFETY: the caller's block; the target is a field of it (the table).
+        unsafe {
+            if get(block, def.target).is_some_and(|v| v > most) {
+                put(block, def.target, most);
+                lowered.push(def.key);
+            }
+        }
+    }
+    lowered
+}
+
+/// What `block` holds of [`TRACED_SHADOWS`], in their order.
+///
+/// # Safety
+/// `block` must be a settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn traced_shadows(block: *const u8) -> [u32; 4] {
+    TRACED_SHADOWS.map(|key| {
+        let def = SETTINGS.iter().find(|def| def.key == key);
+        // SAFETY: as above.
+        def.and_then(|def| unsafe { get(block, def.target) }).map_or(u32::MAX, |v| v as u32)
+    })
+}
+
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
@@ -997,7 +1163,7 @@ pub unsafe fn applying(block: *mut u8) {
                     || o.title.is_none()
                     || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
                 {
-                    o.title = Some(was);
+                    o.title = Some(own_value(o.def.key, o.title, was, shadows_held()));
                 }
             }
             Some(v) => {
@@ -1034,6 +1200,15 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    if shadows_held() {
+        // SAFETY: the caller's block, writable.
+        let lowered = unsafe { hold_shadows(block) };
+        if first && !lowered.is_empty() {
+            ours.push(format!("the least of {}, as rays are off (LARP_RT_SHADOWS_HELD=0 leaves them)", lowered.join(", ")));
+        }
+    }
+    // (For the line about shadows. SAFETY: the caller's block.)
+    larp_gpu::list::shadow_settings(unsafe { traced_shadows(block) });
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
@@ -1324,6 +1499,13 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
+    if shadows_held() && !given.is_empty() {
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        let lowered = unsafe { hold_shadows(block) };
+        if !lowered.is_empty() {
+            given.push(format!("the least of {}, as rays are off", lowered.join(", ")));
+        }
+    }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1375,6 +1557,47 @@ mod tests {
             assert_eq!(opt.text(Some(i)), expected);
             assert_eq!(opt.def.choices[i].text, "off");
         }
+    }
+
+    #[test]
+    fn traced_shadows_get_the_least_and_every_other_field_stays() {
+        let of = |key: &str| SETTINGS.iter().find(|def| def.key == key).unwrap();
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = block.as_mut_ptr();
+        unsafe {
+            put(b, of("rt_directional_shadows").target, 2.0);
+            put(b, of("rt_dynamic_shadows").target, 1.0);
+            put(b, of("lod_scale").target, 1.5);
+            assert_eq!(traced_shadows(b), [2, 0, 0, 1]);
+            assert_eq!(hold_shadows(b), ["rt_directional_shadows", "rt_dynamic_shadows"]);
+            assert_eq!(traced_shadows(b), [0; 4]);
+            assert_eq!(get(b, of("lod_scale").target), Some(1.5));
+            assert!(hold_shadows(b).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_titles_own_value_is_not_what_we_left_of_it() {
+        let key = "rt_local_shadows";
+        assert_eq!(own_value(key, None, 2.0, true), 2.0);
+        // Our own block comes back.
+        assert_eq!(own_value(key, Some(2.0), 0.0, true), 2.0);
+        // The title chose another.
+        assert_eq!(own_value(key, Some(2.0), 1.0, true), 1.0);
+        assert_eq!(own_value(key, Some(2.0), 0.0, false), 0.0);
+        assert_eq!(own_value("shadow_quality", Some(2.0), 0.0, true), 0.0);
+    }
+
+    #[test]
+    fn a_choice_above_the_least_is_said_to_be_lowered() {
+        let def = SETTINGS.iter().find(|def| def.key == "rt_directional_shadows").unwrap();
+        let high = def.choices.iter().position(|c| c.value > 0.0).unwrap();
+        let low = def.choices.iter().position(|c| c.value == 0.0).unwrap();
+        let opt = |wanted, title| Opt { def, wanted, running: wanted, queued: None, title, env: None };
+        assert!(opt(Some(high), Some(0.0)).lowered(true) && !opt(Some(high), Some(0.0)).lowered(false));
+        assert!(!opt(Some(low), Some(2.0)).lowered(true));
+        // Left alone, the title's own value counts.
+        assert!(opt(None, Some(2.0)).lowered(true) && !opt(None, None).lowered(true));
     }
 
     #[test]
