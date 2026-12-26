@@ -177,10 +177,14 @@ fn verdict<'a>(view: &'a PerfView, full: &Full) -> Option<(&'a str, Tone)> {
         return Some((limit.headline.as_str(), if limit.urgent { Tone::Warning } else { Tone::Plain }));
     }
     let busy = full.cpu.is_some_and(|cpu| cpu.pc >= 90.0 || cpu.busiest_thread.is_some_and(|v| v >= 90.0));
+    // At least half of the time the card had nothing to do went by in waiting for the frame's turn.
+    let held = |card: f32| full.held_percent.is_some_and(|held| held >= (100.0 - card) / 2.0);
     let (english, russian) = match full.gpu_percent.filter(|v| v.is_finite()) {
         Some(card) if card >= 90.0 => ("The card is the limit", "Упирается в видеокарту"),
-        _ if busy => ("The processor is the limit", "Упирается в процессор"),
-        Some(_) => ("There is room to spare", "Есть запас"),
+        Some(card) if held(card) => ("The frame cap holds it", "Держит предел кадров"),
+        // (Whatever the processor's load: the busiest thread of the game's took half of a core where the frame was theirs.)
+        Some(_) => ("The processor is the limit", "Упирается в процессор"),
+        None if busy => ("The processor is the limit", "Упирается в процессор"),
         None => return None,
     };
     Some((if view.russian { russian } else { english }, Tone::Plain))

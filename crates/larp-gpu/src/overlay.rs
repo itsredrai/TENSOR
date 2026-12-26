@@ -25,6 +25,14 @@ pub const VERSION: &str = match option_env!("TENSOR_VERSION") {
     None => "dev",
 };
 
+/// The queue a list with panels runs on: the title's graphics queue, or the one that shows generated pictures
+/// (`crate::lightshow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    Graphics,
+    Pictures,
+}
+
 /// A panel as its owner filled it in.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Panel {
@@ -347,6 +355,12 @@ fn picture(
 }
 
 pub(crate) use copy::record;
+
+/// TENSOR: what the panels hold and none of them needs any more goes back. Once a second.
+pub(crate) fn second() {
+    glass::give_back();
+}
+
 use copy::{CornerOutput, Prepared, prepare_corner};
 
 /// The way of the drawn panel into the back buffer (D3D12).
@@ -356,7 +370,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{DARK, GROUND, Notice, PLACES, Panel, Picture, Place, SLOTS, Texel, draw, encode, fit, glass, perf, picture, settings};
+    use super::{DARK, GROUND, Lane, Notice, PLACES, Panel, Picture, Place, SLOTS, Texel, draw, encode, fit, glass, perf, picture, settings};
 
     /// A place's drawn panel, for one output, and the number of the panel in
     /// it. A changed panel is drawn into a new upload buffer; the one before
@@ -513,6 +527,7 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
+        lane: Lane,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
         let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
@@ -520,7 +535,7 @@ mod copy {
             .iter()
             // The menu stands where the progress lies: a notice would lie across its words.
             .filter(|&&place| shown(place) && !(place == Place::Top && shown(Place::Foot)))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, lane))
             .flatten()
             .collect();
         (!buffers.is_empty()).then_some(buffers)
@@ -537,10 +552,11 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        lane: Lane,
     ) -> Option<Vec<ID3D12Resource>> {
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn((width, height, format))?;
-            return record_prepared(host, list, back, format, [width, height], place, &ready);
+            return record_prepared(host, list, back, format, [width, height], place, &ready, lane);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
@@ -563,9 +579,10 @@ mod copy {
             d.panel = Some(Prepared { foot: foot.is_some(), ..prepare(host, picture, format, texel, inset, scale)? });
             d.number = number;
         }
-        record_prepared(host, list, back, format, [width, height], place, d.panel.as_ref()?)
+        record_prepared(host, list, back, format, [width, height], place, d.panel.as_ref()?, lane)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_prepared(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -574,6 +591,7 @@ mod copy {
         [width, height]: [u32; 2],
         place: Place,
         panel: &Prepared,
+        lane: Lane,
     ) -> Option<Vec<ID3D12Resource>> {
         let Prepared { buffer, footprint, inset, foot, way } = panel;
         let inset = *inset;
@@ -589,11 +607,11 @@ mod copy {
         let parts = match way {
             Way::Copy(parts) => parts,
             Way::Glass(panes, unit) => {
-                let ink = glass::Ink { buffer, pitch: f.RowPitch, at: [x, y, f.Width, f.Height], panes, unit: *unit, sheer: false };
+                let ink = glass::Ink { buffer, pitch: f.RowPitch, at: [x, y, f.Width, f.Height], panes, unit: *unit, sheer: false, lane };
                 return glass::record(host, list, back, format, [width, height], &ink);
             }
             Way::Sheer => {
-                let ink = glass::Ink { buffer, pitch: f.RowPitch, at: [x, y, f.Width, f.Height], panes: &[], unit: 1.0, sheer: true };
+                let ink = glass::Ink { buffer, pitch: f.RowPitch, at: [x, y, f.Width, f.Height], panes: &[], unit: 1.0, sheer: true, lane };
                 return glass::record(host, list, back, format, [width, height], &ink);
             }
         };

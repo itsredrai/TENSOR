@@ -35,6 +35,7 @@ pub(super) const WORDS: Words = Words {
     waits_now: "Waits for a restart, now {}.",
     restart: "Applies after a restart of the game.",
     broken: "On, but not working.",
+    no_rays: "Rays are off, so low is used. Your choice is kept.",
     trouble,
     most_generated: "No more than {} works here.",
     little_memory: "Stutters with {}\u{a0}GB of video memory.",
@@ -78,7 +79,7 @@ fn imported(settings: usize, keys: usize) -> String {
 
 fn trouble(trouble: Trouble) -> &'static str {
     match trouble {
-        Trouble::NoUpscaler => "It did not start here, the game stretches the picture itself. Choose another upscaler.",
+        Trouble::NoUpscaler => "It did not start here, TENSOR's upscaler runs in its place.",
         Trouble::NoNative => "This mode is not available here, Quality is used.",
         Trouble::NoReflex => "It needs an NVIDIA card and a recent driver.",
         Trouble::ReflexPaused => "Paused while XeSS generates frames.",
@@ -179,7 +180,7 @@ const OPTIONS: &[Text] = &[
     ("resolution", "Resolution", "The size of the picture on the screen."),
     ("display_mode", "Window mode", "Borderless fills the whole screen. Alt+Enter switches it while playing."),
     ("hdr", "HDR", "Brighter light and deeper shadows, on an HDR display."),
-    ("frame_rate", "Frame-rate cap", "The game shows no more frames a second than this. With a cap it runs more evenly."),
+    ("frame_rate", "Frame-rate cap", "The most real frames a second, generated ones come on top. With a cap it runs more evenly."),
     ("upscaler", "Upscaler", "Stretches a small picture to the screen. DLSS needs an RTX card, TENSOR is the lightest."),
     ("upscaler_mode", "Upscaler mode", "How much smaller than the screen the game draws. A lower mode gives more FPS."),
     ("upscaler_sharpening", "Sharpness", "Brings out edges after upscaling. Too much of it leaves halos."),

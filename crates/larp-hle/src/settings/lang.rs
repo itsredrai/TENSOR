@@ -10,7 +10,7 @@ pub(super) type Text = (&'static str, &'static str, &'static str);
 /// Why an option that is on does nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trouble {
-    /// The upscaler chosen did not start: the title's own runs.
+    /// The upscaler chosen did not start: TENSOR's runs.
     NoUpscaler,
     /// The native mode is not to be had: "quality" runs.
     NoNative,
@@ -88,6 +88,8 @@ pub(super) struct Words {
     pub waits_now: &'static str,
     pub restart: &'static str,
     pub broken: &'static str,
+    /// Above a setting for traced shadows that gets its least, as rays are off.
+    pub no_rays: &'static str,
     pub trouble: fn(Trouble) -> &'static str,
     pub little_memory: &'static str,
     /// The generator makes fewer frames than asked for.
@@ -236,6 +238,10 @@ mod tests {
             }
             let sizes = fill(w.sizes, &["2560×1440", "3840×2160"]);
             fits("sizes", "", "", &sizes);
+            for def in SETTINGS.iter().filter(|def| super::super::TRACED_SHADOWS.contains(&def.key)) {
+                let (name, about) = Words::find(w.options, def.key).unwrap_or((def.label, def.about));
+                fits(def.key, name, w.no_rays, about);
+            }
             for trouble in Trouble::ALL {
                 fits("trouble", "", w.broken, (w.trouble)(trouble));
             }

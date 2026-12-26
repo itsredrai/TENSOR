@@ -55,6 +55,8 @@ pub struct FrameGeneration {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Full {
     pub gpu_percent: Option<f32>,
+    /// Of a frame's time, in percent: what it stood waiting for its turn (a frame cap, Reflex, the screen).
+    pub held_percent: Option<f32>,
     pub copied_mb: Option<f32>,
     pub cpu: Option<Cpu>,
     pub ram: u64,
@@ -214,17 +216,20 @@ mod tests {
 
     #[test]
     fn what_is_not_known_has_no_row() {
-        let verdict = |card, thread| {
+        let verdict = |card, held, thread| {
             let mut v = whole();
             let full = v.full.as_mut().unwrap();
-            full.gpu_percent = card;
+            (full.gpu_percent, full.held_percent) = (card, held);
             full.cpu.as_mut().unwrap().busiest_thread = thread;
             texts(&v)[4].clone()
         };
-        assert_eq!(verdict(Some(40.0), None), "Есть запас");
-        assert_eq!(verdict(Some(40.0), Some(95.0)), "Упирается в процессор");
-        assert_eq!(verdict(None, Some(95.0)), "Упирается в процессор");
-        assert_eq!(verdict(None, None), "Процессор");
+        // The game's frame is a chain of threads, each of which rests at times: none need be at its end.
+        assert_eq!(verdict(Some(40.0), None, None), "Упирается в процессор");
+        assert_eq!(verdict(Some(40.0), Some(10.0), Some(95.0)), "Упирается в процессор");
+        assert_eq!(verdict(Some(40.0), Some(35.0), Some(54.0)), "Держит предел кадров");
+        assert_eq!(verdict(Some(93.0), Some(6.0), Some(95.0)), "Упирается в видеокарту");
+        assert_eq!(verdict(None, None, Some(95.0)), "Упирается в процессор");
+        assert_eq!(verdict(None, None, None), "Процессор");
         let v = PerfView { full: Some(Box::default()), ..PerfView::default() };
         let layout = Layout::new(&v);
         assert!(layout.items.is_empty() && layout.window.is_none());

@@ -98,13 +98,16 @@ pub(crate) fn presented_more(n: u64) {
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
 /// the first): the card's busy share in percent, and the megabytes of title
-/// memory a frame copied.
+/// memory a frame copied. TENSOR: and the share of the frame's time it stood
+/// waiting for its turn.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+static HELD: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
+pub(crate) fn second(busy_percent: f64, held_percent: f64, copied_mb: f64) {
     BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
+    HELD.store((held_percent as f32).to_bits(), Ordering::Relaxed);
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
@@ -342,7 +345,7 @@ mod sampler {
     use larp_overlay::perf::{Cpu, FrameGeneration, FrameWarp, Full, Lows, Pipelines};
 
     use super::super::{CornerOutput, Panel, PerfView, Place as OverlayPlace, Prepared, VERSION, mark_shown, prepare_corner, vram};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
+    use super::{BUSY, COPIED, HELD, Ordering, PRESENTS, Size, TOGGLES, toggles};
 
     /// The frames the graph shows.
     const GRAPH: usize = 240;
@@ -631,8 +634,8 @@ mod sampler {
 
     /// The expanded panel's figures: the card, the processors, memory and the pipelines.
     fn full() -> Full {
-        let [busy, copied] =
-            [&BUSY, &COPIED].map(|v| Some(f32::from_bits(v.load(Ordering::Relaxed))).filter(|v| !v.is_nan()));
+        let [busy, held, copied] =
+            [&BUSY, &HELD, &COPIED].map(|v| Some(f32::from_bits(v.load(Ordering::Relaxed))).filter(|v| !v.is_nan()));
         let shared = crate::host::host()
             .and_then(|h| h.video_memory_groups())
             .map(|[_, g]| (g[1], g[0]))
@@ -641,6 +644,7 @@ mod sampler {
 
         Full {
             gpu_percent: busy,
+            held_percent: held,
             copied_mb: copied,
             cpu: super::cpu_percent().map(|(own, pc, busiest_thread)| Cpu { own, pc, busiest_thread }),
             ram: crate::host::private_resident(),

@@ -379,11 +379,12 @@ fn can_answer(upscaler: u32) -> bool {
     tests::BROKEN.with(|broken| broken.get() != Some(upscaler))
 }
 
-/// What upscales: the one asked for, or the title's own where that one cannot start; else the one
-/// the layer took ([`larp_gpu::dlss`]'s numbers).
+/// What upscales: the one asked for, or TENSOR's where that one cannot start, or the title's own where
+/// neither can; else the one the layer took ([`larp_gpu::dlss`]'s numbers).
 fn upscaler(s: &State) -> u32 {
     match number_of(s, "upscaler") {
         Some(v) if can_answer(v as u32) => v as u32,
+        Some(_) if can_answer(larp_gpu::dlss::LIGHT) => larp_gpu::dlss::LIGHT,
         Some(_) => larp_gpu::dlss::OWN,
         None => larp_gpu::dlss::upscaler(),
     }
@@ -1124,6 +1125,9 @@ fn option_top(s: &State, o: usize, w: &Words) -> Top {
     if let Some(trouble) = trouble(s, o) {
         return Top::new(Tone::Warning, w.broken, (w.trouble)(trouble));
     }
+    if opt.lowered(super::shadows_held()) {
+        return Top::new(Tone::Warning, w.no_rays, about);
+    }
     if opt.env.is_some() {
         return Top::new(Tone::Plain, w.fixed, about);
     }
@@ -1485,9 +1489,18 @@ mod tests {
             assert_eq!(there(&s, "upscaler_sharpener"), dlss, "{upscaler}");
             assert_eq!(there(&s, "ray_reconstruction"), dlss, "{upscaler}");
         }
-        // One that cannot start leaves the game's own, and its rows.
+        // For one that cannot start TENSOR's runs, and has its rows.
         BROKEN.set(Some(larp_gpu::dlss::DLSS));
         set(&mut s, "upscaler", "dlss");
+        for key in ["upscaler_mode", "upscaler_sharpening"] {
+            assert!(there(&s, key), "{key}");
+        }
+        for key in ["scaling_mode", "upscaler_sharpener", "ray_reconstruction"] {
+            assert!(!there(&s, key), "{key}");
+        }
+        // Where that one cannot either, the game's own is left.
+        BROKEN.set(Some(larp_gpu::dlss::LIGHT));
+        set(&mut s, "upscaler", "tensor");
         assert!(there(&s, "scaling_mode"));
         for key in ["upscaler_mode", "upscaler_sharpening", "upscaler_sharpener", "ray_reconstruction"] {
             assert!(!there(&s, key), "{key}");
@@ -1600,8 +1613,8 @@ mod tests {
         for _ in 0..20 {
             act_on(&mut s, RIGHT);
         }
-        assert_eq!(s.opts[o].text(s.opts[o].wanted), "120");
-        assert!(std::fs::read_to_string(dir.join("settings.ini")).unwrap().contains("frame_rate = 120"));
+        assert_eq!(s.opts[o].text(s.opts[o].wanted), "240");
+        assert!(std::fs::read_to_string(dir.join("settings.ini")).unwrap().contains("frame_rate = 240"));
         // A line the launcher changed meanwhile is kept.
         let path = dir.join("settings.ini");
         let text = std::fs::read_to_string(&path).unwrap().replace("motion_blur = default", "motion_blur = off");
@@ -1609,12 +1622,12 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         act_on(&mut s, LEFT);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("motion_blur = off") && text.contains("frame_rate = 90"));
-        assert_eq!(s.opts[o].text(s.opts[o].wanted), "90");
+        assert!(text.contains("motion_blur = off") && text.contains("frame_rate = 165"));
+        assert_eq!(s.opts[o].text(s.opts[o].wanted), "165");
         // A value the launcher fixes is not changed.
         s.opts[o].env = Some(("60".into(), 60.0));
         act_on(&mut s, LEFT);
-        assert_eq!(s.opts[o].text(s.opts[o].wanted), "90");
+        assert_eq!(s.opts[o].text(s.opts[o].wanted), "165");
         let v = view(&s, &ru::WORDS);
         assert!(matches!(&v.rows[v.selected], Row::Setting(row) if row.control == Control::Fixed("60".into())));
         s.opts[o].env = None;
@@ -1633,7 +1646,7 @@ mod tests {
     fn the_arrows_of_a_value_say_where_its_scale_ends() {
         let mut s = state_of(std::path::Path::new("."));
         go_to(&mut s, "frame_rate");
-        for (text, ends) in [("default", (false, true)), ("60", (true, true)), ("120", (true, false))] {
+        for (text, ends) in [("default", (false, true)), ("120", (true, true)), ("240", (true, false))] {
             set(&mut s, "frame_rate", text);
             let v = view(&s, &ru::WORDS);
             let Row::Setting(Setting { control: Control::Choice { less, more, .. }, .. }) = &v.rows[v.selected] else { panic!() };

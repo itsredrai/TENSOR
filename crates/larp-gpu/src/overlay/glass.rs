@@ -2,7 +2,15 @@
 //! drawn back inside the panel's panes with what the panel shows over it. A sheer panel only covers the frame: one draw.
 //!
 //! Two presents may be on their way at once, on different queues, so each draw has a set of textures no list holds. Their
-//! caller keeps them until the list has run, and a set held by nobody but the pool is free again.
+//! caller keeps them until the list has run, and a set held by nobody but the pool is free again. TENSOR: a free set no
+//! draw took for [`UNUSED`] is given back ([`give_back`]), whether panels are drawn or not. The menu alone took 73 to 85 MB
+//! of the card, as many sets as presents were on their way in each height it had, and the sets stayed when it was closed:
+//! only a draw looked for old ones.
+//!
+//! TENSOR: a list leaves nothing in a set that a later one reads, and those of one queue run one after the other, each
+//! behind barriers for all three textures. So the lists of one queue ([`Lane`]) share a set of a size, however many of them
+//! are on their way: with five pictures shown for each of the title's the menu had 18 sets of a size, 85 MB, at each
+//! opening, on a card that is full, and what they pushed out did not come back.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -11,6 +19,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::Lane;
 use crate::host::transition;
 
 const SOURCE: &str = include_str!("glass.hlsl");
@@ -26,6 +35,12 @@ const SMALL: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const STEP: u32 = 64;
 /// A free set goes after so many draws without it.
 const IDLE: u64 = 600;
+/// TENSOR: and after so long without a draw.
+const UNUSED: std::time::Duration = std::time::Duration::from_secs(3);
+/// `LARP_GLASS_GIVE_BACK=0` (a live switch): only the draws are counted, as before.
+static GIVES_BACK: crate::live::Live = crate::live::Live::new("LARP_GLASS_GIVE_BACK", true);
+/// `LARP_GLASS_SHARED=0` (a live switch): a set for every list on its way, as before.
+static SHARED: crate::live::Live = crate::live::Live::new("LARP_GLASS_SHARED", true);
 
 /// A panel's picture in the PC's memory, eight bits a channel, premultiplied, red first.
 pub(super) struct Ink<'a> {
@@ -38,6 +53,8 @@ pub(super) struct Ink<'a> {
     pub unit: f32,
     /// The frame under it stays sharp.
     pub sheer: bool,
+    /// The queue the list runs on.
+    pub lane: Lane,
 }
 
 #[repr(C)]
@@ -72,7 +89,16 @@ struct Set {
     /// Views of the copy and the small ones, in that order.
     views: ID3D12DescriptorHeap,
     targets: ID3D12DescriptorHeap,
+    /// The queue of the lists that hold it, if any does.
+    lane: Lane,
     used: u64,
+    used_at: std::time::Instant,
+}
+
+/// The bytes of a set for a part of `size`, four a pixel in the copy.
+fn bytes(size: [u32; 2]) -> u64 {
+    let pixels = |size: [u32; 2]| u64::from(size[0]) * u64::from(size[1]);
+    pixels(size) * 4 + pixels(size.map(|side| side.div_ceil(SMALLER))) * 2 * 8
 }
 
 fn texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, target: bool) -> windows::core::Result<ID3D12Resource> {
@@ -98,7 +124,7 @@ fn texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, target: b
 }
 
 impl Set {
-    fn new(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<Set> {
+    fn new(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, lane: Lane) -> windows::core::Result<Set> {
         let smaller = size.map(|side| side.div_ceil(SMALLER));
         let copy = texture(device, size, format, false)?;
         let small = [texture(device, smaller, SMALL, true)?, texture(device, smaller, SMALL, true)?];
@@ -124,7 +150,7 @@ impl Set {
                 device.CreateRenderTargetView(texture, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + i * step });
             }
         }
-        Ok(Set { size, format, copy, small, views, targets, used: 0 })
+        Ok(Set { size, format, copy, small, views, targets, lane, used: 0, used_at: std::time::Instant::now() })
     }
 
     /// Whether no list holds it.
@@ -133,8 +159,47 @@ impl Set {
     }
 }
 
+/// Whether a list of `lane` may take a set that lists of `held` hold (`free`: none does).
+fn may_take(free: bool, held: Lane, lane: Lane, shared: bool) -> bool {
+    free || shared && held == lane
+}
+
 /// The sets, and how many draws there were.
 static SETS: Mutex<(Vec<Set>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// TENSOR: lets go of the free sets no draw took for [`UNUSED`]. Once a second.
+pub(super) fn give_back() {
+    if !GIVES_BACK.on() {
+        return;
+    }
+    let mut gone = Vec::new();
+    let left = {
+        let mut sets = SETS.lock().unwrap_or_else(|e| e.into_inner());
+        let sets = &mut sets.0;
+        if sets.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < sets.len() {
+            if sets[i].used_at.elapsed() >= UNUSED && sets[i].free() {
+                gone.push(sets.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        sets.len()
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let freed: u64 = gone.iter().map(|set| bytes(set.size)).sum();
+    tracing::info!(
+        sets = gone.len(),
+        mb = freed >> 20,
+        left,
+        "panels: textures of their glass no panel needed are given back (LARP_GLASS_GIVE_BACK)"
+    );
+}
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -319,10 +384,12 @@ pub(super) fn record(
     *draws += 1;
     let now = *draws;
     sets.retain(|set| now - set.used < IDLE || !set.free());
-    let i = match sets.iter().position(|set| set.size == size && set.format == format && set.free()) {
+    let shared = SHARED.on();
+    let fits = |set: &Set| set.size == size && set.format == format && may_take(set.free(), set.lane, ink.lane, shared);
+    let i = match sets.iter().position(fits) {
         Some(i) => i,
         None => {
-            let made = Set::new(&host.device, size, format)
+            let made = Set::new(&host.device, size, format, ink.lane)
                 .inspect_err(|e| tracing::warn!(error = %e, "panels: no textures for their glass"))
                 .ok()?;
             sets.push(made);
@@ -330,7 +397,9 @@ pub(super) fn record(
         }
     };
     let set = &mut sets[i];
+    set.lane = ink.lane;
     set.used = now;
+    set.used_at = std::time::Instant::now();
 
     let mut params = Params {
         part: from.map(|v| v as f32),
@@ -359,7 +428,8 @@ pub(super) fn record(
     const TO: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
     let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; the frame in the state the caller says and the set in its state of rest, where this leaves
-    // them; no list that still runs holds the set, and the caller keeps it and the picture until this one has run.
+    // them; the lists that hold the set run on this one's queue, before it or after, and the caller keeps it and the
+    // picture until this one has run.
     unsafe {
         let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         let views = set.views.GetGPUDescriptorHandleForHeapStart().ptr;
@@ -466,6 +536,22 @@ mod tests {
     }
 
     #[test]
+    fn lists_of_one_queue_share_a_set() {
+        use Lane::{Graphics, Pictures};
+        assert!(may_take(false, Pictures, Pictures, true) && may_take(false, Graphics, Graphics, true));
+        assert!(!may_take(false, Graphics, Pictures, true) && !may_take(false, Pictures, Graphics, true), "two queues at once");
+        assert!(may_take(true, Graphics, Pictures, true));
+        // The switch off: only one no list holds.
+        assert!(!may_take(false, Pictures, Pictures, false) && may_take(true, Graphics, Pictures, false));
+    }
+
+    #[test]
+    fn a_set_for_the_menu_takes_five_megabytes() {
+        assert_eq!(bytes([1216, 1024]), 1216 * 1024 * 4 + 152 * 128 * 16);
+        assert_eq!(bytes([1216, 1024]) >> 20, 5);
+    }
+
+    #[test]
     fn the_programs_compile_and_the_constants_fit() {
         use windows::core::s;
         for (entry, target) in [
@@ -488,7 +574,7 @@ mod tests {
         use larp_overlay::Vram;
         use larp_overlay::perf::{Cpu, FrameGeneration, Full, Lows};
         use crate::overlay::settings::{Control, Row, Setting};
-        use crate::overlay::{Notice, PerfView, SettingsView, record, show, show_at_top, show_in_corner};
+        use crate::overlay::{Lane, Notice, PerfView, SettingsView, record, show, show_at_top, show_in_corner};
         let size = std::env::var("LARP_TEST_SIZE").unwrap_or("1920x1080".into());
         let [width, height] = size.split('x').map(|side| side.parse().unwrap()).collect::<Vec<usize>>()[..] else { panic!("{size}") };
         let host = crate::host::host().unwrap();
@@ -529,7 +615,7 @@ mod tests {
                 list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
                 let mut kept = Vec::new();
                 for _ in 0..draws {
-                    kept.extend(record(host, &list, &back, format, width as u32, height as u32));
+                    kept.extend(record(host, &list, &back, format, width as u32, height as u32, Lane::Graphics));
                 }
                 assert_eq!(kept.len(), draws);
                 list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
