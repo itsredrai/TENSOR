@@ -252,6 +252,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
+use crate::stands::{Lock, Of};
 
 mod compaction;
 
@@ -656,10 +657,10 @@ pub(crate) struct Mips {
     store: Store,
 }
 
-static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static MIPS: Lock<Option<Mips>> = Lock::new(Of::Handles, None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIPS.lock();
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -755,7 +756,8 @@ pub(crate) enum Op {
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them. `first`: it waits for no frame's share ([`at_once`]).
-    Shows { handle: u64, hosted: Arc<Hosted>, first: bool },
+    /// `moved`: the same levels in another place ([`compaction`]). `since`: when it was queued.
+    Shows { handle: u64, hosted: Arc<Hosted>, first: bool, moved: bool, since: std::time::Instant },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -765,10 +767,23 @@ unsafe impl Send for Op {}
 enum Part {
     Fills(usize),
     Copies { from: usize, into: usize },
-    Shows { of: usize, first: bool },
+    Shows { of: usize, first: bool, moved: bool },
+}
+
+impl Part {
+    /// Whether it is one of a share's exchanges. One that was only moved looks the same before and after, and
+    /// the compaction has bounds of its own for those: with the shares `by_time` it is none.
+    fn exchanges(self, by_time: bool) -> bool {
+        matches!(self, Part::Shows { moved, .. } if !(moved && by_time))
+    }
 }
 
 impl Op {
+    /// [`Op::Shows`], queued now.
+    fn shows(handle: u64, hosted: Arc<Hosted>, first: bool, moved: bool) -> Op {
+        Op::Shows { handle, hosted, first, moved, since: std::time::Instant::now() }
+    }
+
     /// TENSOR: its part, and what it is of a frame's share ([`FRAME_BYTES`]): the bytes it brings from the
     /// PC's memory; levels copied inside the card go eight times as fast (measured on a GTX 1650).
     fn part(&self) -> (Part, u64) {
@@ -776,15 +791,15 @@ impl Op {
         match self {
             Op::Upload { into, bytes, .. } | Op::GpuUpload { into, bytes, .. } => (Part::Fills(at(into)), *bytes),
             Op::Copy { from, into, bytes, .. } => (Part::Copies { from: at(from), into: at(into) }, bytes / 8),
-            Op::Shows { hosted, first, .. } => (Part::Shows { of: at(hosted), first: *first }, 0),
+            Op::Shows { hosted, first, moved, .. } => (Part::Shows { of: at(hosted), first: *first, moved: *moved }, 0),
         }
     }
 }
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static OPS: Lock<Vec<Op>> = Lock::new(Of::Ops, Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.lock().extend(ops);
 }
 
 /// TENSOR: finer levels of textures on the screen already go out in shares, one a frame. The title
@@ -796,6 +811,18 @@ static SHARES: crate::live::Live = crate::live::Live::new("LARP_STREAM_SHARES", 
 /// so that the queue ends however fast the title streams.
 const FRAME_BYTES: u64 = 16 << 20;
 const FRAME_EXCHANGES: usize = 24;
+/// The share is a frame's of this length at most, and one that lasts longer gets as much more, up to three times.
+/// (Driving at 13 FPS on a GTX 1650 some three submissions in four left levels that were there already for a
+/// frame of 75 ms more, and the bytes that passed say it was for the 24 exchanges.) `LARP_STREAM_SHARES_TIME=0`:
+/// the same share whatever the frame lasts, and the textures the compaction moves count as exchanges.
+static BY_TIME: crate::live::Live = crate::live::Live::new("LARP_STREAM_SHARES_TIME", true);
+/// Behind a cut of a scene ([`crate::cuts`]) all that waits goes out at once for so long: every texture of the shot is
+/// new, and one frame that is longer shows less there. (In a recorded montage levels that were there waited up to
+/// 159 ms for their share.) `LARP_STREAM_SHARES_CUT=0`: in shares there too.
+static AT_CUTS: crate::live::Live = crate::live::Live::new("LARP_STREAM_SHARES_CUT", true);
+const BEHIND_CUT: std::time::Duration = std::time::Duration::from_millis(1500);
+const FRAME_US: u64 = 25_000;
+const FRAME_TIMES: u64 = 3;
 /// A frame that lasts longer counts as the next one: while it loads the title presents nothing.
 const FRAME_LASTS: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -805,27 +832,77 @@ struct Share {
     since: Option<std::time::Instant>,
     bytes: u64,
     exchanges: usize,
+    /// The frame there is and its first drain, and how long the one before it lasted.
+    began: Option<(u64, std::time::Instant)>,
+    lasted: std::time::Duration,
+    /// [`BY_TIME`] as the share began, and whether what ended it was counted.
+    by_time: bool,
+    said: bool,
 }
 
-static SHARE: Mutex<Share> = Mutex::new(Share { frame: 0, since: None, bytes: 0, exchanges: 0 });
+static SHARE: Mutex<Share> = Mutex::new(Share::NEW);
 
 impl Share {
-    /// Begins anew with a new frame, by the `parts` that wait.
-    fn turn(&mut self, frame: u64, now: std::time::Instant, parts: impl Iterator<Item = (Part, u64)>) {
+    const NEW: Share = Share {
+        frame: 0,
+        since: None,
+        bytes: 0,
+        exchanges: 0,
+        began: None,
+        lasted: std::time::Duration::ZERO,
+        by_time: true,
+        said: false,
+    };
+
+    /// Told of every drain, whether anything waits or not: what comes after a quiet time is not to take that
+    /// for one long frame.
+    fn clock(&mut self, frame: u64, now: std::time::Instant) {
+        match self.began {
+            Some((last, _)) if last == frame => {}
+            Some((last, at)) => {
+                // (Frames without a drain between the two share the time.)
+                let frames = frame.saturating_sub(last).clamp(1, 1000) as u32;
+                self.lasted = now.duration_since(at) / frames;
+                self.began = Some((frame, now));
+            }
+            None => self.began = Some((frame, now)),
+        }
+    }
+
+    /// Begins anew with a new frame, by the `parts` that wait, and `by_time` by the time that has passed
+    /// ([`BY_TIME`]).
+    fn turn(&mut self, frame: u64, now: std::time::Instant, by_time: bool, parts: impl Iterator<Item = (Part, u64)>) {
+        self.clock(frame, now);
         if self.frame == frame && self.since.is_some_and(|since| now.duration_since(since) < FRAME_LASTS) {
             return;
         }
+        let passed = match self.since {
+            _ if !by_time => std::time::Duration::ZERO,
+            // (The frame has no end: it has had a share already, and this one is for the time since.)
+            Some(since) if self.frame == frame => now.duration_since(since),
+            _ => self.lasted,
+        };
+        let us = (passed.as_micros() as u64).clamp(FRAME_US, FRAME_US * FRAME_TIMES);
         let (mut bytes, mut exchanges) = (0, 0);
         for (part, weight) in parts {
             bytes += weight;
-            exchanges += usize::from(matches!(part, Part::Shows { .. }));
+            exchanges += usize::from(part.exchanges(by_time));
         }
         *self = Share {
             frame,
             since: Some(now),
-            bytes: FRAME_BYTES.max(bytes / 4),
-            exchanges: FRAME_EXCHANGES.max(exchanges / 4),
+            bytes: (FRAME_BYTES * us / FRAME_US).max(bytes / 4),
+            exchanges: ((FRAME_EXCHANGES as u64 * us / FRAME_US) as usize).max(exchanges / 4),
+            by_time,
+            said: false,
+            ..*self
         };
+    }
+
+    /// With some left waiting: what ended the share ([`BY_BYTES`] or [`BY_EXCHANGES`]), said once for each.
+    fn ended(&mut self) -> Option<usize> {
+        let said = std::mem::replace(&mut self.said, true);
+        (!said).then_some(if self.bytes == 0 { BY_BYTES } else { BY_EXCHANGES })
     }
 
     /// Takes the queue's first ops up to the share, in order: an exchange is behind every copy of its
@@ -839,7 +916,7 @@ impl Share {
             }
             let (part, weight) = part(op);
             self.bytes = self.bytes.saturating_sub(weight);
-            self.exchanges -= usize::from(matches!(part, Part::Shows { .. }));
+            self.exchanges -= usize::from(part.exchanges(self.by_time));
             end += 1;
         }
         let left = queued.split_off(end);
@@ -863,7 +940,7 @@ fn missed(parts: &[Part]) -> Vec<bool> {
     }
     for (missed, part) in missed.iter_mut().zip(parts).rev() {
         *missed = match *part {
-            Part::Shows { of: texture, first } => {
+            Part::Shows { of: texture, first, .. } => {
                 if first {
                     of.insert(texture);
                 }
@@ -881,7 +958,7 @@ fn missed(parts: &[Part]) -> Vec<bool> {
 
 #[cfg(test)]
 mod share_tests {
-    use super::{FRAME_BYTES, FRAME_EXCHANGES, FRAME_LASTS, Part, Share, missed};
+    use super::{BY_BYTES, BY_EXCHANGES, FRAME_BYTES, FRAME_EXCHANGES, FRAME_LASTS, Part, Share, missed};
     use std::time::{Duration, Instant};
 
     const MB: u64 = 1 << 20;
@@ -889,13 +966,81 @@ mod share_tests {
 
     /// An upgrade of a texture on the screen: levels brought, those kept copied over, the exchange.
     fn upgrade(old: usize, new: usize, bytes: u64) -> [Queued; 3] {
-        [(Part::Fills(new), bytes), (Part::Copies { from: old, into: new }, 0), (Part::Shows { of: new, first: false }, 0)]
+        [(Part::Fills(new), bytes), (Part::Copies { from: old, into: new }, 0), shows(new, false)]
+    }
+
+    fn shows(of: usize, first: bool) -> Queued {
+        (Part::Shows { of, first, moved: false }, 0)
     }
 
     fn turned(queued: &[Queued]) -> Share {
-        let mut share = Share { frame: 0, since: None, bytes: 0, exchanges: 0 };
-        share.turn(1, Instant::now(), queued.iter().copied());
+        let mut share = Share::NEW;
+        share.turn(1, Instant::now(), true, queued.iter().copied());
         share
+    }
+
+    /// The share of a frame behind one of `ms`, by the `queued`.
+    fn behind(ms: u64, by_time: bool, queued: &[Queued]) -> Share {
+        let start = Instant::now();
+        let mut share = Share::NEW;
+        share.turn(1, start, by_time, std::iter::empty());
+        share.turn(2, start + Duration::from_millis(ms), by_time, queued.iter().copied());
+        share
+    }
+
+    #[test]
+    fn a_long_frame_has_the_share_of_the_time_it_lasted() {
+        let of = |share: Share| (share.bytes, share.exchanges);
+        assert_eq!(of(behind(75, true, &[])), (3 * FRAME_BYTES, 3 * FRAME_EXCHANGES));
+        assert_eq!(of(behind(50, true, &[])), (2 * FRAME_BYTES, 2 * FRAME_EXCHANGES));
+        assert_eq!(of(behind(10, true, &[])), (FRAME_BYTES, FRAME_EXCHANGES), "never less than one");
+        assert_eq!(of(behind(900, true, &[])), (3 * FRAME_BYTES, 3 * FRAME_EXCHANGES), "nor more than three");
+        assert_eq!(of(behind(75, false, &[])), (FRAME_BYTES, FRAME_EXCHANGES), "switched off");
+        // A hundred small textures at 13 FPS: two frames, where the exchanges alone made it four and more.
+        let all: Vec<Queued> = (0..100).flat_map(|i| upgrade(i, 200 + i, MB / 16)).collect();
+        for (ms, by_time, first) in [(75, true, 72), (10, true, 25), (75, false, 25)] {
+            let mut queued = all.clone();
+            let mut share = behind(ms, by_time, &queued);
+            assert_eq!(share.take(&mut queued, |op| *op).len(), 3 * first, "{ms} ms, {by_time}");
+            assert_eq!((share.ended(), share.ended()), (Some(BY_EXCHANGES), None));
+        }
+        let mut queued: Vec<Queued> = (0..12).flat_map(|i| upgrade(i, 20 + i, 5 * MB)).collect();
+        let mut share = behind(10, true, &queued);
+        share.take(&mut queued, |op| *op);
+        assert_eq!(share.ended(), Some(BY_BYTES));
+    }
+
+    #[test]
+    fn a_quiet_time_is_no_long_frame() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut share = Share::NEW;
+        share.turn(1, start, true, std::iter::empty());
+        // Ten seconds of frames of 10 ms with nothing to send.
+        for frame in 2..1000 {
+            share.clock(frame, at(10 * frame));
+        }
+        share.turn(1000, at(10_000), true, std::iter::empty());
+        assert_eq!(share.bytes, FRAME_BYTES);
+        // Nor do frames that sent nothing at all make one.
+        share.turn(1010, at(10_100), true, std::iter::empty());
+        assert_eq!(share.bytes, FRAME_BYTES);
+        share.turn(1012, at(10_250), true, std::iter::empty());
+        assert_eq!(share.bytes, 3 * FRAME_BYTES);
+    }
+
+    #[test]
+    fn textures_that_only_move_take_no_exchange() {
+        let moves = (0..12usize).flat_map(|i| {
+            let moved = Part::Shows { of: 50 + i, first: false, moved: true };
+            [(Part::Copies { from: i, into: 50 + i }, 0), (moved, 0)]
+        });
+        let all: Vec<Queued> = moves.chain((0..30).flat_map(|i| upgrade(100 + i, 200 + i, 0))).collect();
+        for (by_time, exchanges) in [(true, 12 + FRAME_EXCHANGES), (false, FRAME_EXCHANGES)] {
+            let mut queued = all.clone();
+            let now = behind(10, by_time, &queued).take(&mut queued, |op| *op);
+            assert_eq!(now.iter().filter(|op| matches!(op.0, Part::Shows { .. })).count(), exchanges);
+        }
     }
 
     #[test]
@@ -905,17 +1050,17 @@ mod share_tests {
         let mut out = Vec::new();
         let mut frames = 0;
         let start = Instant::now();
-        let mut share = Share { frame: 0, since: None, bytes: 0, exchanges: 0 };
+        let mut share = Share::NEW;
         while !queued.is_empty() {
             frames += 1;
-            share.turn(frames, start, queued.iter().copied());
+            share.turn(frames, start, true, queued.iter().copied());
             let now = share.take(&mut queued, |op| *op);
             let bytes: u64 = now.iter().map(|op| op.1).sum();
             // (A fourth of the 100 MB, and the texture the share ends in.)
             assert!(bytes <= 30 * MB, "{bytes}");
             out.extend(now);
             // The same frame's next submission takes nothing more.
-            share.turn(frames, start, queued.iter().copied());
+            share.turn(frames, start, true, queued.iter().copied());
             assert!(share.take(&mut queued, |op| *op).is_empty() || queued.is_empty());
         }
         assert_eq!(out, all);
@@ -936,7 +1081,7 @@ mod share_tests {
         queued.extend(upgrade(1, 2, 4 * MB));
         queued.extend(upgrade(8, 9, 4 * MB));
         queued.push((Part::Copies { from: 2, into: 3 }, 0));
-        queued.push((Part::Shows { of: 3, first: true }, 0));
+        queued.push(shows(3, true));
         let mut share = turned(&queued);
         let now = share.take(&mut queued, |op| *op);
         assert_eq!(
@@ -946,43 +1091,59 @@ mod share_tests {
                 (Part::Fills(2), 4 * MB),
                 (Part::Copies { from: 1, into: 2 }, 0),
                 (Part::Copies { from: 2, into: 3 }, 0),
-                (Part::Shows { of: 3, first: true }, 0),
+                shows(3, true),
             ]
         );
-        let mut left = vec![(Part::Shows { of: 2, first: false }, 0)];
+        let mut left = vec![shows(2, false)];
         left.extend(upgrade(8, 9, 4 * MB));
         assert_eq!(queued, left);
-        assert_eq!(missed(&[Part::Fills(1), Part::Shows { of: 1, first: false }]), [false, false]);
+        assert_eq!(missed(&[Part::Fills(1), shows(1, false).0]), [false, false]);
     }
 
     #[test]
     fn a_frame_without_an_end_is_not_waited_for() {
         let now = Instant::now();
-        let mut share = Share { frame: 0, since: None, bytes: 0, exchanges: 0 };
-        share.turn(7, now, std::iter::empty());
-        assert_eq!((share.bytes, share.exchanges), (FRAME_BYTES, FRAME_EXCHANGES));
-        share.bytes = 0;
-        share.turn(7, now + FRAME_LASTS - Duration::from_millis(1), std::iter::empty());
-        assert_eq!(share.bytes, 0);
-        share.turn(7, now + FRAME_LASTS, std::iter::empty());
-        assert_eq!(share.bytes, FRAME_BYTES);
+        for (by_time, next) in [(true, 3 * FRAME_BYTES), (false, FRAME_BYTES)] {
+            let mut share = Share::NEW;
+            share.turn(7, now, by_time, std::iter::empty());
+            assert_eq!((share.bytes, share.exchanges), (FRAME_BYTES, FRAME_EXCHANGES));
+            share.bytes = 0;
+            share.turn(7, now + FRAME_LASTS - Duration::from_millis(1), by_time, std::iter::empty());
+            assert_eq!(share.bytes, 0);
+            share.turn(7, now + FRAME_LASTS, by_time, std::iter::empty());
+            assert_eq!(share.bytes, next);
+        }
     }
 }
 
 /// What waits for the submission about to start, in order (TENSOR: of it the frame's share, [`Share`]).
 pub(crate) fn take() -> Vec<Op> {
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    if queued.is_empty() || !SHARES.on() {
-        SOME_LEFT.store(false, Relaxed);
-        return std::mem::take(&mut *queued);
-    }
+    let mut queued = OPS.lock();
     let mut share = SHARE.lock().unwrap_or_else(|e| e.into_inner());
-    share.turn(crate::frame::current(), std::time::Instant::now(), queued.iter().map(Op::part));
-    let now = share.take(&mut queued, Op::part);
+    // (With the locks held: of two submissions at a frame's end the later one here has the later frame.)
+    let (frame, at) = (crate::frame::current(), std::time::Instant::now());
+    share.clock(frame, at);
+    let now = if queued.is_empty() || !SHARES.on() || (AT_CUTS.on() && crate::cuts::just_cut(BEHIND_CUT)) {
+        std::mem::take(&mut *queued)
+    } else {
+        share.turn(frame, at, BY_TIME.on(), queued.iter().map(Op::part));
+        share.take(&mut queued, Op::part)
+    };
     SOME_LEFT.store(!queued.is_empty(), Relaxed);
     if !queued.is_empty() {
         STREAMED[LEFT].fetch_add(1, Relaxed);
         STREAMED[LEFT_MOST].fetch_max(queued.iter().map(|op| op.part().1).sum(), Relaxed);
+        if let Some(by) = share.ended() {
+            STREAMED[by].fetch_add(1, Relaxed);
+        }
+    }
+    // (Nobody waits for one that was only moved.)
+    let waited = now.iter().filter_map(|op| match op {
+        Op::Shows { since, moved: false, .. } => Some(at.duration_since(*since).as_millis() as u64),
+        _ => None,
+    });
+    if let Some(ms) = waited.max() {
+        STREAMED[WAITED_MOST].fetch_max(ms, Relaxed);
     }
     now
 }
@@ -995,24 +1156,31 @@ fn some_left() -> bool {
 }
 
 /// TENSOR: since the start: bytes of levels sent up on the copy queue, on the graphics queue, untiled by
-/// the card, and copied inside it; the submissions that left some waiting, and the most bytes left.
-static STREAMED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// the card, and copied inside it; the submissions that left some waiting, and the most bytes left; the shares
+/// that their bytes ended, and those that their exchanges did; and since the last line the longest that a finished
+/// level waited to be shown, in milliseconds.
+static STREAMED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 pub(crate) const COPY_QUEUE: usize = 0;
 pub(crate) const GRAPHICS_QUEUE: usize = 1;
 pub(crate) const UNTILED: usize = 2;
 pub(crate) const INSIDE: usize = 3;
 const LEFT: usize = 4;
 const LEFT_MOST: usize = 5;
+const BY_BYTES: usize = 6;
+const BY_EXCHANGES: usize = 7;
+const WAITED_MOST: usize = 8;
 
 pub(crate) fn streamed_add(what: usize, bytes: u64) {
     STREAMED[what].fetch_add(bytes, Relaxed);
 }
 
-/// For the memory's line: the ways in MB, the submissions that left some, the most left in MB.
+/// For the memory's line: the ways in MB, the submissions that left some, the most left in MB, what ended the
+/// shares, and the longest wait since the last such line.
 pub(crate) fn streamed() -> String {
     let n = |i: usize| STREAMED[i].load(Relaxed);
     format!(
         "copy queue {}, graphics queue {}, untiled by the card {}, inside the card {}; shares left some {} times, {} MB at most; \
+         {} shares ended by their bytes, {} by their exchanges; the longest wait since the last line {} ms; \
          {} moves were out of date",
         n(COPY_QUEUE) >> 20,
         n(GRAPHICS_QUEUE) >> 20,
@@ -1020,6 +1188,9 @@ pub(crate) fn streamed() -> String {
         n(INSIDE) >> 20,
         n(LEFT),
         n(LEFT_MOST) >> 20,
+        n(BY_BYTES),
+        n(BY_EXCHANGES),
+        STREAMED[WAITED_MOST].swap(0, Relaxed),
         compaction::outdated()
     )
 }
@@ -2443,10 +2614,28 @@ fn at_once(r: &Record) -> bool {
 /// behind the handle's entry until the drain that takes these ops has
 /// sent them (`crate::texevents::handle_shows`, `handles_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
-fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone(), first: at_once(r) });
+fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, ops: Vec<Op>) {
+    exchange_as(false, handle, r, first, shape, hosted, ops);
+}
+
+/// TENSOR: [`exchange`] for the texture `handle` shows already, moved to `hosted`: no exchange of the frame's
+/// share ([`Part::exchanges`]).
+fn exchange_moved(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, ops: Vec<Op>) {
+    exchange_as(true, handle, r, first, shape, hosted, ops);
+}
+
+fn exchange_as(
+    moved: bool,
+    handle: u64,
+    r: &Record,
+    first: u32,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    mut ops: Vec<Op>,
+) {
+    ops.push(Op::shows(handle, hosted.clone(), at_once(r), moved));
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = OPS.lock();
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
 }
@@ -2727,7 +2916,7 @@ pub(crate) fn submission() {
         // Under pressure we can retry on the next frame if a worker is
         // publishing a change. Never stall a submission for optional upkeep.
         check_compaction(frame, |heaps, to, most| {
-            let mut guard = MIPS.try_lock().ok()?;
+            let mut guard = MIPS.try_lock()?;
             Some(compact(guard.as_mut()?, heaps, to, most))
         });
     }
@@ -2965,13 +3154,13 @@ fn compact(m: &mut Mips, sparse: &[u64], to: crate::texheap::MoveTo, most: u64) 
     let ranks = Ranks::of(sparse);
     let dropped = drop_kept(&mut m.store, &ranks, to);
     let mut found = Found::default();
-    found.walk(&m.slots, 0, &ranks);
+    found.walk(&m.slots, 0, |hosted| ranks.at(hosted.heap()));
     let order = found.order(&m.store);
     let begun = std::time::Instant::now();
     let late = || begun.elapsed() >= COMPACT_MOST_TIME;
     let placed = place(order, most.min(COMPACT_MOST_BYTES), late, |hosted| relocated_to(host, hosted, to));
     for p in &placed {
-        show_moved(m, p, exchange);
+        show_moved(m, p, exchange_moved);
     }
     count_moved(placed.iter());
     placed.is_empty() && dropped == 0
@@ -3218,9 +3407,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted);
             } else {
                 // The entry and the inline detile's ops publish together.
-                let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut queued = OPS.lock();
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted, first: true }]));
+                queued.extend(upload.into_iter().chain([Op::shows(handle, hosted, true, false)]));
             }
         }
         handle
@@ -3343,7 +3532,7 @@ fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, 
             loading.sent = upload.is_none();
             loading.unsent = unsent;
             loading.landing = None;
-            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone(), first: true }]));
+            queue(upload.into_iter().chain([Op::shows(handle, hosted.clone(), true, false)]));
         }
     });
 }

@@ -619,7 +619,8 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            // TENSOR: (Not `read_into`: the byte is thrown away, so a page the card owns is no stale read.)
+            if valid || crate::host::read_title(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -684,7 +685,8 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(probe, &mut byte) {
+            // TENSOR: (the title's memory: `read_into` asks whether the card owns it, and says so as a fault.)
+            if valid || crate::host::read_title(probe, &mut byte) {
                 there += (hi - lo) as u64;
             }
         }

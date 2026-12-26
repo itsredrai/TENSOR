@@ -31,7 +31,8 @@ const WALKED: usize = 1024;
 const BETWEEN: std::time::Duration = std::time::Duration::from_micros(200);
 
 /// The most textures, and bytes, shown anew in a submission's drain, and with streamed ones left waiting by
-/// the frame's share: a texture moved looks the same, one that streams in is waited for.
+/// the frame's share: a texture moved looks the same, one that streams in is waited for. (These are their only
+/// bounds: they are no exchanges of the share, of which 4 a frame in 24 were theirs.)
 const SHOWN: usize = 12;
 const SHOWN_BYTES: u64 = 16 << 20;
 const SHOWN_BEHIND: usize = 4;
@@ -81,7 +82,7 @@ impl<'a> Ranks<'a> {
         Ranks { heaps, by }
     }
 
-    fn at(&self, heap: u64) -> Option<usize> {
+    pub(super) fn at(&self, heap: u64) -> Option<usize> {
         if self.by.is_empty() { self.heaps.iter().position(|&h| h == heap) } else { self.by.get(&heap).copied() }
     }
 }
@@ -116,7 +117,7 @@ pub(super) fn drop_kept(store: &mut Store, ranks: &Ranks, to: crate::texheap::Mo
     dropped
 }
 
-/// The shown textures a walk found in those heaps, by texture, and those of them that must stay.
+/// The shown textures a walk found that are to move, by texture, and those of them that must stay.
 #[derive(Default)]
 pub(super) struct Found {
     groups: HashMap<usize, Group>,
@@ -124,12 +125,13 @@ pub(super) struct Found {
 }
 
 impl Found {
-    /// Walks `slots`, the first of them the title's number `first`.
-    pub(super) fn walk(&mut self, slots: &[Slot], first: usize, ranks: &Ranks) {
+    /// Walks `slots`, the first of them the title's number `first`; `rank`: the place of a texture among those that are
+    /// to move, by its heap's or by its own.
+    pub(super) fn walk(&mut self, slots: &[Slot], first: usize, mut rank: impl FnMut(&Hosted) -> Option<usize>) {
         for (index, slot) in slots.iter().enumerate() {
             let Some(r) = slot.record.as_ref() else { continue };
             let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
-            let Some(rank) = ranks.at(hosted.heap()) else { continue };
+            let Some(rank) = rank(hosted) else { continue };
             let key = Arc::as_ptr(hosted) as usize;
             if !movable(r, hosted) {
                 self.blocked.insert(key);
@@ -170,6 +172,9 @@ pub(super) fn relocated_to(host: &crate::host::Host, hosted: &Hosted, to: crate:
     let Some(old) = hosted.made() else { return Place::Stays };
     let Some(count) = single_plane_subresources(hosted.desc()) else { return Place::Stays };
     match crate::texheap::relocate(host, old, to) {
+        // (A card with no place for it has the system put it into the PC's memory, where it would stay. Nothing names it yet:
+        // it goes at once.)
+        Some((texture, _)) if to == crate::texheap::MoveTo::Own && crate::pictures::landed_outside(host, &texture) => Place::None,
         Some((texture, bytes)) => Place::At { into: hosted.moved(texture, bytes), count, bytes },
         None => Place::None,
     }
@@ -216,7 +221,7 @@ fn still(m: &mut Mips, g: &Group) -> bool {
         })
 }
 
-/// The group's handles show the texture placed for it from now on, by `show` ([`exchange`]) with the one
+/// The group's handles show the texture placed for it from now on, by `show` ([`exchange_moved`]) with the one
 /// copy of all its levels before the first of them.
 pub(super) fn show_moved(
     m: &mut Mips,
@@ -275,16 +280,12 @@ fn publish() {
     if ready.is_empty() {
         return;
     }
-    let mut guard = match MIPS.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
-    };
+    let Some(mut guard) = MIPS.try_lock() else { return };
     let Some(m) = guard.as_mut() else { return };
     let most = if some_left() { SHOWN_BEHIND } else { SHOWN };
     let (now, outdated) = turn(&mut ready, most, |g| still(m, g));
     for p in &now {
-        show_moved(m, p, exchange);
+        show_moved(m, p, exchange_moved);
     }
     drop(guard);
     drop(ready);
@@ -311,8 +312,128 @@ fn look() {
     let _zone = larp_tracy::zone!("mips: the store's trim and the compaction's look");
     with_mips_above(|m| m.store.trim());
     if compact_enabled() && READY.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        if crate::pictures::tells() {
+            tell();
+        }
+        // (What the picture is drawn with first: with their copies waiting to be shown nothing else is looked for.)
+        if crate::pictures::look().is_some_and(keep) {
+            return;
+        }
         check_compaction(crate::frame::current(), |heaps, to, most| Some(prepare(heaps, to, most)));
     }
+}
+
+/// Every handle walked in pieces, with the lock given up in between.
+fn walk_all(mut rank: impl FnMut(&Hosted) -> Option<usize>) -> Found {
+    let mut found = Found::default();
+    let mut from = 0;
+    while with_mips_above(|m| {
+        let end = m.slots.len().min(from + WALKED);
+        found.walk(m.slots.get(from..end).unwrap_or_default(), from, &mut rank);
+        from = end;
+        from < m.slots.len()
+    }) {
+        std::thread::sleep(BETWEEN);
+    }
+    found
+}
+
+/// The texture as the slots of the view heap know it.
+fn address(hosted: &Hosted) -> Option<usize> {
+    use windows::core::Interface;
+    hosted.made().map(|texture| texture.as_raw() as usize)
+}
+
+/// For the bench: of what every heap holds, what was drawn with lately.
+fn tell() {
+    let named = crate::pictures::lately();
+    let (mut seen, mut heaps) = (HashSet::new(), HashMap::new());
+    walk_all(|hosted| {
+        if let Some(texture) = address(hosted)
+            && seen.insert(texture)
+        {
+            let bytes = hosted.bytes().unwrap_or(0);
+            let [all, drawn, road]: &mut [u64; 3] = heaps.entry(hosted.heap()).or_default();
+            *all += bytes;
+            if let Some(by_road) = named.get(&texture) {
+                *drawn += bytes;
+                *road += if *by_road { bytes } else { 0 };
+            }
+        }
+        None
+    });
+    crate::pictures::tell(heaps);
+}
+
+/// What [`crate::pictures`] asks for: what the picture is drawn with comes onto the card, each into a heap of its own, what it
+/// is drawn with no more goes back among the others or gives room. True: some wait to be shown.
+fn keep(wish: crate::pictures::Wish) -> bool {
+    use crate::pictures::{Came, Met, Walked};
+    use crate::texheap::{MoveTo, OWN_HEAP};
+    use windows::core::Interface;
+    /// So many that find no place on the card, and no more is tried at this look: the next would find none either, and each
+    /// costs the card's driver a heap made for nothing.
+    const NO_PLACE: u32 = 3;
+    let Some(host) = crate::host::host() else { return false };
+    let began = std::time::Instant::now();
+    let met = |hosted: &Hosted| {
+        let (texture, heap) = (address(hosted)?, hosted.heap());
+        let own = || hosted.made().and_then(crate::texheap::own_heap_of).map_or(0, |heap| heap.as_raw() as usize);
+        Some(Met { texture, heap, own: (heap == OWN_HEAP).then(own), bytes: hosted.bytes().unwrap_or(0) })
+    };
+    let mut walked = Walked::default();
+    let found = walk_all(|hosted| {
+        let met = met(hosted)?;
+        walked.meets(&wish, &met);
+        wish.rank(&met)
+    });
+    let order = with_mips_above(|m| {
+        // (Those nothing shows any more are found by no walk.)
+        let own_too = wish.goes_back() || wish.most_off() != 0;
+        let dropped = m.store.drop_where(crate::frame::current(), |s| {
+            let heap = s.hosted.heap();
+            own_too && heap == OWN_HEAP || wish.empties(heap)
+        });
+        COMPACTED[2].fetch_add(dropped, Relaxed);
+        found.order(&m.store)
+    });
+    let mut came = Came::default();
+    for met in order.iter().filter_map(|g| met(&g.hosted)) {
+        came.left.insert(met.texture);
+        came.short += if wish.wants_in(&met) { met.bytes } else { 0 };
+    }
+    let (mut on_card, mut off, mut refused, making) = (0, 0, 0, std::cell::Cell::new(false));
+    let placed = place(order, u64::MAX, || making.get(), |hosted| {
+        // (While room is made for the title's targets what is let go of is for those.)
+        let Some(_none_made) = crate::room::none_made() else {
+            making.set(true);
+            return Place::Stays;
+        };
+        let Some((met, to)) = met(hosted).and_then(|met| Some((met, wish.goes(&met)?))) else { return Place::Stays };
+        // (One there is no room for now is asked for again at the next look.)
+        let (taken, most) = if to == MoveTo::Pc { (&mut off, wish.most_off()) } else { (&mut on_card, wish.most) };
+        if *taken + met.bytes > most || to == MoveTo::Own && refused >= NO_PLACE {
+            return Place::Stays;
+        }
+        came.left.remove(&met.texture);
+        let place = relocated_to(host, hosted, to);
+        match &place {
+            Place::At { into, bytes, .. } => {
+                *taken += bytes;
+                came.short -= if wish.wants_in(&met) { met.bytes } else { 0 };
+                came.moved.push((met.texture, address(into).unwrap_or(0), to, *bytes));
+            }
+            // (Of the others none is made a heap for: the next may well find room.)
+            Place::None if to != MoveTo::Own => return Place::Stays,
+            Place::None => refused += 1,
+            Place::Stays => {}
+        }
+        place
+    });
+    crate::pictures::done(wish, &walked, &came, began.elapsed().as_millis() as u64);
+    let some = !placed.is_empty();
+    READY.lock().unwrap_or_else(|e| e.into_inner()).extend(placed);
+    some
 }
 
 /// [`compact`] up to where textures are shown. True: nothing was placed and nothing dropped.
@@ -320,16 +441,7 @@ fn prepare(heaps: &[u64], to: crate::texheap::MoveTo, most: u64) -> bool {
     let Some(host) = crate::host::host() else { return false };
     let ranks = Ranks::of(heaps);
     let dropped = with_mips_above(|m| drop_kept(&mut m.store, &ranks, to));
-    let mut found = Found::default();
-    let mut from = 0;
-    while with_mips_above(|m| {
-        let end = m.slots.len().min(from + WALKED);
-        found.walk(m.slots.get(from..end).unwrap_or_default(), from, &ranks);
-        from = end;
-        from < m.slots.len()
-    }) {
-        std::thread::sleep(BETWEEN);
-    }
+    let found = walk_all(|hosted| ranks.at(hosted.heap()));
     let order = with_mips_above(|m| found.order(&m.store));
     let placed = place(order, most.min(COMPACT_MOST_BYTES), || false, |hosted| relocated_to(host, hosted, to));
     let stuck = placed.is_empty() && dropped == 0;
@@ -366,7 +478,7 @@ mod tests {
         let ranks = Ranks::of(heaps);
         let mut found = Found::default();
         for (i, slots) in m.slots.chunks(piece).enumerate() {
-            found.walk(slots, i * piece, &ranks);
+            found.walk(slots, i * piece, |hosted| ranks.at(hosted.heap()));
         }
         found.order(&m.store)
     }
@@ -478,7 +590,7 @@ mod tests {
         let mut parts = Vec::new();
         for p in &placed(walked(&m, &[1], 7)) {
             show_moved(&mut m, p, |handle, r, _, _, hosted, mut ops| {
-                ops.push(Op::Shows { handle, hosted, first: at_once(r) });
+                ops.push(Op::shows(handle, hosted, at_once(r), true));
                 parts.extend(ops.iter().map(|op| op.part().0));
             });
         }

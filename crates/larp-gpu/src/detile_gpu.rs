@@ -18,7 +18,7 @@ cbuffer Params : register(b0) {
 };
 ByteAddressBuffer tiled : register(t0);
 RWByteAddressBuffer out_bytes : register(u0);
-[numthreads(64, 1, 1)]
+[numthreads(GROUP_X, GROUP_Y, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint x = id.x, y = id.y;
     if (x >= width || y >= height) return;
@@ -37,9 +37,19 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// The elements a group of the shader takes: a row of them, or four rows of sixteen ([`SQUARE`]).
+const GROUPS: [[u32; 2]; 2] = [[64, 1], [16, 4]];
+
+/// TENSOR: `LARP_DETILE_SQUARE=0`: a group untiles a row of 64 elements. On, 16 by 4: the tiled bytes of such a group lie
+/// together, those of a row are strewn over the block, and the bus brings short pieces slower. (Measured on a GTX 1650
+/// with 64 KB blocks in the PC's memory: elements of 16 bytes 8.2 GB/s by rows and 12.4 so, those of 8 bytes 7.8 to 12.5
+/// and 12.6; a plain copy 12.6.)
+static SQUARE: crate::live::Live = crate::live::Live::new("LARP_DETILE_SQUARE", true);
+
 struct Pass {
     root: ID3D12RootSignature,
-    pipeline: ID3D12PipelineState,
+    /// By [`GROUPS`].
+    pipelines: [ID3D12PipelineState; 2],
 }
 
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
@@ -142,28 +152,33 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
     ];
     let root = crate::host::root_signature_from_params(device, &params)?;
-    // SAFETY: the descriptions and compiled bytes live through their calls.
-    unsafe {
-        let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1"))?;
-        let pipeline = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: code.as_ptr().cast(),
-                BytecodeLength: code.len(),
-            },
-            ..Default::default()
-        })?;
-        Ok(Pass { root, pipeline })
-    }
+    let pipeline = |[x, y]: [u32; 2]| -> windows::core::Result<ID3D12PipelineState> {
+        let shader = format!("#define GROUP_X {x}\n#define GROUP_Y {y}\n{SHADER}");
+        // SAFETY: the descriptions and compiled bytes live through their calls.
+        unsafe {
+            let code = crate::host::compile(&shader, s!("main"), s!("cs_5_1"))?;
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })
+        }
+    };
+    let pipelines = [pipeline(GROUPS[0])?, pipeline(GROUPS[1])?];
+    Ok(Pass { root, pipelines })
 }
 
 /// Whether GPU detiling is on: `LARP_GPU_DETILE=0` (or `off`) is the
-/// kill-switch and keeps every mip on the CPU detile path. Read once; the
-/// switch is runtime-only and never enters a shader-cache key (the shader
-/// here is an internal FXC `cs_5_1` helper, not a title pipeline).
+/// kill-switch and keeps every mip on the CPU detile path, whose levels go
+/// up on the copy queue (`Host::mips_send`). TENSOR: a live switch, asked
+/// for each level; runtime-only, it never enters a shader-cache key (the
+/// shader here is an internal FXC `cs_5_1` helper, not a title pipeline).
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_GPU_DETILE"))
+    static ON: crate::live::Live = crate::live::Live::new("LARP_GPU_DETILE", true);
+    ON.on()
 }
 
 /// The source upload and scratch output must live until the mip send finishes.
@@ -343,7 +358,7 @@ pub(crate) unsafe fn record_wave<'a, O>(
     // (What was prepared has the pass: `prepare`. A wave without a detile needs none, and compiles none.)
     let pass = PASS.get().and_then(Option::as_ref);
     // SAFETY: as this function's.
-    unsafe { record_wave_with(pass, list, ops, BATCH.on(), detile, copy) };
+    unsafe { record_wave_with(pass, list, ops, BATCH.on(), SQUARE.on(), detile, copy) };
 }
 
 // SAFETY: as [`record_wave`]; the pass is of the list's device.
@@ -352,14 +367,18 @@ unsafe fn record_wave_with<'a, O>(
     list: &ID3D12GraphicsCommandList,
     ops: &'a [O],
     batch: bool,
+    square: bool,
     detile: impl Fn(&'a O) -> Option<&'a Prepared>,
     mut copy: impl FnMut(&O),
 ) {
+    let shape = usize::from(square);
     let region = |d: &Prepared| (d.output.as_raw() as usize, d.footprint.Offset, d.output_end);
     schedule_wave(ops, batch, detile, region, |command| match command {
         Command::Transition(arenas, before, after) => {
             let barriers: smallvec::SmallVec<[_; SCRATCH_ARENAS]> =
                 arenas.iter().map(|d| crate::host::transition(&d.output, before, after)).collect();
+            crate::uploadtell::add(crate::uploadtell::N::BarrierCalls, 1);
+            crate::uploadtell::add(crate::uploadtell::N::Barriers, barriers.len() as u64);
             // SAFETY: the list is open and the buffers live until it has run.
             unsafe { list.ResourceBarrier(&barriers) };
         }
@@ -368,18 +387,19 @@ unsafe fn record_wave_with<'a, O>(
             // SAFETY: the list is open and of the pass's device.
             unsafe {
                 list.SetComputeRootSignature(&pass.root);
-                list.SetPipelineState(&pass.pipeline);
+                list.SetPipelineState(&pass.pipelines[shape]);
             }
         }
         // SAFETY: the pass is bound, and what `d` names lives until the list has run.
-        Command::Dispatch(d) if pass.is_some() => unsafe { dispatch(list, d) },
+        Command::Dispatch(d) if pass.is_some() => unsafe { dispatch(list, d, GROUPS[shape]) },
         Command::Dispatch(_) => {}
         Command::Copy(op) => copy(op),
     });
 }
 
-// SAFETY: the list is open with the pass bound, and `prepared`'s resources live until it has run.
-unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+// SAFETY: the list is open with the pass bound, its pipeline of groups of `group` elements, and `prepared`'s resources
+// live until it has run.
+unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared, group: [u32; 2]) {
     // SAFETY: as this function's; prepare established row, source, and output bounds.
     unsafe {
         list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
@@ -391,7 +411,7 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
             2,
             prepared.output.GetGPUVirtualAddress() + prepared.footprint.Offset,
         );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        list.Dispatch(prepared.params[0].div_ceil(group[0]), prepared.params[1].div_ceil(group[1]), 1);
     }
 }
 
@@ -761,7 +781,7 @@ mod tests {
                 }
             }
 
-            for (width, height, bpe, swizzle, format) in [
+            let cases = [
                 (512, 512, 8, Swizzle::SW_256B_S, DXGI_FORMAT_BC1_UNORM),
                 (512, 512, 16, Swizzle::SW_256B_D, DXGI_FORMAT_BC3_UNORM),
                 (512, 512, 8, Swizzle::SW_64KB_S, DXGI_FORMAT_BC4_UNORM),
@@ -770,7 +790,11 @@ mod tests {
                 (1024, 1024, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM),
                 (384, 256, 16, Swizzle::SW_4KB_S, DXGI_FORMAT_BC6H_UF16),
                 (512, 512, 8, Swizzle::SW_4KB_D, DXGI_FORMAT_BC4_UNORM),
-            ] {
+                // (Its rows of blocks are no multiple of a group's.)
+                (1048, 520, 8, Swizzle::SW_64KB_S, DXGI_FORMAT_BC1_UNORM),
+            ];
+            let shapes = [false, true].into_iter().flat_map(|square| cases.map(|case| (square, case)));
+            for (square, (width, height, bpe, swizzle, format)) in shapes {
                 let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, 1);
                 assert!(supports(&layout, 0));
                 let m = &layout.mips[0];
@@ -895,7 +919,7 @@ mod tests {
                     params: prepared.params,
                 };
                 let wave = [previous, prepared];
-                record_wave_with(Some(&pass), &list, &wave, true, Some, |d| {
+                record_wave_with(Some(&pass), &list, &wave, true, square, Some, |d| {
                     let from = copy_location(&d.output, Some(d.footprint));
                     list.CopyTextureRegion(&texture_location, 0, 0, 0, &from, None);
                 });
@@ -926,7 +950,7 @@ mod tests {
                     assert_eq!(
                         &bytes[y * row_pitch..y * row_pitch + row_bytes],
                         &expected[y * row_bytes..(y + 1) * row_bytes],
-                        "{width}x{height} {bpe}B swizzle {:?}, row {y}",
+                        "{width}x{height} {bpe}B swizzle {:?}, square groups {square}, row {y}",
                         swizzle
                     );
                 }

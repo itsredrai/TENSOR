@@ -25,8 +25,18 @@
 //! signatures are not touched. One INFO line logs the mode; once, after 30 s
 //! or 256 samplers, a second logs the histogram of incoming title biases and
 //! changed/kept counts, after which the enabled path is lock-free.
+//!
+//! The title's bias is the sum of the console sampler's two
+//! (`crate::sampler::level_bias`). The first sampler whose second one is not
+//! zero is told in the log whatever the switch says, and the summary counts them.
+//!
+//! `LARP_ANISO_MOST=<1 to 16>`: no sampler the title makes reads more places than that along the longer side of a pixel's
+//! footprint. Unset: as many as the title asks for. The city's road reads up to a hundred textures a pixel, and each of
+//! them so many times over where the road runs away from the camera: on a GTX 1650 that one draw is the dearest of a frame.
+//! With the bench's levers the samplers made so far are made again when `LARP_ANISO_CAP` (on) or `LARP_ANISO_LOW` (off:
+//! half of the limit) is turned.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -47,6 +57,8 @@ static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
 /// Set once the one-time histogram summary has been logged so steady-state
 /// sampler creation never touches the stats mutex.
 static SUMMARISED: AtomicBool = AtomicBool::new(false);
+/// Console samplers made with a second level bias that is not zero.
+static SECOND: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
@@ -195,8 +207,8 @@ impl Stats {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "LARP_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}",
-            self.total, self.changed, self.same, self.kept[0], self.kept[1], self.kept[2], self.kept[3]
+            "LARP_MIP_BIAS: {} samplers; the title's own biases {hist}; a second bias in {}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}",
+            self.total, SECOND.load(Relaxed), self.changed, self.same, self.kept[0], self.kept[1], self.kept[2], self.kept[3]
         )
     }
 }
@@ -207,15 +219,96 @@ fn stats() -> &'static Mutex<Stats> {
 }
 
 /// The console decoder still applies its older DLSS-only offset. Recover
-/// the incoming bias before applying this module's policy.
+/// the incoming bias, the sum of the title's two, before applying this
+/// module's policy.
 fn console_desc(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let mut desc = crate::sampler::console(words);
-    desc.MipLODBias = f32::from_bits(words[11]);
+    desc.MipLODBias = crate::sampler::level_bias(f32::from_bits(words[11]), f32::from_bits(words[12]));
     desc
 }
 
+/// The second level bias of a console sampler, as it counts.
+fn second_bias(words: &[u32; 27]) -> f32 {
+    crate::sampler::level_bias(0.0, f32::from_bits(words[12]))
+}
+
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    let second = second_bias(words);
+    if second != 0.0 && SECOND.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            "samplers: the first with a second level bias, {second:+.3} beside its {:+.3}",
+            f32::from_bits(words[11])
+        );
+    }
     adjust(console_desc(words))
+}
+
+/// The limit asked for with `LARP_ANISO_MOST`.
+fn most_asked() -> Option<u32> {
+    static MOST: OnceLock<Option<u32>> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("LARP_ANISO_MOST").ok()?.trim().parse().ok().filter(|most| (1..=16).contains(most));
+        if let Some(most) = most {
+            tracing::info!("samplers: at most {most} reads along a pixel's longer side (LARP_ANISO_MOST)");
+        }
+        most
+    })
+}
+
+static CAP: crate::live::Live = crate::live::Live::new("LARP_ANISO_CAP", true);
+static LOW: crate::live::Live = crate::live::Live::new("LARP_ANISO_LOW", false);
+
+/// The limit now.
+fn most() -> Option<u32> {
+    most_asked().filter(|_| CAP.on()).map(|most| if LOW.on() { (most / 2).max(1) } else { most })
+}
+
+fn limited(mut desc: D3D12_SAMPLER_DESC, most: Option<u32>) -> D3D12_SAMPLER_DESC {
+    if let Some(most) = most {
+        desc.MaxAnisotropy = desc.MaxAnisotropy.min(most);
+    }
+    desc
+}
+
+/// The samplers made so far, by their slot, as they are without the limit, and the limit they have: kept only while there
+/// are levers to turn it.
+struct Made {
+    all: std::collections::HashMap<usize, D3D12_SAMPLER_DESC>,
+    most: Option<u32>,
+}
+
+static MADE: Mutex<Option<Made>> = Mutex::new(None);
+
+/// Makes the title's sampler in the slot `at`.
+///
+/// # Safety
+/// `at` is a slot of a sampler heap of `device`'s that stays.
+pub(crate) unsafe fn make(device: &ID3D12Device, desc: &D3D12_SAMPLER_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    static LEVERS: OnceLock<bool> = OnceLock::new();
+    if *LEVERS.get_or_init(|| most_asked().is_some() && std::env::var_os("LARP_LEVERS_FILE").is_some()) {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        made.get_or_insert_with(|| Made { all: Default::default(), most: most() }).all.insert(at.ptr, *desc);
+    }
+    // SAFETY: as the caller promises.
+    unsafe { device.CreateSampler(&limited(*desc, most()), at) };
+}
+
+/// The levers were turned: samplers whose limit changed are made again. (The card may be reading them: for the bench.)
+pub(crate) fn turned() {
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(made), Some(host)) = (made.as_mut(), crate::host::host()) else { return };
+    let now = most();
+    if made.most == now {
+        return;
+    }
+    made.most = now;
+    let mut asked = std::collections::BTreeMap::<u32, u32>::new();
+    for (&ptr, desc) in &made.all {
+        *asked.entry(desc.MaxAnisotropy).or_default() += 1;
+        // SAFETY: a slot of the title's sampler heap, which stays.
+        unsafe { host.device.CreateSampler(&limited(*desc, now), D3D12_CPU_DESCRIPTOR_HANDLE { ptr }) };
+    }
+    tracing::info!("samplers: the limit is {now:?} now; reads the title asks for, and samplers: {asked:?}");
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
@@ -262,6 +355,21 @@ mod tests {
         w[10] = 1000.0f32.to_bits();
         words(&mut w);
         console_desc(&w)
+    }
+
+    /// The older offset is taken back, the title's second bias is not.
+    #[test]
+    fn a_console_samplers_second_bias_is_kept() {
+        let with = |primary: f32, second: f32| desc(|w| (w[11], w[12]) = (primary.to_bits(), second.to_bits()));
+        for (primary, second, sum) in [(0.0, -0.5, -0.5), (-0.25, -0.5, -0.75), (0.75, 0.0, 0.75), (0.0, 0.0, 0.0)] {
+            assert_eq!(with(primary, second).MipLODBias, sum);
+            assert_eq!(apply(with(primary, second), 0.0).0.MipLODBias, sum);
+        }
+        let mut words = [0; 27];
+        for (second, counts) in [(-0.5f32, true), (0.0, false), (-0.0, false), (f32::NAN, false)] {
+            words[12] = second.to_bits();
+            assert_eq!(second_bias(&words) != 0.0, counts, "{second}");
+        }
     }
 
     #[test]

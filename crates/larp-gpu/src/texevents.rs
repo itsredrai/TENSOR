@@ -489,6 +489,8 @@ pub(crate) struct Hosted {
     early: Early<(ID3D12Resource, u64)>,
     /// Where making it early stands, for [`UNDRAINED`].
     early_state: EarlyTrack,
+    /// TENSOR: the thread that makes it ([`Hosted::texture`]): it has a core while another waits for it.
+    maker: crate::stands::lent::Holder,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
@@ -709,6 +711,7 @@ impl Hosted {
             entries: Default::default(),
             early: Early::new(),
             early_state: Default::default(),
+            maker: crate::stands::lent::Holder::new(),
             rest: SHADER_READ,
             first: if kind == MIP_HANDLE { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_COPY_DEST },
             heap: AtomicU64::new(0),
@@ -813,6 +816,7 @@ impl Hosted {
             entries: Default::default(),
             early: Early::new(),
             early_state: Default::default(),
+            maker: crate::stands::lent::Holder::new(),
             rest: self.rest,
             first: D3D12_RESOURCE_STATE_COPY_DEST,
             heap: AtomicU64::new(heap),
@@ -855,21 +859,30 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
-                // One made early is taken; one being made early is waited
-                // for. From here on none is made early.
-                if let Some(made) = self.early.close() {
-                    return Some(made);
-                }
+        if let Some(made) = self.made.get() {
+            return made.as_ref().map(|(texture, _)| texture);
+        }
+        let mut was = None;
+        let make = || {
+            self.maker.took();
+            // One made early is taken; one being made early is waited
+            // for. From here on none is made early.
+            let made = self.early.close().or_else(|| {
                 let made = self.make_texture(by);
                 if made.is_none() {
                     NOT_MADE.fetch_add(1, Relaxed);
                 }
                 made
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+            });
+            was = self.maker.leave();
+            made
+        };
+        let made = match self.maker.nobody() {
+            true => self.made.get_or_init(make),
+            false => self.maker.wait(|| self.made.get_or_init(make)),
+        };
+        crate::stands::lent::back_to(was);
+        made.as_ref().map(|(texture, _)| texture)
     }
 
     /// Makes the texture ahead of the drain that needs it (`crate::mips`'s
@@ -1138,10 +1151,10 @@ impl Registry {
     }
 }
 
-static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+static REGISTRY: crate::stands::Lock<Option<Registry>> = crate::stands::Lock::new(crate::stands::Of::Registry, None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = REGISTRY.lock();
     f(g.get_or_insert_with(Registry::default))
 }
 
@@ -3446,6 +3459,18 @@ enum Fill {
     Video { plane: u32, set: u32 },
 }
 
+impl Fill {
+    /// TENSOR: for the bench's line; `hosts`: of a texture the host writes or wrote.
+    fn named(self, hosts: bool) -> String {
+        match self {
+            Fill::Made => "as its host copy was made".into(),
+            Fill::Unmap if hosts => "a lock of one the host writes".into(),
+            Fill::Unmap => "a lock".into(),
+            Fill::Video { plane, .. } => format!("video plane {plane}"),
+        }
+    }
+}
+
 /// The texture memory at an address, by its window-B address: what its last
 /// event read.
 #[derive(Default)]
@@ -3895,7 +3920,9 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// no host copy (its making fills it), one the host wrote (unless `counts`
 /// takes those: a lock's write), one with no
 /// console layout, a texture made for placed views that does not take its
-/// contents from this memory's events. No event is skipped as a repeat.
+/// contents from this memory's events. TENSOR: one that holds these bytes
+/// already is not uploaded again ([`SAME`]), a lock's write of one the host
+/// writes always is.
 /// With `from` above 0 only the levels from `from` of each slice go, and
 /// only their runs of the memory are read ([`runs`]; a texture whose slices
 /// are not the title's goes whole). The textures uploaded.
@@ -3939,6 +3966,12 @@ fn feed_made(
             || t.placed && !crate::resource::evented(t.resource)
         {
             add(counts.left + kind, 1);
+            continue;
+        }
+        // TENSOR: a picture that nothing shows waits till something does.
+        if matches!(fill, Fill::Video { .. }) && video_waits(&host, address, fill) {
+            crate::uploadtell::add(crate::uploadtell::N::Undrawn, 1);
+            crate::uploadtell::add(crate::uploadtell::N::UndrawnBytes, host.host_bytes());
             continue;
         }
         let key = t.resource as usize;
@@ -3986,21 +4019,63 @@ fn feed_made(
             add(counts.left + kind, 1);
             continue;
         };
-        jobs.push((t.resource, kind, host, layout, footprints, runs));
+        jobs.push((t.resource, kind, host, layout, footprints, first, runs));
     }
     if jobs.is_empty() {
         stated(address, fill, from);
         return 0;
     }
-    let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
+    let size = jobs.iter().map(|(_, _, _, layout, ..)| layout.size as usize).max().unwrap_or(0);
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    let began = crate::uploadtell::on().then(std::time::Instant::now);
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
-        for (resource, kind, host, layout, f, _) in jobs {
+        // TENSOR: (For the bench.)
+        let told = began.map(|_| {
+            let began = std::time::Instant::now();
+            let hash = crate::samebytes::hash_runs(tiled, &runs);
+            let longest = runs.iter().max_by_key(|r| r.1).map_or(0..0, |&(at, len)| at as usize..(at + len) as usize);
+            let pieces = crate::uploadtell::pieces(&tiled[longest]);
+            crate::uploadtell::add(crate::uploadtell::N::HashUs, began.elapsed().as_micros() as u64);
+            (hash, pieces)
+        });
+        let same = SAME.on() && !counts.host_wrote;
+        let bytes = crate::samebytes::Bytes::new(tiled, &runs);
+        for (resource, kind, host, layout, f, first, _) in jobs {
+            let tell = |left: bool| {
+                let Some((hash, pieces)) = told.clone() else { return };
+                let (apart, quiet) = (!host.as_uploaded(), host.quiet());
+                let brings = crate::uploadtell::Brings { bytes: f.total, hash, pieces, left, apart, quiet };
+                crate::uploadtell::object(address, Arc::as_ptr(&host) as usize, brings, || {
+                    let shape = crate::resource::shape(resource);
+                    let whose = if kind == 0 { "a placed view's" } else { "the title's own" };
+                    format!("{shape} ({whose}, {})", fill.named(counts.host_wrote))
+                });
+            };
+            let mut carried = host.carried();
+            if told.is_some() && !host.as_uploaded() {
+                crate::uploadtell::add(crate::uploadtell::N::Apart, 1);
+            }
+            let brings = if same {
+                let began = told.as_ref().map(|_| std::time::Instant::now());
+                let brings = carried.then(first, &bytes);
+                if let Some(began) = began {
+                    crate::uploadtell::add(crate::uploadtell::N::SameUs, began.elapsed().as_micros() as u64);
+                }
+                brings
+            } else {
+                Default::default()
+            };
+            if brings.known() && brings == *carried && host.as_uploaded() {
+                tell(true);
+                drop(carried);
+                fed.push((resource, host));
+                continue;
+            }
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
@@ -4026,12 +4101,18 @@ fn feed_made(
                 .collect();
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
+            tell(false);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
             lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
+            *carried = brings;
+            drop(carried);
             fed.push((resource, host));
         }
     });
+    if let Some(began) = began {
+        crate::uploadtell::add(crate::uploadtell::N::EventUs, began.elapsed().as_micros() as u64);
+    }
     let uploaded = fed.len();
     if uploaded == 0 {
         stated(address, fill, from);
@@ -4111,7 +4192,7 @@ fn stated(address: u64, fill: Fill, from: u32) {
 /// texture, and detiled into upload memory for every title texture there
 /// that has a host copy (the title's own object, and the textures placed
 /// views of its memory show); the copies go ahead of the next submission's
-/// lists ([`take_objects`]). No event is skipped as a repeat.
+/// lists ([`take_objects`]).
 pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32, planes: &[(u32, usize)]) {
     let _zone = larp_tracy::zone!("texture events: video planes written back");
     #[cfg(feature = "diagnostics")]
@@ -4126,6 +4207,95 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     }
     #[cfg(feature = "diagnostics")]
     add(VIDEO_US, began.elapsed().as_micros() as u64);
+}
+
+/// TENSOR: `LARP_VIDEO_WHEN_DRAWN=1`: a decoded picture's plane is not read, untiled and sent for a texture that no
+/// list has named for [`QUIET`] frames. A player decodes whether its video is in view or not, and a plane's address
+/// keeps every texture that placed views ever showed there (`crate::resource` `textures_at`), those of a video that
+/// is long over too. What was left out is owed ([`OWED`]): ahead of a submission with a list that names the texture
+/// its memory is read then ([`video_due`]), as a host copy made after the event is filled at its making.
+///
+/// The planes are read through tables of views, which the layer walks (`crate::draw`), so a list that draws them
+/// names them. Until it has seen one do so nothing is left out ([`DRAWN`]).
+static WHEN_DRAWN: crate::live::Live = crate::live::Live::new("LARP_VIDEO_WHEN_DRAWN", false);
+
+/// Frames with no list that names a plane's texture after which its pictures wait for one.
+const QUIET: u64 = 30;
+
+/// Whether a list ever named a texture that takes a video's planes.
+static DRAWN: AtomicBool = AtomicBool::new(false);
+
+/// TENSOR: a list names a texture that takes a video's planes.
+pub(crate) fn video_drawn() {
+    if !DRAWN.load(Relaxed) {
+        DRAWN.store(true, Relaxed);
+    }
+}
+
+/// Whether a picture for a texture that no list has named for `quiet` frames waits for one that does.
+fn waits(on: bool, seen: bool, quiet: u64) -> bool {
+    on && seen && quiet > QUIET
+}
+
+/// A plane's last picture that its texture does not have: where it lies, and which it is.
+struct Owed {
+    host: std::sync::Weak<crate::resource::HostTexture>,
+    address: u64,
+    fill: Fill,
+}
+
+/// Takes those of `owed` whose key `names` knows.
+fn take_named<T>(owed: &mut BTreeMap<usize, T>, names: impl Fn(usize) -> bool) -> Vec<(usize, T)> {
+    let keys: Vec<usize> = owed.keys().copied().filter(|&key| names(key)).collect();
+    keys.into_iter().filter_map(|key| owed.remove_entry(&key)).collect()
+}
+
+/// By the address of the host copy (which none other gets while the entry is there), and whether there is any. Told
+/// to be owed before the event returns: the title submits a list that shows the picture after it.
+static OWED: Mutex<BTreeMap<usize, Owed>> = Mutex::new(BTreeMap::new());
+static ANY_OWED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the picture `fill` at `address` waits for a list that names `host`: it is owed then. If not, none is.
+fn video_waits(host: &Arc<crate::resource::HostTexture>, address: u64, fill: Fill) -> bool {
+    host.note_video();
+    let waits = waits(WHEN_DRAWN.on(), DRAWN.load(Relaxed), host.quiet());
+    if !waits && !ANY_OWED.load(Relaxed) {
+        return false;
+    }
+    let key = Arc::as_ptr(host) as usize;
+    let mut owed = lock(&OWED);
+    if waits {
+        owed.retain(|_, o| o.host.strong_count() > 0);
+        owed.insert(key, Owed { host: Arc::downgrade(host), address, fill });
+    } else {
+        owed.remove(&key);
+    }
+    ANY_OWED.store(!owed.is_empty(), Relaxed);
+    waits
+}
+
+/// TENSOR: ahead of a submission, before [`take_objects`]: the pictures owed to the host copies its lists name
+/// (`names`, by the host copy's address) are read, untiled and queued now.
+pub(crate) fn video_due(names: impl Fn(usize) -> bool) {
+    if !ANY_OWED.load(Relaxed) {
+        return;
+    }
+    let due = {
+        let mut owed = lock(&OWED);
+        let due = take_named(&mut owed, names);
+        ANY_OWED.store(!owed.is_empty(), Relaxed);
+        due
+    };
+    for (key, owed) in due {
+        // Sent at once from here on.
+        if let Some(host) = owed.host.upgrade() {
+            host.drawn();
+        }
+        let mut found = crate::resource::textures_at(owed.address);
+        found.retain(|t| t.host.as_ref().is_some_and(|host| Arc::as_ptr(host) as usize == key));
+        crate::uploadtell::add(crate::uploadtell::N::Due, found.len() as u64);
+        feed(owed.address, found, owed.fill, &VIDEO_COUNTS, 0);
+    }
 }
 
 /// One plane of [`video_written`], at window-B `address` (window-A `at`).
@@ -4262,12 +4432,38 @@ fn fed_check(resource: crate::object::This) {
 // drain do not need the registry upload queue or its arena lock.
 static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 
+/// TENSOR: `LARP_UPLOADS_SAME=1`: an upload is left out whose bytes the host copy holds from the one before
+/// (`crate::samebytes`), and one that a later upload of the same list writes over whole ([`overtaken`]). Off, an
+/// event's bytes go up whatever the host copy holds: nothing has shown yet that any come twice.
+static SAME: crate::live::Live = crate::live::Live::new("LARP_UPLOADS_SAME", false);
+
+/// TENSOR: which of `uploads`, by the texture and its subresources written, bring nothing that is left at their end:
+/// those whose every subresource a later one writes.
+fn overtaken(uploads: &[(usize, Vec<u32>)]) -> Vec<bool> {
+    let mut written = BTreeSet::new();
+    let mut over: Vec<bool> = uploads
+        .iter()
+        .rev()
+        .map(|(host, subresources)| subresources.iter().fold(true, |over, &sub| !written.insert((*host, sub)) && over))
+        .collect();
+    over.reverse();
+    over
+}
+
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
+    let mut uploads = std::mem::take(&mut *lock(&OBJECT_UPLOADS));
+    if uploads.len() > 1 && SAME.on() {
+        let writes: Vec<_> =
+            uploads.iter().map(|u| (Arc::as_ptr(&u.host) as usize, u.copies.iter().map(|c| c.0).collect())).collect();
+        let mut over = overtaken(&writes).into_iter();
+        uploads.retain(|_| !over.next().unwrap_or(false));
+        crate::uploadtell::add(crate::uploadtell::N::Overtaken, (writes.len() - uploads.len()) as u64);
+    }
+    uploads
 }
 
 /// An upload a drain records.
@@ -5665,6 +5861,31 @@ pub mod mips {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn a_picture_waits_only_where_none_was_drawn_lately_and_lists_are_seen_to_name_them() {
+        assert!(waits(true, true, QUIET + 1));
+        assert!(!waits(true, true, QUIET));
+        assert!(!waits(false, true, u64::MAX));
+        assert!(!waits(true, false, u64::MAX));
+    }
+
+    #[test]
+    fn what_is_owed_goes_once_and_to_the_textures_named_only() {
+        let mut owed: BTreeMap<usize, char> = [(1, 'a'), (2, 'b'), (3, 'c')].into();
+        assert_eq!(take_named(&mut owed, |key| key != 2), [(1, 'a'), (3, 'c')]);
+        assert_eq!(take_named(&mut owed, |key| key != 2), []);
+        assert_eq!(owed, [(2, 'b')].into());
+    }
+
+    #[test]
+    fn only_an_upload_written_over_whole_is_overtaken() {
+        let up = |host, subresources: &[u32]| (host, subresources.to_vec());
+        assert_eq!(overtaken(&[up(1, &[0]), up(2, &[0]), up(1, &[0]), up(1, &[0])]), [true, false, true, false]);
+        assert_eq!(overtaken(&[up(1, &[0, 1]), up(1, &[1])]), [false, false]);
+        // By two later ones together.
+        assert_eq!(overtaken(&[up(1, &[0, 1]), up(1, &[1]), up(1, &[0, 2])]), [true, false, false]);
+    }
 
     #[test]
     fn sent_advances_only_through_a_matching_texture_and_releases_each_predecessor() {
