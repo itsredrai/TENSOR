@@ -173,6 +173,12 @@ struct File {
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<HashMap<ReplacementKey, File>, String>> = OnceLock::new();
 
+/// TENSOR: a mesh program's hash and that of the pixel program it is drawn with.
+type PairKey = (ReplacementHash, ReplacementHash);
+
+/// TENSOR: the folder's pairs ([`pair`]): the code of the mesh program and of the pixel program.
+static PAIRS: OnceLock<HashMap<PairKey, [File; 2]>> = OnceLock::new();
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -266,6 +272,17 @@ pub(crate) fn identity() -> [u8; 32] {
                 }
             }
         }
+        // TENSOR: and the pairs, in the order of their hashes.
+        let mut pairs: Vec<_> = PAIRS.get().into_iter().flatten().collect();
+        pairs.sort_unstable_by_key(|(k, _)| (k.0.0, k.1.0));
+        for (key, both) in pairs {
+            hash.update(&key.0.0.to_le_bytes());
+            hash.update(&key.1.0.to_le_bytes());
+            for file in both {
+                hash.update(&(file.bytes.len() as u64).to_le_bytes());
+                hash.update(&file.bytes);
+            }
+        }
         *hash.finalize().as_bytes()
     })
 }
@@ -336,6 +353,7 @@ const RETURNED: &[&str] = &[
     "64ea0f3428db6a24.pixel",
     "6539386abadf88c7.pixel",
     "43fc2af1f70920f1.pixel",
+    "d4f7cbbbf181e452.pixel",
 ];
 
 /// TENSOR: the two foliage mesh programs, back in the same way (`LARP_FOLIAGE_REPLACEMENTS=0` leaves them
@@ -364,6 +382,25 @@ const FOLIAGE_SHADOWS: &[&str] = &["ff2afa5e9a460ff0.mesh", "9b330a4c15bc3e97.me
 /// translations run.
 const GROUND: &[&str] = &["a6a6702e5c2a8ba9.mesh", "df4b2c7798c14c90.mesh"];
 
+/// TENSOR: the final gathers of the screen probes, each with the file that leaves out the probes' own diffuse light near
+/// the eye (HELD_LIGHT in `shaders/replace/final_gather_probes.hlsli`). It is loaded in place of the program's own where
+/// the layer's estimate holds that light to itself (`crate::ambient::holds`), and has the program's hash but for the last
+/// digit, as with the foliage. `LARP_HELD_LIGHT=0`: the light is read everywhere.
+const HELD: &[(&str, &str)] = &[
+    ("2dc364df5d3278b8.compute", "2dc364df5d3278b9.compute"),
+    ("940c2635dc1312f4.compute", "940c2635dc1312f5.compute"),
+];
+
+/// TENSOR: the reflections resolved over time, with the file in which far paint believes a jump only once it lasts. It is
+/// loaded in place of the program's own where no ray is traced (`LARP_SOFT_RT`, `LARP_RT=off`) and what the screen does not
+/// show is an estimate: a real ray's jump is one of the scene's. `LARP_JUMPS_WAIT=0`: as with real rays.
+const JUMPS_WAIT: (&str, &str) = ("71883e40620a567a.compute", "71883e40620a567b.compute");
+
+/// TENSOR: the light of the probes' missed rays for a run where no ray hits: it does not ask the primary cache for what a
+/// cache cannot give whose every depth is 0. That is so with the neutral gather alone ([`primary_gather_neutral_enabled`]).
+/// `LARP_MISS_PROGRAMS=0`: the translation runs (0.24 ms of a frame in place of 0.13 on a GTX 1650).
+const PROBE_MISS: &str = "b48d48f8304e5bd3.compute";
+
 /// TENSOR: which of the returned replacements are used, read once with the folder. The programs a run
 /// uses are part of what its pipelines are known by ([`identity`]), so a switch needs no more than that.
 #[derive(Debug, Clone, Copy)]
@@ -372,17 +409,30 @@ struct Returned {
     foliage: bool,
     wind_once: bool,
     ground: bool,
+    held: bool,
+    /// [`JUMPS_WAIT`].
+    jumps_wait: bool,
+    /// [`PROBE_MISS`].
+    misses: bool,
+    /// The primary cache's gather is the neutral one.
+    neutral: bool,
 }
 
 impl Returned {
     fn wanted() -> Returned {
-        static ON: [OnceLock<bool>; 4] = [const { OnceLock::new() }; 4];
+        static ON: [OnceLock<bool>; 7] = [const { OnceLock::new() }; 7];
         let on = |k: usize, var: &str, label: &str| crate::perf_flags::env_bool(&ON[k], var, label);
         Returned {
             graphics: on(0, "LARP_GRAPHICS_REPLACEMENTS", "our own PBR, ped, terrain and foliage pixel programs"),
             foliage: on(1, "LARP_FOLIAGE_REPLACEMENTS", "our own foliage mesh programs"),
             wind_once: on(2, "LARP_FOLIAGE_WIND_ONCE", "foliage wind found once a plant"),
             ground: on(3, "LARP_GROUND_REPLACEMENTS", "our own ground cover mesh programs"),
+            held: on(4, "LARP_HELD_LIGHT", "the probes' diffuse light left out where the estimate holds it")
+                && crate::ambient::holds(),
+            jumps_wait: on(6, "LARP_JUMPS_WAIT", "far paint believes a jump of its reflection only once it lasts")
+                && (larp_shader::soft_rt() || crate::rt::off()),
+            misses: on(5, "LARP_MISS_PROGRAMS", "the probes' missed rays without questions to a cache that holds nothing"),
+            neutral: primary_gather_neutral_enabled(),
         }
     }
 
@@ -395,12 +445,25 @@ impl Returned {
         if !self.ground && GROUND.iter().any(|r| belongs(name, r)) {
             return Err("LARP_GROUND_REPLACEMENTS");
         }
+        if belongs(name, PROBE_MISS) {
+            return match (self.misses, self.neutral) {
+                (false, _) => Err("LARP_MISS_PROGRAMS"),
+                (true, false) => Err("LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL"),
+                (true, true) => Ok(None),
+            };
+        }
         if FOLIAGE_SHADOWS.iter().any(|r| belongs(name, r)) {
             return match (self.foliage, self.wind_once) {
                 (false, _) => Err("LARP_FOLIAGE_REPLACEMENTS"),
                 (true, false) => Err("LARP_FOLIAGE_WIND_ONCE"),
                 (true, true) => Ok(None),
             };
+        }
+        if let Some(&(own, _)) = HELD.iter().find(|&&(_, held)| belongs(name, held)) {
+            return if self.held { Ok(Some(own)) } else { Err("LARP_HELD_LIGHT") };
+        }
+        if belongs(name, JUMPS_WAIT.1) {
+            return if self.jumps_wait { Ok(Some(JUMPS_WAIT.0)) } else { Err("LARP_JUMPS_WAIT") };
         }
         for &(own, once) in RETURNED_FOLIAGE {
             let second = belongs(name, once);
@@ -439,23 +502,124 @@ fn moves_halves(hash: &str, stage: &str) -> bool {
 /// `shaders/replace/user_data.hlsli`): the first after the last of their console layouts.
 const ZERO_DWORD: u32 = 17;
 
-/// TENSOR: `host` with the host's 0 (`larp_shader::emit::USER_ZERO`) at [`ZERO_DWORD`]. On NVIDIA the
+/// TENSOR: the other replacements that add the host's 0 to a row of their user data, each with the dword it stands at in
+/// a GeForce's translation (behind the title's own, `emit/lower.rs` `host_word`). Another card's translation has no such
+/// dword, and its root constants end before the row of the first four: what those read there then is anything.
+const ZERO_ELSEWHERE: &[(&str, u32)] = &[
+    ("1b14318ca02eeada.pixel", 15),
+    ("1cd9bc634417a981.pixel", 15),
+    ("60aa3af524b8e3d4.pixel", 15),
+    ("a9a0b814cd938ec0.pixel", 15),
+    ("6578e6455aa7bedc.pixel", 10),
+    ("983a4ff5b7f5e8b6.pixel", 10),
+];
+
+/// TENSOR: the dword at which the replacement for program `hash` of `stage` reads the host's 0, if it reads one.
+fn zero_of(hash: &str, stage: &str) -> Option<u32> {
+    if returned(hash, stage) {
+        return Some(ZERO_DWORD);
+    }
+    ZERO_ELSEWHERE.iter().find(|(name, _)| name.split_once('.') == Some((hash, stage))).map(|&(_, at)| at)
+}
+
+/// TENSOR: `host` with the host's 0 (`larp_shader::emit::USER_ZERO`) at dword `at` ([`zero_of`]). On NVIDIA the
 /// translation asks for it at that very dword; on another card it is added. Why not, if the translation
 /// has something else there.
-fn with_zero(mut host: HostShader) -> Result<HostShader, String> {
-    let zero = UserData { index: ZERO_DWORD, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 };
-    let there = host.user_data.iter().copied().find(|u| u.index == ZERO_DWORD);
+fn with_zero(mut host: HostShader, at: u32) -> Result<HostShader, String> {
+    let zero = UserData { index: at, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 };
+    let there = host.user_data.iter().copied().find(|u| u.index == at);
     match there {
         None => host.user_data.push(zero),
         Some(u) if u == zero => {}
         Some(u) => {
             return Err(format!(
-                "it reads user-data dword {ZERO_DWORD} as the host's 0, and the translation has {}/{:?}/{} there",
+                "it reads user-data dword {at} as the host's 0, and the translation has {}/{:?}/{} there",
                 u.slot, u.root, u.dword
             ));
         }
     }
     Ok(host)
+}
+
+/// TENSOR: the pair and the stage a file is for by its name, `<mesh hash>-<pixel hash>.<mesh|pixel>.dxil`.
+fn pair_key(name: &str) -> Option<(PairKey, usize)> {
+    let (hashes, stage) = name.strip_suffix(".dxil")?.split_once('.')?;
+    let (mesh, pixel) = hashes.split_once('-')?;
+    let at = ["mesh", "pixel"].iter().position(|&s| s == stage)?;
+    Some(((ReplacementHash::parse(mesh)?, ReplacementHash::parse(pixel)?), at))
+}
+
+/// TENSOR: the pairs among `paths`, each of two usable files, and the number of files refused.
+/// `LARP_MESH_PAIRS=0` leaves them all out: those pipelines are made of the translations.
+fn read_pairs(paths: &[PathBuf]) -> (HashMap<PairKey, [File; 2]>, u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !crate::perf_flags::env_bool(&ON, "LARP_MESH_PAIRS", "our own pairs of a mesh and a pixel program") {
+        return (HashMap::new(), 0);
+    }
+    let mut refused = 0;
+    let mut halves: HashMap<PairKey, [Option<File>; 2]> = HashMap::new();
+    for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let file = pair_key(name)
+            .ok_or_else(|| "not named <mesh hash>-<pixel hash>.<mesh|pixel>.dxil".to_owned())
+            .and_then(|(key, at)| {
+                let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+                let (hash, stage, kind) =
+                    [(key.0, "mesh", ShaderKind::Mesh), (key.1, "pixel", ShaderKind::Pixel)][at];
+                Ok((key, at, load_bytes(path.clone(), bytes, hash, stage, kind)?.1))
+            });
+        match file {
+            Ok((key, at, file)) => halves.entry(key).or_default()[at] = Some(file),
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+            }
+        }
+    }
+    let mut pairs = HashMap::new();
+    for (key, files) in halves {
+        if let [Some(mesh), Some(pixel)] = files {
+            pairs.insert(key, [mesh, pixel]);
+        } else {
+            refused += 1;
+            tracing::warn!("shader replacement refused: half a pair, {}-{}; the translations are used", key.0, key.1);
+        }
+    }
+    (pairs, refused)
+}
+
+/// TENSOR: our own code for mesh program `mesh` and pixel program `pixel` in the pipelines that have both,
+/// where the first hands the second its values in fewer components than the title's do (the files
+/// `<mesh>-<pixel>.<stage>.hlsl`). Each keeps its own program in every other pipeline. As with [`apply`] each binds
+/// a part of what its translation does, and finds the host's 0 at [`ZERO_DWORD`].
+pub(crate) fn pair(mesh: (&str, &HostShader), pixel: (&str, &HostShader)) -> Option<[&'static [u8]; 2]> {
+    let key = (ReplacementHash::parse(mesh.0)?, ReplacementHash::parse(pixel.0)?);
+    let files = PAIRS.get()?.get(&key)?;
+    for (file, host) in files.iter().zip([mesh.1, pixel.1]) {
+        if let Some(why) = unfit(file, host) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    file = %file.path.display(),
+                    "a pair of programs of our own is not used (said once): {why}; the translations are"
+                );
+            });
+            return None;
+        }
+    }
+    Some([&files[0].bytes, &files[1].bytes])
+}
+
+/// TENSOR: why a program of a pair cannot run in the place of the translation `host`.
+fn unfit(file: &File, host: &HostShader) -> Option<String> {
+    let zero = UserData { index: ZERO_DWORD, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 };
+    if !host.user_data.contains(&zero) {
+        return Some(format!("user-data dword {ZERO_DWORD} is not the host's 0"));
+    }
+    let outside = |b: &&Binding| {
+        b.upper < b.lower || b.upper - b.lower >= 256 || (b.lower..=b.upper).any(|r| !declared(host, b, r))
+    };
+    file.bindings.iter().find(outside).map(|b| format!("it binds {b}, which the host does not declare"))
 }
 
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
@@ -469,6 +633,14 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    // TENSOR: files for two programs have both hashes in the name, a hyphen between.
+    let (pairs, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains('-') && n.ends_with(".dxil")));
+    let (pairs, half) = read_pairs(&pairs);
+    refused += half;
+    let paired = pairs.len();
+    let _ = PAIRS.set(pairs);
     let returned = Returned::wanted();
     for path in paths {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| retired(n)) {
@@ -577,6 +749,10 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
             }
             Err(why) => {
                 refused += 1;
+                // TENSOR: with the title's own gather the cache has depths.
+                if let Some((probes, stage, _)) = key(PROBE_MISS, "") {
+                    files.remove(&(probes, stage));
+                }
                 tracing::error!(
                     hash = PRIMARY_GATHER_HASH,
                     "LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL: failed to load embedded neutral stub: {why}"
@@ -590,6 +766,7 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        paired,
         refused,
         "shader replacements: folder read"
     );
@@ -917,7 +1094,10 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
     let returned = returned(hash, stage);
-    let with = with_views(host, &file.views).and_then(|with| if returned { with_zero(with) } else { Ok(with) });
+    let with = with_views(host, &file.views).and_then(|with| match zero_of(hash, stage) {
+        Some(at) => with_zero(with, at),
+        None => Ok(with),
+    });
     let with = match with {
         Ok(with) => with,
         Err(why) => {
@@ -1010,55 +1190,143 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 /// that code in place of what the program runs, and binds as before; while [`SECOND`] is on (the lever
 /// `switch LARP_SHADER_AB_NOW:1`, `crate::live`) the card runs the second ones. So two versions of a program
 /// are timed in one place, seconds apart. The other code must bind no more than the program's own does:
-/// the host refuses the state otherwise, and the pipeline has none.
-pub(crate) static SECOND: crate::live::Live = crate::live::Live::new("LARP_SHADER_AB_NOW", false);
+/// the host refuses the state otherwise, and the pipeline has none. Folders in it named `1` to `9` hold more
+/// such sets, each with a lever of its own (`switch LARP_SHADER_AB_3:1`): many versions in one run. And when the
+/// file `again` in the folder is written, the folder is read again while the title runs ([`follow_seconds`]).
+pub(crate) static SECOND: [crate::live::Live; 10] = [
+    crate::live::Live::new("LARP_SHADER_AB_NOW", false),
+    crate::live::Live::new("LARP_SHADER_AB_1", false),
+    crate::live::Live::new("LARP_SHADER_AB_2", false),
+    crate::live::Live::new("LARP_SHADER_AB_3", false),
+    crate::live::Live::new("LARP_SHADER_AB_4", false),
+    crate::live::Live::new("LARP_SHADER_AB_5", false),
+    crate::live::Live::new("LARP_SHADER_AB_6", false),
+    crate::live::Live::new("LARP_SHADER_AB_7", false),
+    crate::live::Live::new("LARP_SHADER_AB_8", false),
+    crate::live::Live::new("LARP_SHADER_AB_9", false),
+];
 
-fn second_files() -> &'static HashMap<ReplacementKey, std::sync::Arc<[u8]>> {
-    static FILES: OnceLock<HashMap<ReplacementKey, std::sync::Arc<[u8]>>> = OnceLock::new();
-    FILES.get_or_init(|| {
-        let Some(dir) = std::env::var_os("LARP_SHADER_AB").filter(|dir| !dir.is_empty()) else { return HashMap::new() };
-        let files = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path());
-        let files = files.filter(|path| path.extension().is_some_and(|e| e == "dxil"));
-        let files: HashMap<_, _> = files
-            .filter_map(|path| match load(&path) {
-                Ok((key, file)) => Some((key, file.bytes.into())),
-                Err(why) => {
-                    tracing::warn!(file = %path.display(), "second code of a program refused: {why}");
-                    None
-                }
-            })
-            .collect();
-        tracing::info!("second code to compare with: {} programs from {}", files.len(), Path::new(&dir).display());
-        files
-    })
+/// The other code, by its set and the program.
+type Seconds = HashMap<(usize, ReplacementKey), std::sync::Arc<[u8]>>;
+
+fn seconds_in(dir: &Path) -> Seconds {
+    let mut files = Seconds::new();
+    for set in 0..SECOND.len() {
+        let dir = if set == 0 { dir.to_owned() } else { dir.join(set.to_string()) };
+        for path in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+            if path.extension().is_none_or(|e| e != "dxil") {
+                continue;
+            }
+            match load(&path) {
+                Ok((key, file)) => drop(files.insert((set, key), file.bytes.into())),
+                Err(why) => tracing::warn!(file = %path.display(), "second code of a program refused: {why}"),
+            }
+        }
+    }
+    files
+}
+
+fn second_folder() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("LARP_SHADER_AB").filter(|dir| !dir.is_empty()).map(Into::into)).as_deref()
+}
+
+/// Whether the launch names a folder of other code: pipelines then keep what their second states are made of.
+pub(crate) fn compares() -> bool {
+    second_folder().is_some()
+}
+
+/// The other code there is now, read when first asked for.
+static SECONDS: std::sync::RwLock<Option<std::sync::Arc<Seconds>>> = std::sync::RwLock::new(None);
+
+fn second_files() -> std::sync::Arc<Seconds> {
+    let Some(dir) = second_folder() else { return Default::default() };
+    if let Some(files) = &*SECONDS.read().unwrap_or_else(|e| e.into_inner()) {
+        return files.clone();
+    }
+    let mut now = SECONDS.write().unwrap_or_else(|e| e.into_inner());
+    let read = || {
+        let files = seconds_in(dir);
+        tracing::info!("second code to compare with: {} programs from {}", files.len(), dir.display());
+        follow_seconds(dir);
+        std::sync::Arc::new(files)
+    };
+    now.get_or_insert_with(read).clone()
+}
+
+/// The keys of the code that is in one of the two and not, or other, in the other.
+fn unlike(before: &Seconds, now: &Seconds) -> std::collections::HashSet<(usize, ReplacementKey)> {
+    let other = |a: &Seconds, b: &Seconds| -> Vec<(usize, ReplacementKey)> {
+        a.iter().filter(|(key, code)| b.get(key) != Some(code)).map(|(key, _)| *key).collect()
+    };
+    other(before, now).into_iter().chain(other(now, before)).collect()
+}
+
+/// Follows the file `again` of the folder on a thread of its own: when it is written, the folder is read again, and
+/// every pipeline that runs a program whose other code is new or changed gets new second states while the title runs.
+/// `again.done` then holds what `again` held and what came of it, for the script that waits.
+fn follow_seconds(dir: &'static Path) {
+    let follow = move || {
+        let stamp = || std::fs::metadata(dir.join("again")).and_then(|file| file.modified()).ok();
+        let mut last = stamp();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let now = stamp();
+            if now.is_none() || now == last {
+                continue;
+            }
+            last = now;
+            let began = std::time::Instant::now();
+            let asked = std::fs::read_to_string(dir.join("again")).unwrap_or_default();
+            let files = std::sync::Arc::new(seconds_in(dir));
+            let before = SECONDS.write().unwrap_or_else(|e| e.into_inner()).replace(files.clone()).unwrap_or_default();
+            let changed = unlike(&before, &files);
+            let [made, refused] = crate::pipeline::host::seconds_again(|set, hash, stage| {
+                key(&format!("{hash}.{stage}"), "").is_some_and(|(hash, stage, _)| changed.contains(&(set, (hash, stage))))
+            });
+            let said = format!(
+                "{} programs, {} new or changed, {made} states made, {refused} refused, {:.1} s",
+                files.len(),
+                changed.len(),
+                began.elapsed().as_secs_f64()
+            );
+            tracing::info!("second code read again: {said}");
+            let _ = std::fs::write(dir.join("again.done"), format!("{}\n{said}\n", asked.trim()));
+        }
+    };
+    let _ = std::thread::Builder::new().name("larp-second-code".into()).spawn(follow);
 }
 
 thread_local! {
-    /// Whether the state being made on this thread is a pipeline's second one.
-    static MAKING_SECOND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The set whose code the state being made on this thread runs; none: the pipeline's own state.
+    static MAKING_SECOND: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether there is second code for program `hash` of `stage`.
-pub(crate) fn has_second(hash: &str, stage: &str) -> bool {
-    !second_files().is_empty() && second_of(hash, stage).is_some()
+/// The sets with second code for one of `programs` (hash and stage).
+pub(crate) fn second_sets<'a>(programs: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> Vec<usize> {
+    if !compares() || second_files().is_empty() {
+        return Vec::new();
+    }
+    let has = |&set: &usize| programs.clone().any(|(hash, stage)| second_of(set, hash, stage).is_some());
+    (0..SECOND.len()).filter(has).collect()
 }
 
-fn second_of(hash: &str, stage: &str) -> Option<std::sync::Arc<[u8]>> {
+fn second_of(set: usize, hash: &str, stage: &str) -> Option<std::sync::Arc<[u8]>> {
     let (hash, stage, _) = key(&format!("{hash}.{stage}"), "")?;
-    second_files().get(&(hash, stage)).cloned()
+    second_files().get(&(set, (hash, stage))).cloned()
 }
 
-/// Makes a pipeline's second state: [`second_code`] answers on this thread while `make` runs.
-pub(crate) fn making_second<T>(make: impl FnOnce() -> T) -> T {
-    MAKING_SECOND.set(true);
+/// Makes a pipeline's state with the code of `set`: [`second_code`] answers on this thread while `make` runs.
+pub(crate) fn making_second<T>(set: usize, make: impl FnOnce() -> T) -> T {
+    MAKING_SECOND.set(Some(set));
     let made = make();
-    MAKING_SECOND.set(false);
+    MAKING_SECOND.set(None);
     made
 }
 
 /// The second code of program `hash` of `stage`, while a second state is made.
 pub(crate) fn second_code(hash: &str, stage: &str) -> Option<std::sync::Arc<[u8]>> {
-    MAKING_SECOND.get().then(|| second_of(hash, stage)).flatten()
+    second_of(MAKING_SECOND.get()?, hash, stage)
 }
 
 /// TENSOR: the replacement, by the name its file has, for program `hash` of `stage` translated with just
@@ -1254,6 +1522,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pairs_are_named_by_both_hashes() {
+        let key = |name: &str| pair_key(name).map(|((mesh, pixel), at)| (mesh.0, pixel.0, at));
+        assert_eq!(key("0123456789abcdef-00000000000000ff.mesh.dxil"), Some((0x0123_4567_89ab_cdef, 0xff, 0)));
+        assert_eq!(key("0123456789abcdef-00000000000000ff.pixel.dxil"), Some((0x0123_4567_89ab_cdef, 0xff, 1)));
+        for other in ["0123456789abcdef.mesh.dxil", "0123456789abcdef-ff.mesh.dxil", "0123456789abcdef-00000000000000ff.vertex.dxil"] {
+            assert_eq!(key(other), None);
+        }
+    }
+
+    #[test]
+    fn half_a_pair_or_no_container_is_refused() {
+        let dir = std::env::temp_dir().join(format!("larp-pairs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("0123456789abcdef-00000000000000ff.mesh.dxil");
+        std::fs::write(&path, b"no container").unwrap();
+        let (pairs, refused) = read_pairs(&[path]);
+        assert_eq!((pairs.len(), refused), (0, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn numbered_folders_of_second_code_are_sets_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("larp-second-code-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("3")).unwrap();
+        std::fs::create_dir_all(dir.join("12")).unwrap();
+        for file in ["0123456789abcdef.pixel.dxil", "3/0123456789abcdef.pixel.dxil", "12/0123456789abcdef.pixel.dxil"] {
+            std::fs::write(dir.join(file), b"no container").unwrap();
+        }
+        // What is no container is refused, and none of a folder that is no set is even looked at.
+        assert!(seconds_in(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(second_sets([("0123456789abcdef", "pixel")].into_iter()), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn second_code_that_is_new_gone_or_other_is_unlike() {
+        let of = |files: &[(usize, &str, u8)]| -> Seconds {
+            let key = |set: usize, hash: &str| key(&format!("{hash}.pixel"), "").map(|(hash, stage, _)| (set, (hash, stage))).unwrap();
+            files.iter().map(|&(set, hash, code)| (key(set, hash), vec![code].into())).collect()
+        };
+        let before = of(&[(0, "0123456789abcdef", 1), (1, "0123456789abcdef", 1), (2, "0123456789abcdef", 1)]);
+        let now = of(&[(0, "0123456789abcdef", 1), (1, "0123456789abcdef", 2), (3, "0123456789abcdef", 1)]);
+        let mut sets: Vec<usize> = unlike(&before, &now).into_iter().map(|(set, _)| set).collect();
+        sets.sort();
+        assert_eq!(sets, [1, 2, 3]);
+        assert!(unlike(&now, &now).is_empty());
+    }
+
+    #[test]
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("72c739b61097456d.vertex.dxil"));
         assert!(retired("72c739b61097456d.vertex.views"));
@@ -1282,7 +1599,16 @@ mod tests {
         }
     }
 
-    const ALL: Returned = Returned { graphics: true, foliage: true, wind_once: true, ground: true };
+    const ALL: Returned = Returned {
+        graphics: true,
+        foliage: true,
+        wind_once: true,
+        ground: true,
+        held: true,
+        jumps_wait: true,
+        misses: true,
+        neutral: true,
+    };
 
     #[test]
     fn returned_replacements_are_loaded_for_their_programs() {
@@ -1314,6 +1640,27 @@ mod tests {
     }
 
     #[test]
+    fn the_program_for_missed_rays_needs_its_switch_and_the_neutral_gather() {
+        let file = &format!("{PROBE_MISS}.dxil");
+        assert!(!retired(file) && key(file, ".dxil").is_some(), "{file}");
+        assert_eq!(ALL.place(file), Ok(None), "{file}");
+        assert_eq!(Returned { misses: false, ..ALL }.place(file), Err("LARP_MISS_PROGRAMS"));
+        let native = Returned { neutral: false, ..ALL };
+        assert_eq!(native.place(file), Err("LARP_SOFT_RT_PRIMARY_GATHER_NEUTRAL"));
+        assert_eq!(native.place("2dc364df5d3278b8.compute.dxil"), Ok(None));
+    }
+
+    #[test]
+    fn far_paint_waits_only_where_the_card_traces_no_rays() {
+        let [own, waits] = [JUMPS_WAIT.0, JUMPS_WAIT.1].map(|name| format!("{name}.dxil"));
+        // As with the foliage: the second comes last and takes the place.
+        assert!(own < waits && !retired(&own) && !retired(&waits));
+        assert_eq!([ALL.place(&own), ALL.place(&waits)], [Ok(None), Ok(Some(JUMPS_WAIT.0))]);
+        let traces = Returned { jumps_wait: false, ..ALL };
+        assert_eq!([traces.place(&own), traces.place(&waits)], [Ok(None), Err("LARP_JUMPS_WAIT")]);
+    }
+
+    #[test]
     fn replacements_that_move_halves_are_named_as_files_are() {
         for name in HALVES {
             let file = format!("{name}.dxil");
@@ -1336,7 +1683,7 @@ mod tests {
             let file = format!("{name}.dxil");
             assert_eq!(no_ground.place(&file), Err("LARP_GROUND_REPLACEMENTS"));
             // Ground cover's pixel programs and the foliage have their own switches.
-            for others in [ALL, Returned { graphics: false, foliage: false, wind_once: false, ..ALL }] {
+            for others in [ALL, Returned { graphics: false, foliage: false, wind_once: false, held: false, ..ALL }] {
                 assert_eq!(others.place(&file), Ok(None));
             }
         }
@@ -1354,7 +1701,15 @@ mod tests {
         assert_eq!(not_once.place(own), Ok(None));
         assert_eq!(not_once.place(once), Err("LARP_FOLIAGE_WIND_ONCE"));
         assert_eq!(not_once.place(shadow), Err("LARP_FOLIAGE_WIND_ONCE"));
-        for switches in [ALL, no_graphics, no_foliage, not_once, no_ground] {
+        let not_held = Returned { held: false, ..ALL };
+        for &(own, held) in HELD {
+            let [first, second] = [own, held].map(|name| format!("{name}.dxil"));
+            // As with the foliage: the second comes last and takes the place.
+            assert!(first < second && !retired(&first) && !retired(&second), "{first}, {second}");
+            assert_eq!([ALL.place(&first), ALL.place(&second)], [Ok(None), Ok(Some(own))]);
+            assert_eq!([not_held.place(&first), not_held.place(&second)], [Ok(None), Err("LARP_HELD_LIGHT")]);
+        }
+        for switches in [ALL, no_graphics, no_foliage, not_once, no_ground, not_held] {
             assert_eq!(switches.place(other), Ok(None));
         }
     }
@@ -1383,12 +1738,39 @@ mod tests {
         let table = UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 };
         let zero = UserData { index: 17, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 };
         // Another card's translation does not ask for it; NVIDIA's has it there already.
-        assert_eq!(with_zero(host(vec![table])).unwrap().user_data, [table, zero]);
-        let nvidia = with_zero(host(vec![table, zero])).unwrap();
+        assert_eq!(with_zero(host(vec![table]), ZERO_DWORD).unwrap().user_data, [table, zero]);
+        let nvidia = with_zero(host(vec![table, zero]), ZERO_DWORD).unwrap();
         assert_eq!(nvidia.user_data, [table, zero]);
         assert_eq!(nvidia.user_data_dwords(), 20);
         // The title's own dword there: the replacement would read it as the row to add.
-        assert!(with_zero(host(vec![UserData { index: 17, ..table }])).is_err());
+        assert!(with_zero(host(vec![UserData { index: 17, ..table }]), ZERO_DWORD).is_err());
+    }
+
+    #[test]
+    fn the_programs_of_the_tiles_find_the_hosts_zero_on_every_card() {
+        let table = |index| UserData { index, slot: index as u8, root: RootType::Table, dword: 0 };
+        for &(name, at) in ZERO_ELSEWHERE {
+            let (hash, stage) = name.split_once('.').unwrap();
+            assert!(key(name, "").is_some() && !returned(hash, stage) && zero_of(hash, stage) == Some(at), "{name}");
+            // Their translations read two tables, in dwords 8 and 9; without the 0 the constants end at 12.
+            let made = with_zero(host(vec![table(8), table(9)]), at).unwrap();
+            assert!(made.user_data_dwords() > at, "{name}");
+            assert_eq!(with_zero(made.clone(), at).unwrap().user_data, made.user_data, "{name}");
+        }
+        assert_eq!(zero_of("d4f7cbbbf181e452", "pixel"), Some(ZERO_DWORD));
+        assert_eq!(zero_of("71883e40620a567a", "compute"), None);
+    }
+
+    /// A program of ours binds what the translation it replaces binds, and one that is formed anew may bind less: ours
+    /// would be refused, and nobody would see more than a line in the log.
+    #[test]
+    fn no_replaced_program_is_formed_anew() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shaders/replace");
+        let names = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        let hashes: Vec<String> = names.filter(|n| n.ends_with(".hlsl")).map(|n| n.split('.').next().unwrap().to_owned()).collect();
+        assert!(hashes.len() > 100);
+        let anew: Vec<&String> = hashes.iter().filter(|hash| larp_shader::emit::formed_anew(hash)).collect();
+        assert!(anew.is_empty(), "take these from the later lists of by_hash: {anew:?}");
     }
 
     #[test]

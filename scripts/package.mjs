@@ -38,7 +38,7 @@ const retired = new Set([...list[1].matchAll(/"([0-9a-f]{16}\.\w+)"/g)].map(m =>
 const shaders = path.join(root, 'target/shader-replace')
 let count = 0
 for (const file of fs.readdirSync(shaders)) {
-  if (!/^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$/.test(file) || retired.has(file.replace(/\.\w+$/, ''))) continue
+  if (!/^([0-9a-f]{16}-)?[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$/.test(file) || retired.has(file.replace(/\.\w+$/, ''))) continue
   fs.copyFileSync(path.join(shaders, file), path.join(home, 'shader-replace', file))
   count++
 }

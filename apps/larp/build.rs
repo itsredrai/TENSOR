@@ -67,10 +67,16 @@ fn build_id() {
 const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
 
 /// The target profile of a file named `<16 hex>.<stage>` (without its
-/// extension); `None` for any other name.
+/// extension), or `<16 hex>-<16 hex>.<mesh|pixel>` for a mesh program and
+/// a pixel program drawn together; `None` for any other name.
 fn profile(name: &str) -> Option<&'static str> {
     let (hash, stage) = name.split_once('.')?;
-    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    let is_hash = |h: &str| h.len() == 16 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let named = match hash.split_once('-') {
+        Some((mesh, pixel)) => is_hash(mesh) && is_hash(pixel) && matches!(stage, "mesh" | "pixel"),
+        None => is_hash(hash),
+    };
+    if !named {
         return None;
     }
     STAGES.iter().find(|(s, _)| *s == stage).map(|(_, p)| *p)
@@ -78,6 +84,17 @@ fn profile(name: &str) -> Option<&'static str> {
 
 fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The newest of the programs that `path` takes in whole (`#include "….hlsl"`), by modification time: such a one is no
+/// include by its name ([`newest_include`]).
+fn newest_program(path: &Path) -> Option<SystemTime> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let named = |line: &str| {
+        let (name, _) = line.trim().strip_prefix("#include")?.trim().strip_prefix('"')?.split_once('"')?;
+        name.ends_with(".hlsl").then(|| path.with_file_name(name))
+    };
+    text.lines().filter_map(named).filter_map(|program| modified(&program)).max()
 }
 
 /// The newest include under `dir`, by modification time.
@@ -210,6 +227,7 @@ fn replacements() {
             }
             continue;
         }
+        let from = from.max(newest_program(path));
         let to = out.join(format!("{name}.dxil"));
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
