@@ -30,7 +30,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MINIMUM, ID3D12Device1,
@@ -65,14 +65,108 @@ const STEPS: [u64; 2] = [64 << 10, 256 << 10];
 /// The MiB of the fed graphics heap written since the last line of the log, a bit each.
 static FED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Its heaps of [`FED_HEAP`] (`crate::poolheap` `fed_row`) written since [`Idle`] first looked, a bit each.
+static FED_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const FED_HEAP: u64 = 4 << 20;
+
 /// Bytes `[at, at + len)` of the fed graphics heap go up (`crate::heapfeed` `send`).
 pub(crate) fn fed_written(at: u64, len: u64) {
-    for mib in at >> 20..=(at + len.max(1) - 1) >> 20 {
-        let Some(word) = FED.get((mib / 64) as usize) else { return };
-        let bit = 1u64 << (mib % 64);
+    let last = at + len.max(1) - 1;
+    mark(&FED, at >> 20, last >> 20);
+    mark(&FED_HEAPS, at / FED_HEAP, last / FED_HEAP);
+}
+
+/// Sets the bits `first` to `last` of `words`, as far as they go.
+fn mark(words: &[AtomicU64], first: u64, last: u64) {
+    for n in first..=last {
+        let Some(word) = words.get((n / 64) as usize) else { return };
+        let bit = 1u64 << (n % 64);
         if word.load(Relaxed) & bit == 0 {
             word.fetch_or(bit, Relaxed);
         }
+    }
+}
+
+/// How many of the first `n` bits of `words` are not set.
+fn unmarked(words: &[AtomicU64], n: u64) -> u64 {
+    (0..n).filter(|n| words.get((n / 64) as usize).is_some_and(|word| word.load(Relaxed) >> (n % 64) & 1 == 0)).count() as u64
+}
+
+/// Whether one of the ranges `read`, in order and apart from one another, holds a byte of `[from, to)`.
+pub(crate) fn touches(read: &[(usize, usize)], from: usize, to: usize) -> bool {
+    let next = read.partition_point(|range| range.1 <= from);
+    read.get(next).is_some_and(|range| range.0 < to)
+}
+
+/// Says once a minute how much of the card's large buffers no frame uses, and does nothing about it: copies of title
+/// memory of 1 MB and more (`crate::shadow` `large_copies`), and heaps of the title's graphics heap that were filled once
+/// and never written again. On the thread of `crate::room`'s looks.
+#[derive(Default)]
+pub(crate) struct Idle {
+    /// Looks in a row that found the world drawn: a menu names none of it.
+    world: u32,
+    said: Option<Instant>,
+    /// The marks of the graphics heap are of what was written after its first fill.
+    fed: bool,
+}
+
+impl Idle {
+    const WORLD: u32 = 30;
+    const EVERY: Duration = Duration::from_secs(60);
+    /// The frames after which a copy counts as unnamed, as for the shadow maps (`crate::resource`).
+    const UNNAMED: u64 = 300;
+    /// How many of the largest are said by address.
+    const SAID: usize = 5;
+
+    /// One look, at `draws` a frame.
+    pub(crate) fn look(&mut self, draws: u64) {
+        self.world = if draws >= crate::room::WORLD_DRAWS { self.world.saturating_add(1) } else { 0 };
+        if self.world < Self::WORLD || self.said.is_some_and(|at| at.elapsed() < Self::EVERY) {
+            return;
+        }
+        self.said = Some(Instant::now());
+        // (What a list reaches by a staged view, or a program by an index it computes, names no copy.)
+        let mut read: Vec<(usize, usize)> = Vec::new();
+        let mut note = |at: u64, bytes: u64| read.push((at as usize, (at + bytes) as usize));
+        crate::descriptor::stage::each_buffer(&mut note);
+        crate::draw::each_picked(&mut note);
+        let mut copies = crate::shadow::large_copies(&crate::shadow::joined(read));
+        let mb_of = |is: &dyn Fn(&crate::shadow::Large) -> bool| copies.iter().filter(|c| is(c)).map(|c| c.len).sum::<u64>() >> 20;
+        let [all, card, pc] = [mb_of(&|_| true), mb_of(&|c| c.card), mb_of(&|c| !c.card)];
+        let [unnamed_card, unnamed_pc] = [true, false].map(|on| mb_of(&|c| c.card == on && c.unnamed > Self::UNNAMED));
+        let count = copies.len();
+        copies.retain(|c| c.unnamed > Self::UNNAMED);
+        copies.sort_unstable_by_key(|c| std::cmp::Reverse(c.len));
+        let largest: Vec<String> = copies
+            .iter()
+            .take(Self::SAID)
+            .map(|c| format!("{:#x} {} MB {} frames{}", c.start, c.len >> 20, c.unnamed, if c.card { "" } else { " (PC)" }))
+            .collect();
+        // (The writes are noted on a small card only: -1 on others, and before the first fill is behind.)
+        let heaps = crate::heapfeed::card_buffer().map_or(0, |(_, _, bytes)| bytes.div_ceil(FED_HEAP));
+        let unwritten = if self.fed { unmarked(&FED_HEAPS, heaps) as i64 } else { -1 };
+        if !self.fed && heaps != 0 && crate::heaps::tight_card() {
+            FED_HEAPS.iter().for_each(|word| word.store(0, Relaxed));
+            self.fed = true;
+        } else if self.fed {
+            crate::heapfeed::leave_zeros_out();
+        }
+        tracing::info!(
+            copies = count,
+            copies_mb = all,
+            on_card_mb = card,
+            in_pc_mb = pc,
+            unnamed = copies.len(),
+            unnamed_on_card_mb = unnamed_card,
+            unnamed_in_pc_mb = unnamed_pc,
+            largest = %largest.join(", "),
+            fed_heaps = heaps,
+            fed_heaps_unwritten = unwritten,
+            fed_heap_by_card_mb = crate::heapfeed::cards_own_bytes() >> 20,
+            "large buffers by use: copies of title memory of 1 MB and more, and of them those no frame named for {} frames; \
+             4 MB heaps of the title's graphics heap, and of them those never written since the first of these lines",
+            Self::UNNAMED
+        );
     }
 }
 
@@ -334,6 +428,29 @@ mod tests {
     use super::*;
 
     const HEAP: u64 = 4 << 20;
+
+    #[test]
+    fn heaps_never_written_are_counted() {
+        let words = [const { AtomicU64::new(0) }; 2];
+        // A graphics heap of 174 MB: 44 heaps.
+        assert_eq!(unmarked(&words, 44), 44);
+        mark(&words, 0, 0);
+        mark(&words, 10, 12);
+        mark(&words, 12, 12);
+        assert_eq!(unmarked(&words, 44), 40);
+        mark(&words, 60, 70);
+        assert_eq!((unmarked(&words, 44), unmarked(&words, 128)), (40, 113));
+        // Past what there are bits for nothing is noted, and nothing counted.
+        mark(&words, 127, 500);
+        assert_eq!(unmarked(&words, 1000), 112);
+    }
+
+    #[test]
+    fn a_range_read_names_what_it_touches() {
+        let read = [(100, 200), (300, 400)];
+        assert!(touches(&read, 0, 101) && touches(&read, 199, 250) && touches(&read, 150, 160) && touches(&read, 0, 1000));
+        assert!(!touches(&read, 0, 100) && !touches(&read, 200, 300) && !touches(&read, 400, 500) && !touches(&[], 0, 9));
+    }
 
     /// `n` heaps, of which the first `read` were read.
     fn heaps(n: usize, read: usize) -> Vec<(usize, u64, Option<bool>)> {

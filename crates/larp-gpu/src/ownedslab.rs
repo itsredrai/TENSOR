@@ -52,6 +52,17 @@
 //! new owner's uploads.) One range after another in the same bytes needs no
 //! aliasing barrier, being in different submissions (`crate::heaps` `Tiles`).
 //! An empty heap is let go, but for one.
+//!
+//! **TENSOR: in the PC's memory too** (`LARP_SHARED_SLAB_REUSE`). A few copies
+//! that stay keep every heap, so some minutes after the world's entry no more
+//! heaps might be made ([`may_grow`]), and from then on each new copy was
+//! committed. In 38 minutes on foot in Downtown 74 of 240 long frames had 40
+//! to 417 of them, 0.43 ms each on average, on threads that record lists, and
+//! the submission waited for those lists: 52 ms in the middle, and 110 where
+//! the player had just been set down somewhere. So the ranges of these copies
+//! go round as well. The CPU reaches them: a used range gets its zeros where
+//! it is dropped ([`zero_here`]), on the thread that lets the host's objects
+//! go, and is free at once.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -316,9 +327,9 @@ impl<H: Clone> Heaps<H> {
         Some((round.heap.clone(), id, at))
     }
 
-    /// `[at, at + bytes)` of heap `id` is free. The heap itself if that leaves it empty and another is
+    /// `[at, at + bytes)` of heap `id` is free. The heap itself if that leaves it empty and `spare` others are
     /// too: for the caller to let go outside the lock.
-    fn give(&mut self, id: u64, mut at: u64, bytes: u64) -> Option<Round<H>> {
+    fn give(&mut self, id: u64, mut at: u64, bytes: u64, spare: usize) -> Option<Round<H>> {
         let n = self.heaps.iter().position(|h| h.id == id)?;
         let round = &mut self.heaps[n];
         round.free_bytes += bytes;
@@ -337,7 +348,7 @@ impl<H: Clone> Heaps<H> {
         }
         round.free.insert(at, len);
         self.free.insert((len, id, at));
-        if !round.empty() || !self.heaps.iter().any(|h| h.id != id && h.empty()) {
+        if !round.empty() || self.heaps.iter().filter(|h| h.id != id && h.empty()).count() < spare {
             return None;
         }
         self.free.remove(&(len, id, at));
@@ -348,6 +359,11 @@ impl<H: Clone> Heaps<H> {
 /// TENSOR: the heaps whose ranges are used again (module comment), of `H`.
 struct Rounds<H: Clone + 'static> {
     counts: &'static Counts,
+    /// How many empty heaps stay.
+    spare: usize,
+    /// Writes zeros into a used range that no submission may use any more, where the CPU reaches the
+    /// heaps; none where a submission has to.
+    zero: Option<fn(&H, u64, u64)>,
     heaps: Mutex<Heaps<H>>,
     /// Held while a heap is made, outside the lock of `heaps`: who finds no
     /// room meanwhile waits for that one.
@@ -364,15 +380,19 @@ struct Range<H: Clone + 'static> {
     id: u64,
     at: u64,
     bytes: u64,
-    /// It holds zeros. Dropped, it is free then, and else used.
+    /// It holds zeros. Dropped, it is free then, and else used (or gets them there: `Rounds::zero`).
     zeros: bool,
 }
 
 impl<H: Clone + 'static> Drop for Range<H> {
     fn drop(&mut self) {
         let of = self.of;
+        if !self.zeros && let Some(zero) = of.zero {
+            zero(&self.heap, self.at, self.bytes);
+            self.zeros = true;
+        }
         if self.zeros {
-            let empty = lock(&of.heaps).give(self.id, self.at, self.bytes);
+            let empty = lock(&of.heaps).give(self.id, self.at, self.bytes, of.spare);
             of.counts.live.fetch_sub(self.bytes, Relaxed);
             drop(empty);
             return;
@@ -385,9 +405,11 @@ impl<H: Clone + 'static> Drop for Range<H> {
 }
 
 impl<H: Clone + 'static> Rounds<H> {
-    const fn new(counts: &'static Counts) -> Self {
+    const fn new(counts: &'static Counts, spare: usize, zero: Option<fn(&H, u64, u64)>) -> Self {
         Rounds {
             counts,
+            spare,
+            zero,
             heaps: Mutex::new(Heaps { heaps: Vec::new(), free: BTreeSet::new(), next: 0 }),
             making: Mutex::new(()),
             used: Mutex::new(Vec::new()),
@@ -509,9 +531,24 @@ impl<H: Clone + 'static> Tag<H> {
 struct Memory {
     whole: ID3D12Resource,
     heap: ID3D12Heap,
+    /// Where the CPU maps `whole`, in the PC's memory; else 0.
+    data: usize,
 }
 
-static ROUNDS: Rounds<Arc<Memory>> = Rounds::new(&COUNTS);
+static ROUNDS: Rounds<Arc<Memory>> = Rounds::new(&COUNTS, 1, None);
+
+/// TENSOR: whether copies in the PC's memory lie in ranges that are used again.
+static SHARED_REUSE: crate::live::Live = crate::live::Live::new("LARP_SHARED_SLAB_REUSE", true);
+/// TENSOR: the empty heaps of theirs that stay, for the hundreds of copies the next street asks for in one frame.
+const SHARED_SPARE: usize = 4;
+static SHARED_ROUNDS: Rounds<Arc<Memory>> = Rounds::new(&SHARED_COUNTS, SHARED_SPARE, Some(zero_here));
+
+/// TENSOR: zeros into `bytes` at `at` of a heap in the PC's memory.
+fn zero_here(memory: &Arc<Memory>, at: u64, bytes: u64) {
+    // SAFETY: a range of the heap, which is mapped whole while `memory` lives; the buffer that lay there is gone, and
+    // so is every submission that may have used it.
+    unsafe { std::ptr::write_bytes((memory.data as *mut u8).add(at as usize), 0, bytes as usize) };
+}
 
 /// TENSOR: zeros to copy from, as many as the longest range has.
 fn zeros() -> Option<&'static ID3D12Resource> {
@@ -519,12 +556,27 @@ fn zeros() -> Option<&'static ID3D12Resource> {
     ZEROS.get_or_init(|| crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, LARGEST)).as_ref()
 }
 
-fn memory() -> Option<Arc<Memory>> {
+/// TENSOR: a buffer of zeros to copy from, and how many bytes it has.
+pub(crate) fn zeros_to_copy() -> Option<(&'static ID3D12Resource, u64)> {
+    zeros().map(|zeros| (zeros, LARGEST))
+}
+
+fn memory(shared: bool) -> Option<Arc<Memory>> {
     // (Here, not at a submission. Without them no range could be used again.)
-    zeros()?;
-    let heap = make(false, ROUND_HEAP)?;
+    if !shared {
+        zeros()?;
+    }
+    let heap = make(shared, ROUND_HEAP)?;
     let whole = crate::host::host()?.uav_buffer_on(&heap, 0, ROUND_HEAP, false)?;
-    Some(Arc::new(Memory { whole, heap }))
+    let mut data = std::ptr::null_mut();
+    if shared {
+        // SAFETY: a live buffer in memory the CPU maps, mapped until it goes.
+        unsafe { whole.Map(0, None, Some(&mut data)) }.ok()?;
+        if data.is_null() {
+            return None;
+        }
+    }
+    Some(Arc::new(Memory { whole, heap, data: data as usize }))
 }
 
 /// TENSOR: `range` is `buffer`'s until the host destroys that. False if the host does not take it so.
@@ -592,7 +644,7 @@ static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COU
 fn on_card(size: u64, buffer: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>) -> Option<(ID3D12Resource, Placed)> {
     let align = grain();
     if REUSE.on() {
-        let range = ROUNDS.place(size, align, memory)?;
+        let range = ROUNDS.place(size, align, || memory(false))?;
         let buffer = buffer(&range.heap.heap, range.at)?;
         return give_to(&buffer, range).then_some((buffer, Placed { book: None, bytes: 0 }));
     }
@@ -614,7 +666,11 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(ID3D12Resource, 
     if size == 0 || size > LARGEST || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers") {
         return None;
     }
-    let (buffer, placed) = if shared {
+    let (buffer, placed) = if shared && SHARED_REUSE.on() {
+        let range = SHARED_ROUNDS.place(size, ALIGN, || memory(true))?;
+        let buffer = crate::host::host()?.uav_buffer_on(&range.heap.heap, range.at, size, false)?;
+        give_to(&buffer, range).then_some((buffer, Placed { book: None, bytes: 0 }))?
+    } else if shared {
         let (heap, offset, placed) = lock(&SHARED).place(size, ALIGN, || make(true, HEAP))?;
         let buffer = crate::host::host()?.uav_buffer_on(&heap, offset, size, false)?;
         crate::poolheap::hold(&buffer, &heap).then_some((buffer, placed))?
@@ -801,7 +857,7 @@ mod tests {
     }
 
     fn rounds() -> &'static Rounds<u32> {
-        Box::leak(Box::new(Rounds::new(counts())))
+        Box::leak(Box::new(Rounds::new(counts(), 1, None)))
     }
 
     /// The copy in `range` goes: its range is used.
@@ -867,6 +923,63 @@ mod tests {
         assert!(rounds.to_zero(u64::MAX).is_empty());
         // The one left holds the next copy.
         assert!(rounds.place(LARGEST, ALIGN, || unreachable!()).is_some());
+    }
+
+    /// Heaps the CPU reaches, a byte for each 64 KiB: a used range is zeroed where it is dropped and is the next
+    /// copy's at once, with no submission, and the empty heaps that may stay do.
+    #[test]
+    fn a_range_the_cpu_reaches_is_free_as_soon_as_it_is_dropped() {
+        type Bytes = Arc<Mutex<Vec<u8>>>;
+        const PAGES: usize = (ROUND_HEAP / ALIGN) as usize;
+        fn zero(heap: &Bytes, at: u64, bytes: u64) {
+            lock(heap)[(at / ALIGN) as usize..((at + bytes) / ALIGN) as usize].fill(0);
+        }
+        let rounds: &'static Rounds<Bytes> = Box::leak(Box::new(Rounds::new(counts(), 2, Some(zero))));
+        let made = std::cell::Cell::new(0);
+        let place = |size| {
+            let range = rounds
+                .place(size, ALIGN, || {
+                    made.set(made.get() + 1);
+                    Some(Arc::new(Mutex::new(vec![0; PAGES])))
+                })
+                .unwrap();
+            let pages = (range.at / ALIGN) as usize..((range.at + range.bytes) / ALIGN) as usize;
+            let mut held = lock(&range.heap);
+            assert!(held[pages.clone()].iter().all(|&b| b == 0), "another copy's bytes at {pages:?}");
+            held[pages].fill(1);
+            drop(held);
+            range
+        };
+        let gone = |mut range: Range<Bytes>| {
+            range.zeros = false;
+            drop(range);
+        };
+        let (a, b, c) = (place(ALIGN), place(3 * ALIGN), place(1));
+        gone(b);
+        assert_eq!((rounds.used_bytes.load(Relaxed), rounds.counts.live.load(Relaxed)), (0, 2 * ALIGN));
+        assert!(rounds.to_zero(u64::MAX).is_empty());
+        let (d, e) = (place(2 * ALIGN), place(ALIGN));
+        assert_eq!((d.at, e.at, made.get()), (ALIGN, 3 * ALIGN, 1));
+        [a, c, d, e].into_iter().for_each(gone);
+        // As a drive does it: copies come and go by the hundred, and one in seven stays for long. None is refused (as
+        // [`copies_kept_for_good_fall_back_to_their_own_buffers`] has them), and the heaps follow the copies alive.
+        let mut alive = std::collections::VecDeque::new();
+        let mut long = std::collections::VecDeque::new();
+        for n in 0..20_000 {
+            if n % 7 == 0 { long.push_back(place(ALIGN)) } else { alive.push_back(place(ALIGN)) }
+            if alive.len() > 300 {
+                alive.pop_front().into_iter().for_each(gone);
+            }
+            if long.len() > 1_000 {
+                long.pop_front().into_iter().for_each(gone);
+            }
+        }
+        let (live, kept) = (rounds.counts.live.load(Relaxed), rounds.counts.kept.load(Relaxed));
+        assert_eq!(live, (alive.len() + long.len()) as u64 * ALIGN);
+        assert!(kept <= live + SLACK, "kept {kept} for {live}");
+        assert!(made.get() < 60, "{} heaps made", made.get());
+        alive.drain(..).chain(long.drain(..)).for_each(gone);
+        assert_eq!((rounds.counts.live.load(Relaxed), rounds.counts.kept.load(Relaxed)), (0, 2 * ROUND_HEAP));
     }
 
     /// Copies of all sizes made, let go and their ranges zeroed in any order, against the bytes of the

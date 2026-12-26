@@ -144,6 +144,11 @@ pub fn freeing(allocator: usize, at: usize) {
     }
 }
 
+/// Bytes of the heap committed for live allocations now; 0 while the heap is the title's own commit.
+pub(crate) fn committed() -> u64 {
+    if RANGE[0].load(Relaxed) == 0 { 0 } else { COUNTS[0].load(Relaxed) }
+}
+
 /// Bytes of the heap committed for live allocations now and at most (a
 /// page two allocations share counted for each), pages the handler
 /// committed for an access outside a live allocation, and commits the host

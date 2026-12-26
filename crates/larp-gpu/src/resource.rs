@@ -1572,9 +1572,16 @@ pub(crate) struct HostTexture {
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     filled: bool,
+    /// TENSOR: its texture was that of an object the title let go of (`crate::recycle`).
+    again: bool,
     /// Its contents went up at one of the title's events (`crate::texevents`,
     /// the video write-back) since it was made.
     fed: std::sync::atomic::AtomicBool,
+    /// TENSOR: what its last upload at such an event brought (`crate::texevents` `feed`).
+    carried: std::sync::Mutex<crate::samebytes::Carried>,
+    /// TENSOR: whether anything but those uploads ever wrote it, or a barrier gave up what it held: what it holds is
+    /// not known by `carried` from then on.
+    apart: std::sync::atomic::AtomicBool,
     /// Diagnostics: a list recorded it in a write state since its last
     /// upload at a lock of a texture the host writes (`crate::texevents`
     /// `lock_written`; set in `HostList::uses`).
@@ -1603,11 +1610,17 @@ pub(crate) struct HostTexture {
     /// host copy, and not the title's texture, until it is submitted
     /// (`crate::host::HostList::leaves_twin`).
     late_twin: std::sync::OnceLock<std::sync::Arc<Twin>>,
-    /// TENSOR: of a depth texture, the frames presented when a list last
-    /// named it, and whether the system was told that none does
-    /// ([`idle_depths`]).
+    /// TENSOR: whether it takes a video's planes (`crate::texevents` `video_due`).
+    video: std::sync::atomic::AtomicBool,
+    /// TENSOR: of a depth texture and of one that takes a video's planes, the
+    /// frames presented when a list last named it, and of the first whether
+    /// the system was told that none does ([`idle_depths`]).
     used: std::sync::atomic::AtomicU64,
     idle: std::sync::atomic::AtomicBool,
+    /// TENSOR: of a depth texture, whether the system was told once for all
+    /// that it may leave first, lists that name it or not
+    /// (`crate::poolheap` `stays_out`).
+    spare: bool,
     /// TENSOR: of a depth texture of one plane: the subresources the title
     /// has in unordered access while this texture and not its twin holds
     /// what they are (`crate::twins`), a bit each by index. As the lists
@@ -1745,6 +1758,17 @@ pub(crate) fn creation(this: This) -> Creation {
 /// ([`Hosted::evented`]).
 pub(crate) fn evented(this: This) -> bool {
     !this.is_null() && resource(this).host.evented.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// TENSOR: the address the title made the object `this` at; `None` for one with memory of its own or in a heap.
+pub(crate) fn made_at(this: This) -> Option<usize> {
+    if this.is_null() {
+        return None;
+    }
+    match resource(this).backing {
+        Backing::Address(at) => Some(at as usize),
+        _ => None,
+    }
 }
 
 /// Whether `this` is one of the title's own texture objects at an address
@@ -2072,6 +2096,39 @@ fn interface_shared(r: &Resource, layout: u32) -> Option<std::sync::Arc<HostText
     same.then_some(host)
 }
 
+/// TENSOR: whether the host texture of `r` may be another object's after it, or was one's before (`crate::recycle`): one the
+/// host writes, with memory of its own, that no member of the alias pool is and no buffer of the interface's.
+fn recycles(r: &Resource) -> bool {
+    let pooled = matches!(r.backing, Backing::Address(at) if crate::regions::pool_range_of(at as usize).is_some());
+    !fills(&r.desc)
+        && !pooled
+        && r.heap_flags & ALLOW_DISPLAY == 0
+        && !matches!(r.backing, Backing::Handle(_))
+        && ![&r.host.placed, &r.host.evented, &r.host.locked].iter().any(|of| of.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// TENSOR: what the title said of `r`, for `crate::recycle`.
+fn recycle_key(r: &Resource) -> crate::recycle::Key {
+    let d = &r.desc;
+    crate::recycle::Key {
+        desc: [
+            d.dimension.into(),
+            d.alignment,
+            d.width,
+            d.height.into(),
+            d.depth_or_array_size.into(),
+            d.mip_levels.into(),
+            d.format.into(),
+            d.sample_count.into(),
+            d.sample_quality.into(),
+            d.layout.into(),
+            d.flags.into(),
+        ],
+        clear: r.host.clear,
+        casts: r.host.casts.clone(),
+    }
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
@@ -2118,7 +2175,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     // TENSOR: one that lists owe barriers is made in the middle of play.
     let late = r.host.unmade.get().is_some_and(|unmade| unmade.owes());
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None, late) else {
+    // TENSOR: the texture of one just like it that the title let go of at a change of the upscaler's mode.
+    let old = if recycles(r) { crate::recycle::take(|| recycle_key(r)) } else { None };
+    let made = match &old {
+        Some(old) => Some((old.texture.clone(), old.casts.clone())),
+        None => host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None, late),
+    };
+    let Some((texture, casts)) = made else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -2157,8 +2220,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             "depth textures: one with unordered access made"
         );
     }
-    let mut host = HostTexture::new(texture, layout);
+    let mut host = match old {
+        Some(old) => HostTexture::again(old, layout),
+        None => HostTexture::new(texture, layout),
+    };
     host.filled = fills(&r.desc);
+    host.spare = at != 0 && host.flags & DEPTH_STENCIL != 0 && crate::poolheap::stays_out(at);
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -2172,7 +2239,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let first = (std::sync::Arc::downgrade(&host), r.desc.format, r.desc.flags, false);
         *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = first;
     }
-    if host.flags & DEPTH_STENCIL != 0 && !crate::poolheap::lies_in(&host.texture) {
+    if host.spare {
+        depths_priority([&*host], true);
+    } else if host.flags & DEPTH_STENCIL != 0 && !crate::poolheap::lies_in(&host.texture) {
         DEPTHS.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&host));
     }
     // TENSOR: from here it is in the layouts that the lists submitted without
@@ -2480,18 +2549,46 @@ impl HostTexture {
             bytes,
             flags: desc.Flags.0 as u32,
             filled: false,
+            again: false,
             fed: std::sync::atomic::AtomicBool::new(false),
+            carried: Default::default(),
+            apart: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
             late_twin: std::sync::OnceLock::new(),
+            video: std::sync::atomic::AtomicBool::new(false),
             used: std::sync::atomic::AtomicU64::new(crate::queue::presented()),
             idle: std::sync::atomic::AtomicBool::new(false),
+            spare: false,
             passed: std::sync::atomic::AtomicU64::new(0),
             past: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// TENSOR: the host copy of a title texture made as the one `old` was, in the same texture (`crate::recycle`): it
+    /// begins in host layout `layout`, to which a barrier takes it ahead of the next submission.
+    fn again(old: std::sync::Arc<HostTexture>, layout: u32) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut host = HostTexture::new(old.texture.clone(), layout);
+        host.again = true;
+        // (Of an idle depth texture the system was told that it may leave: the first list to name it says otherwise.)
+        host.idle.store(old.idle.load(Relaxed), Relaxed);
+        host.casts = old.casts.clone();
+        crate::recycle::given(old, layout);
+        host
+    }
+
+    /// TENSOR: whether its texture was another title object's.
+    pub(crate) fn given_back(&self) -> bool {
+        self.again
+    }
+
+    /// TENSOR: the bytes the host gives it.
+    pub(crate) fn host_bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// A title texture's host copy without the title, for tests on the card.
@@ -2505,12 +2602,36 @@ impl HostTexture {
     pub(crate) fn named(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.flags & DEPTH_STENCIL == 0 {
+            if self.video.load(Relaxed) {
+                crate::texevents::video_drawn();
+                self.drawn();
+            } else if crate::uploadtell::on() {
+                self.drawn();
+            }
             return;
         }
         self.used.store(crate::queue::presented(), Relaxed);
-        if self.idle.load(Relaxed) {
+        if self.idle.load(Relaxed) && !self.spare {
             depths_priority([self], false);
         }
+    }
+
+    /// TENSOR: a list that names it was recorded or is sent now.
+    pub(crate) fn drawn(&self) {
+        self.used.store(crate::queue::presented(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// TENSOR: it takes a video's planes: from now on the lists that name it are noted.
+    pub(crate) fn note_video(&self) {
+        if !self.video.load(std::sync::atomic::Ordering::Relaxed) {
+            self.video.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// TENSOR: the frames presented since a list last named it, or since it was made. Known of one that takes a
+    /// video's planes, of others with `LARP_UPLOADS_TELL` only.
+    pub(crate) fn quiet(&self) -> u64 {
+        crate::queue::presented().saturating_sub(self.used.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -2674,6 +2795,25 @@ impl HostTexture {
     /// did before.
     pub(crate) fn feed(&self) -> bool {
         self.fed.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// TENSOR: what its last upload at an event of the title's brought. Held from the look at it to the queueing of
+    /// the upload, so that two events at once leave it as the later one's.
+    pub(crate) fn carried(&self) -> std::sync::MutexGuard<'_, crate::samebytes::Carried> {
+        self.carried.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// TENSOR: a list records a write of it, or a barrier that gives up what it holds.
+    pub(crate) fn note_apart(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.apart.load(Relaxed) {
+            self.apart.store(true, Relaxed);
+        }
+    }
+
+    /// TENSOR: whether it holds what its last upload brought: nothing else wrote it, and its memory is its own.
+    pub(crate) fn as_uploaded(&self) -> bool {
+        !self.apart.load(std::sync::atomic::Ordering::Relaxed) && !crate::poolheap::lies_in(&self.texture)
     }
 
     /// Diagnostics: a list records it in a write state ([`HostTexture::list_wrote`]).
@@ -2912,7 +3052,11 @@ fn host_texture(
         return None;
     }
     let host = crate::host::host()?;
-    let _making = crate::host::Making::begin();
+    // (One with no object of the title's is streamed: a piece of the allocator's heaps, which may have to make one first.)
+    let _making = crate::host::Making::of(match title {
+        Some(_) => crate::host::MakingOf::Object,
+        None => crate::host::MakingOf::Streamed,
+    });
     let d = host_desc(desc);
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
@@ -3338,7 +3482,15 @@ impl Drop for Resource {
                 TWINS_LATE[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 TWINS_LATE[1].fetch_sub(host.bytes, std::sync::atomic::Ordering::Relaxed);
             }
-            crate::host::retire(host);
+            // TENSOR: (Or it is the next object's that is made like this one.)
+            let host = if own.is_some() && recycles(self) {
+                crate::recycle::offer(|| recycle_key(self), host)
+            } else {
+                Some(host)
+            };
+            if let Some(host) = host {
+                crate::host::retire(host);
+            }
             if let Some(twin) = twin {
                 crate::host::retire(twin);
             }

@@ -180,8 +180,18 @@ pub(crate) fn landed(at: usize) -> u64 {
     value
 }
 
-/// Host queries a chunk of a list's slots holds.
-const CHUNK: u32 = 512;
+/// Host queries a chunk of a list's slots holds. (TENSOR: 128 and not 512. Every one of the some 600 lists a game
+/// comes to have keeps a chunk for good, and the driver holds it on the card, 32 bytes a query in pieces of 4 KB:
+/// 10 MB of a GTX 1650's with 512, 2.4 with 128. A list with more segments takes another chunk.
+/// `LARP_QUERY_CHUNK=512`: as it was.)
+fn chunk_len() -> u32 {
+    static LEN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEN.get_or_init(|| chunk_len_of(std::env::var("LARP_QUERY_CHUNK").ok().as_deref()))
+}
+
+fn chunk_len_of(asked: Option<&str>) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).map_or(128, |queries: u32| queries.clamp(1, 512))
+}
 
 /// The most title queries open on one host list at once; a Begin beyond is
 /// not counted (the old answer).
@@ -273,9 +283,9 @@ impl Queries {
             list.defer_write(at, crate::queue::Written::Own(0), 8);
         }
         for slot in o.slots.drain(..) {
-            let chunk = &self.chunks[(slot / CHUNK) as usize];
+            let chunk = &self.chunks[(slot / chunk_len()) as usize];
             // SAFETY: inside the chunk's mapping.
-            let from = unsafe { chunk.data.add((slot % CHUNK) as usize) } as usize;
+            let from = unsafe { chunk.data.add((slot % chunk_len()) as usize) } as usize;
             list.defer_write(at, crate::queue::Written::Add(from), 8);
         }
     }
@@ -283,11 +293,11 @@ impl Queries {
     /// Ends the open segment, if any: its count goes to every open query.
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
-        let chunk = &self.chunks[(slot / CHUNK) as usize];
+        let chunk = &self.chunks[(slot / chunk_len()) as usize];
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
             list.list
-                .EndQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
+                .EndQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % chunk_len())
         };
         for q in &mut self.open {
             q.segments += 1;
@@ -301,7 +311,7 @@ impl Queries {
             return;
         }
         let slot = self.used;
-        if (slot / CHUNK) as usize >= self.chunks.len() {
+        if (slot / chunk_len()) as usize >= self.chunks.len() {
             match chunk() {
                 Some(c) => self.chunks.push(c),
                 None => {
@@ -318,12 +328,12 @@ impl Queries {
             count(C_SEGMENTS, 1);
             SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
         }
-        let chunk = &self.chunks[(slot / CHUNK) as usize];
+        let chunk = &self.chunks[(slot / chunk_len()) as usize];
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
         unsafe {
             list.list
-                .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
+                .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % chunk_len())
         };
         self.segment = Some(slot);
     }
@@ -368,7 +378,7 @@ fn chunk() -> Option<Chunk> {
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(CHUNK) * 8,
+        Width: u64::from(chunk_len()) * 8,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -381,7 +391,7 @@ fn chunk() -> Option<Chunk> {
     let made = unsafe {
         device
             .CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: CHUNK, NodeMask: 0 },
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: chunk_len(), NodeMask: 0 },
                 &mut heap,
             )
             .and_then(|()| {
@@ -576,7 +586,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
     });
     let used = q.used;
     for (i, chunk) in q.chunks.iter().enumerate() {
-        let from = i as u32 * CHUNK;
+        let from = i as u32 * chunk_len();
         if from >= used {
             break;
         }
@@ -584,7 +594,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
         // begun and ended on this list.
         unsafe {
             list.list
-                .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, (used - from).min(CHUNK), &chunk.back, 0)
+                .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, (used - from).min(chunk_len()), &chunk.back, 0)
         };
     }
 }
@@ -728,7 +738,12 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod close_tests {
-    use super::drain_open;
+    use super::{chunk_len_of, drain_open};
+
+    #[test]
+    fn a_chunk_is_small_unless_asked_otherwise() {
+        assert_eq!([None, Some("x"), Some("0"), Some(" 512 "), Some("4096")].map(chunk_len_of), [128, 128, 1, 512, 512]);
+    }
 
     #[test]
     fn draining_open_queries_keeps_the_vector_allocation() {

@@ -266,6 +266,23 @@ pub(crate) fn hot_level() -> u8 {
     })
 }
 
+/// TENSOR: whether what is too large to come back onto a full card is the last to leave it ([`class_of`];
+/// `LARP_LARGE_STAYS`, a live switch: `crate::poolheap` `tell_large`).
+pub(crate) static LARGE_STAYS: crate::live::Live = crate::live::Live::new("LARP_LARGE_STAYS", true);
+
+/// TENSOR: from this size on ([`class_of`]).
+pub(crate) const LARGE: u64 = 24 << 20;
+
+/// TENSOR: the residency priority of an object of `bytes` that is kept on the card. Of HIGH priority all are alike to
+/// Windows: where a world asks for more at once than the card has (a jump across the town, a fast drive) the pool's heap of
+/// 64 MB went as well as one of 4. The small ones are back within seconds. For the large one no range of its size opens
+/// again among all that stays, and it holds targets of every frame: a GTX 1650 took 49 ms a frame before such a jump and
+/// 75 to 88 from it on, until the game was closed, with some 400 MB of textures moved out and back in vain every second.
+pub(crate) fn class_of(bytes: u64) -> D3D12_RESIDENCY_PRIORITY {
+    let last = bytes >= LARGE && LARGE_STAYS.on() && crate::heaps::tight_card();
+    if last { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH }
+}
+
 /// Asks the system to move `object` (a committed resource or a heap, never a placed or reserved
 /// resource, which D3D12 refuses, nor a descriptor heap, for which it removes the device) out of the
 /// card's memory last. `LARP_RESIDENCY_HOT=0` turns it off.
@@ -280,7 +297,7 @@ pub(crate) fn keep_on_card(object: &impl Interface, bytes: u64) {
     let _ = unsafe { pageable.GetDevice(&mut device) };
     let Some(device) = device else { return };
     let objects = [Some(pageable)];
-    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+    let priorities = [class_of(bytes)];
     // SAFETY: one live pageable and one priority.
     match unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
         Ok(()) => {
@@ -302,6 +319,14 @@ pub(crate) fn keep_on_card(object: &impl Interface, bytes: u64) {
 
 static HOT_ASKED: AtomicU64 = AtomicU64::new(0);
 
+/// TENSOR: `heap` is of class `class` from now on; false where the system refuses it. (`crate::room`'s one large heap, which
+/// is of another for a moment.)
+pub(crate) fn set_class(host: &crate::host::Host, heap: &ID3D12Heap, class: D3D12_RESIDENCY_PRIORITY) -> bool {
+    let (Ok(device), Ok(pageable)) = (host.device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) else { return false };
+    // SAFETY: one live heap and one priority.
+    unsafe { device.SetResidencyPriority(1, [Some(pageable)].as_ptr(), [class].as_ptr()) }.is_ok()
+}
+
 /// TENSOR: whether a heap kept on the card is made outside of it first ([`create_heap`]).
 static BORN_ON_CARD: crate::live::Live = crate::live::Live::new("LARP_BORN_ON_CARD", true);
 
@@ -312,7 +337,21 @@ static BORN_ON_CARD: crate::live::Live = crate::live::Live::new("LARP_BORN_ON_CA
 /// 1650, 128 MB of heaps of 4 to 32 MB: 116 to 128 MB of them in the PC's memory that way, none this way.
 /// `LARP_BORN_ON_CARD=0`: as before.
 pub(crate) fn create_heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC, stays: bool) -> windows::core::Result<ID3D12Heap> {
-    let _making = crate::host::Making::begin();
+    let what = match place_of(&desc.Properties) {
+        Place::Card => crate::host::MakingOf::CardHeap,
+        Place::Pc => crate::host::MakingOf::PcHeap,
+    };
+    create_heap_of(what, device, desc, stays)
+}
+
+/// [`create_heap`], told as `what` in the line of a long frame.
+pub(crate) fn create_heap_of(
+    what: crate::host::MakingOf,
+    device: &ID3D12Device,
+    desc: &D3D12_HEAP_DESC,
+    stays: bool,
+) -> windows::core::Result<ID3D12Heap> {
+    let _making = crate::host::Making::of(what);
     let plain = |desc: &D3D12_HEAP_DESC| -> windows::core::Result<ID3D12Heap> {
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -326,7 +365,7 @@ pub(crate) fn create_heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC, stays: 
         let made = (|| {
             let heap = plain(&D3D12_HEAP_DESC { Flags: desc.Flags | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, ..*desc })?;
             let objects = [Some(heap.cast::<ID3D12Pageable>()?)];
-            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            let priorities = [class_of(desc.SizeInBytes)];
             // SAFETY: one live heap and one priority; the heap is made resident once, before anybody has it, and
             // never evicted by the layer.
             unsafe {
@@ -426,10 +465,17 @@ fn kinds_locked() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<K
     KINDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// TENSOR: `LARP_MEM_KINDS=1`: [`kinds`] counts the committed objects of every pool on the card, and is in the log once a
+/// minute without the deep one.
+fn all_kinds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MEM_KINDS").as_deref() == Ok("1"))
+}
+
 /// The kind [`kinds`] counts an object under; none without the deep log, and for the other pools.
 fn kind_of(pool: Pool, place: Place, d: &D3D12_RESOURCE_DESC) -> Option<KindKey> {
-    let counted = place == Place::Card && matches!(pool, Pool::Textures | Pool::Copies);
-    (counted && tracing::enabled!(tracing::Level::DEBUG))
+    let counted = matches!(pool, Pool::Textures | Pool::Copies) && tracing::enabled!(tracing::Level::DEBUG);
+    (place == Place::Card && (counted || all_kinds()))
         .then_some((pool as usize, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0))
 }
 
@@ -635,6 +681,16 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    if all_kinds() {
+        static SAID: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if said.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+            *said = Some(Instant::now());
+            if let Some(census) = kinds() {
+                tracing::info!("{census}");
+            }
+        }
+    }
     let force_info = mem_log_enabled();
     if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;

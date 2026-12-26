@@ -678,7 +678,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     let per = |n: u64| n as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };
-    tracing::info!(
+    let text = format!(
         "send as prepared (LARP_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
          groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
@@ -712,6 +712,12 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[ORDER_BAD],
         d[DEP_UNSENT],
     );
+    // TENSOR: (Nothing split and nothing wrong: 218 such lines in 18 minutes said nothing to a player.)
+    if mode() == REPORT || [SPLIT, ADVANCE_US, ORDER_BAD, DEP_UNSENT].iter().any(|&i| d[i] != 0) {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
 }
 
 #[cfg(test)]

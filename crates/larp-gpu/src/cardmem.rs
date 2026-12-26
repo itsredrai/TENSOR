@@ -170,9 +170,64 @@ struct Look {
     figures: Option<Figures>,
     heaps: u64,
     placed: u64,
+    play: Play,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0, play: Play::new() });
+
+/// TENSOR: what the copies' cap goes by besides the figures ([`Placing`]), looked at once a second.
+struct Play {
+    at: Option<Instant>,
+    /// The draws run and the frames presented so far.
+    draws: u64,
+    frames: u64,
+    /// The seconds in a row the world was drawn for, and those the upscaler's textures were held for.
+    world: u32,
+    held: u32,
+}
+
+/// The world has been drawn for so long that what its load brings is on the card.
+const WORLD_SETTLED: u32 = 60;
+/// Ray Reconstruction or a generator has had its textures for so long that what its runtime makes for itself with
+/// them is in the use.
+const UPSCALER_SETTLED: u32 = 10;
+
+impl Play {
+    const fn new() -> Self {
+        Play { at: None, draws: 0, frames: 0, world: 0, held: 0 }
+    }
+
+    fn look(&mut self) {
+        if self.at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.at = Some(Instant::now());
+        let (draws, frames) = (crate::draw::drawn(), crate::queue::presented());
+        self.step(draws, frames, upscaler_holds());
+    }
+
+    /// A second later: the draws and the frames so far, and whether the upscaler's textures are held.
+    fn step(&mut self, draws: u64, frames: u64, holds: bool) {
+        let a_frame = draws.saturating_sub(self.draws) / frames.saturating_sub(self.frames).max(1);
+        (self.draws, self.frames) = (draws, frames);
+        self.world = if a_frame >= crate::room::WORLD_DRAWS { self.world.saturating_add(1) } else { 0 };
+        self.held = if holds { self.held.saturating_add(1) } else { 0 };
+    }
+
+    fn placing(&self, bytes: u64, upscaler: bool) -> Placing {
+        static TO_TARGET: crate::live::Live = crate::live::Live::new("LARP_PLACE_TO_TARGET", true);
+        if !TO_TARGET.on() {
+            return Placing { awaits: upscaler, to_target: false };
+        }
+        Placing {
+            awaits: upscaler && self.held < UPSCALER_SETTLED,
+            to_target: self.world >= WORLD_SETTLED && bytes >= LARGE_COPY,
+        }
+    }
+}
+
+/// TENSOR: a copy of so much is worth the card's last room; the small ones are many and read little.
+const LARGE_COPY: u64 = 1 << 20;
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -196,6 +251,7 @@ fn refresh_look(l: &mut Look) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
+    l.play.look();
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -212,6 +268,11 @@ pub(crate) fn usage() -> Option<[u64; 2]> {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// A zero budget gives no pressure signal. Keep the raw sample for accounting.
+pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
+    card.filter(|f| f.budget != 0)
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -416,6 +477,10 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// gives that room back to what is near, which the title then streams by its
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
+/// TENSOR: whether the card is over goes by what really lies outside it where that is measured
+/// ([`outside_now`]), and the calm is then one of the clock ([`calm_asked`]). The rest of this is the rule for
+/// every other card.
+///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals at the pool's budget or the card's use past its target;
 /// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
@@ -439,6 +504,35 @@ pub(crate) struct Pressure {
     card_most: u32,
     /// TENSOR: how soon after a lowering a raise counts as its undoing.
     bounce_frames: u32,
+    /// TENSOR: [`Self::calm`] and [`Self::since_lower`] by the clock, the second to the first raise after it.
+    calm_for: Duration,
+    lowered_for: Duration,
+}
+
+/// TENSOR: how the card stands by the streamed textures that lie outside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Card {
+    /// The textures there are have their room.
+    Calm,
+    /// Neither that nor short of it, or nothing can be told now: the level stays.
+    Holds,
+    Over,
+}
+
+/// TENSOR: so much outside is one level up, and less than this a calm. On a GTX 1650 the use was past the target
+/// in 4672 of 4672 samples of a session, so that the level went to 4 while the world loaded and stayed; outside lay
+/// 400 to 1300 MB in the crowded places and 0 to 60 in the calm ones.
+const OUTSIDE_OVER: u64 = 256 << 20;
+const OUTSIDE_CALM: u64 = 96 << 20;
+
+impl Card {
+    fn by_outside(bytes: u64) -> Card {
+        match bytes {
+            _ if bytes > OUTSIDE_OVER => Card::Over,
+            _ if bytes >= OUTSIDE_CALM => Card::Holds,
+            _ => Card::Calm,
+        }
+    }
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -451,6 +545,10 @@ pub(crate) struct Sample {
     pub(crate) pool_milli: u64,
     /// The card's use is past the layer's target.
     pub(crate) card_over: bool,
+    /// TENSOR: what takes the place of that where it is measured ([`outside_now`]).
+    pub(crate) outside: Option<Card>,
+    /// TENSOR: the time since the last step.
+    pub(crate) since: Duration,
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 5;
@@ -484,6 +582,22 @@ const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
+/// TENSOR: with what lies outside measured, the calm asked for before a lowering ([`LOWER_FRAMES`] were 7 seconds
+/// at 60 FPS and 35 at 13), and the time in which a raise counts as the undoing of one. After such a bounce the
+/// calm asked for is that time, and twice as much from the second on: so a place that swings between two levels
+/// changes them no more than once a minute.
+const CALM_LEAST: Duration = Duration::from_secs(10);
+const SETTLED: Duration = Duration::from_secs(120);
+/// The most of the clock one step counts for: a load's frame of many seconds is one figure still.
+const STEP_MOST: Duration = Duration::from_secs(1);
+
+fn calm_asked(bounces: u32) -> Duration {
+    match bounces {
+        0 => CALM_LEAST,
+        1 => SETTLED,
+        _ => SETTLED * 2,
+    }
+}
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -493,43 +607,66 @@ impl Default for Pressure {
 
 impl Pressure {
     /// At level 0, with no lowering behind it.
-    const NEW: Pressure =
-        Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX, card_most: CARD_OVER_MOST, bounce_frames: BOUNCE_FRAMES };
+    const NEW: Pressure = Pressure {
+        level: 0,
+        hot: 0,
+        calm: 0,
+        bounces: 0,
+        since_lower: u32::MAX,
+        card_most: CARD_OVER_MOST,
+        bounce_frames: BOUNCE_FRAMES,
+        calm_for: Duration::ZERO,
+        lowered_for: Duration::MAX,
+    };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        let measured = s.outside.is_some();
+        let card = s.outside.unwrap_or(if s.card_over { Card::Over } else { Card::Calm });
+        let before = self.lowered_for;
+        self.lowered_for = before.saturating_add(s.since);
+        if measured && before < SETTLED && self.lowered_for >= SETTLED {
+            // The last lowering stood.
+            self.bounces = self.bounces.saturating_sub(1);
+        }
         // The card past its target raises only to CARD_OVER_MOST and holds
         // there: much of its use is no streamed texture's (the runtime's,
         // the title's targets and geometry), and thinning the near ones for
         // it would leave them blurred for good. Refusals raise to the top.
-        let card_pressed = s.card_over && self.level < self.card_most;
+        let card_pressed = card == Card::Over && self.level < self.card_most;
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
-            self.calm = 0;
+            (self.calm, self.calm_for) = (0, Duration::ZERO);
             self.hot += 1;
             if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
                 self.hot = 0;
-                if self.since_lower <= self.bounce_frames {
+                let undone = if measured { self.lowered_for < SETTLED } else { self.since_lower <= self.bounce_frames };
+                if undone {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
+                // (The levels that follow this one up undo the same lowering.)
+                self.lowered_for = Duration::MAX;
                 self.level += 1;
                 return Some(self.level);
             }
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= self.card_most) {
+        if s.pool_milli >= 900 || (card != Card::Calm && self.level <= self.card_most) {
             // Full but taking what it asks: hold.
-            self.calm = 0;
+            (self.calm, self.calm_for) = (0, Duration::ZERO);
             return None;
         }
         self.calm += 1;
-        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
-            self.calm = 0;
+        self.calm_for = self.calm_for.saturating_add(s.since);
+        let enough =
+            if measured { self.calm_for >= calm_asked(self.bounces) } else { self.calm >= LOWER_FRAMES << self.bounces };
+        if self.level > 0 && enough {
+            (self.calm, self.calm_for) = (0, Duration::ZERO);
             self.level -= 1;
-            self.since_lower = 0;
-            if self.level == 0 {
+            (self.since_lower, self.lowered_for) = (0, Duration::ZERO);
+            if self.level == 0 && !measured {
                 self.bounces = self.bounces.saturating_sub(1);
             }
             return Some(self.level);
@@ -542,8 +679,32 @@ impl Pressure {
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The pressure and the refusal count at its last step.
-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+/// The pressure, the refusal count at its last step, and when that was.
+static PRESSURE: Mutex<(Pressure, u64, Option<Instant>)> = Mutex::new((Pressure::NEW, 0, None));
+
+/// TENSOR: whether the pressure goes by what lies outside the card. `LARP_PRESSURE_OUTSIDE=0`: by the card's
+/// whole use, as on a card where that is not measured.
+static BY_OUTSIDE: crate::live::Live = crate::live::Live::new("LARP_PRESSURE_OUTSIDE", true);
+
+/// TENSOR: how the card with the figures `f` stands by the streamed textures outside it, and how many bytes of
+/// them are there: those of low priority, so without what no frame reads (`crate::room::Outside`). `None`: this
+/// card is not looked at (one of 10 GB and more), the textures have no priority of their own, or the system does
+/// not say.
+/// The system is asked at each frame, which takes under a microsecond, and not `crate::room::seen`: that is a
+/// second old, and [`RAISE_FRAMES`] frames in a row would be one figure.
+fn outside_now(f: Option<Figures>) -> Option<(Card, u64)> {
+    if !BY_OUTSIDE.on() || !tight_budget() || !crate::texheap::residency() {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let low = crate::room::outside(host)?.low;
+    // While the card is filled its textures count as of high priority; a change of the mode puts them outside for
+    // some seconds; and behind another program's window the system gives the card to that one.
+    let untold = crate::heapuse::filling()
+        || crate::room::changes().1
+        || f.is_some_and(|f| f.system < host.adapter_memory() / 2);
+    Some((if untold { Card::Holds } else { Card::by_outside(low) }, low))
+}
 
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
@@ -561,7 +722,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
-    let (p, seen) = &mut *g;
+    let (p, seen, stepped) = &mut *g;
+    let now = Instant::now();
+    let since = stepped.replace(now).map_or(Duration::ZERO, |at| now.duration_since(at).min(STEP_MOST));
     p.card_most = card_over_most();
     // (TENSOR: the textures take some 400 frames to fill the PC's share again.)
     p.bounce_frames = if overflows() { 1500 } else { BOUNCE_FRAMES };
@@ -585,13 +748,16 @@ pub(crate) fn pressure_tick(frame: u64) {
     } else {
         (card_over, pool_milli)
     };
+    // (Those placed in the PC's memory by the layer have the rule above.)
+    let outside = if overflows() { None } else { outside_now(actual) };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
     crate::heapuse::start();
     crate::pieceuse::start();
     crate::room::start();
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    let sample = Sample { refused, pool_milli, card_over, outside: outside.map(|(card, _)| card), since };
+    if let Some(level) = p.step(sample) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -599,6 +765,8 @@ pub(crate) fn pressure_tick(frame: u64) {
             budget_mb = budget >> 20,
             refused,
             card_over,
+            // (-1: not measured, the use against the target decides.)
+            outside_mb = outside.map_or(-1, |(_, bytes)| (bytes >> 20) as i64),
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -645,9 +813,12 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
     let [allocators, allocator_commands] = crate::allocators::held();
+    let [small_heaps, small_free] = crate::heaps::fixed_heaps_free();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        // TENSOR: of it, in the heaps of streamed geometry's chunks: free, and all of them.
+        geometry_heaps_free_mb = format_args!("{}/{}", mb(small_free), mb(small_heaps)),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
@@ -728,21 +899,37 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// under four fifths of the budget ([`placement_cap`]). Copies are made as
 /// the world loads, before its textures and targets are on the card: the
 /// fifth is theirs.
+/// TENSOR: once the world has been drawn for a minute they are there, and a
+/// copy of 1 MB and more may bring the use to the target ([`Placing`]).
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+    if bytes > placement_room_since(f, look.placed, look.play.placing(bytes, upscaler_on())) {
         return false;
     }
     look.placed += bytes;
     true
 }
 
-fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+fn placement_room_since(f: Figures, placed: u64, placing: Placing) -> u64 {
+    let least = placement_cap(f.budget, placing.awaits);
+    let cap = if placing.to_target { least.max(f.target().saturating_sub(kept_for(f.budget, placing.awaits))) } else { least };
+    cap.saturating_sub(f.used.saturating_add(placed))
+}
+
+/// TENSOR: how far the copies may fill the card. The fifth kept for a world's load lay empty for the rest of the session,
+/// 1.4 GB on a card of 8, while a copy made after the load was read over the bus in every frame, and the way back
+/// (`placeline`) stopped at the same mark. `LARP_PLACE_TO_TARGET=0` (a live switch): four fifths at all times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Placing {
+    /// Ray Reconstruction or frame generation is on and has not made its textures yet: [`UPSCALER_ROOM`] is kept. Once
+    /// they are in the use it would be counted twice.
+    awaits: bool,
+    /// Up to the target, not four fifths of the budget.
+    to_target: bool,
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -759,27 +946,47 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 /// past it is placed in the PC's memory, which costs reads over the bus;
 /// past the budget the system pages and the device is removed.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+    (budget / 10 * 8).saturating_sub(kept_for(budget, upscaler))
+}
+
+fn kept_for(budget: u64, upscaler: bool) -> u64 {
+    if upscaler && budget < SHARE_UNDER { UPSCALER_ROOM } else { 0 }
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]). TENSOR's own generator takes some
-/// 30 MB in all: no room is kept free for it.
+/// memory of its own ([`placement_cap`]). For TENSOR's own generator no room
+/// is kept free: in a window of 1920x1080 with 1120x624 drawn it takes 44 MB
+/// between its passes, 8 for each picture it keeps (two at 2x, up to six at
+/// 6x) and 20 for the interface, together 80 to 112. Copies of the title's
+/// depth and motion vectors (`LARP_LIGHT_FIRST=0`) are another 8 MB for each
+/// frame on its way, up to 48; with them it was 160 on a GTX 1650.
 fn upscaler_on() -> bool {
-    let generates = crate::dlssfg::generated_each() > 0 && crate::dlssfg::running() != Some(crate::dlssfg::Generator::Light);
-    crate::rr::ready() || generates || crate::xefg::presents()
+    crate::rr::ready() || generator_on()
 }
 
+fn generator_on() -> bool {
+    let generates = crate::dlssfg::generated_each() > 0 && crate::dlssfg::running() != Some(crate::dlssfg::Generator::Light);
+    generates || crate::xefg::presents()
+}
+
+/// TENSOR: whether each of those that is on has textures of its own on the card.
+fn upscaler_holds() -> bool {
+    let held = |pool| crate::hostmem::held(pool, crate::hostmem::Place::Card) != 0;
+    upscaler_on()
+        && (!crate::rr::ready() || held(Pool::RayReconstruction))
+        && (!generator_on() || held(Pool::FrameGen))
+}
+
+/// The room there is for copies on their way back (`placeline`), all of 1 MB and more.
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    look.figures.map_or(0, |f| placement_room_since(f, look.placed, look.play.placing(LARGE_COPY, upscaler_on())))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
+/// budget is under [`SHARE_POOL_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
@@ -794,8 +1001,18 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| shares(f.budget, in_tiles()))),
     })
+}
+
+fn shares(budget: u64, in_tiles: bool) -> bool {
+    budget < if in_tiles { SHARE_POOL_UNDER } else { SHARE_UNDER }
+}
+
+/// TENSOR: whether the shared pool lies in tiles (`crate::poolheap`). On AMD and Wine it is the older layout, which
+/// shares less and was not tried on their larger cards: those stay as they are.
+fn in_tiles() -> bool {
+    crate::host::host().is_some_and(|h| !h.is_amd()) && !crate::host::on_wine()
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
@@ -814,6 +1031,9 @@ pub(crate) fn tight_budget() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+/// TENSOR: the same for the pool alone. A copy each takes 2 to 2.5 GB more, and a card of 12 GB, with a budget of 11, was
+/// full with 9.4 to 9.7 of the layer's and what the title streams; one of 16 has room for them.
+const SHARE_POOL_UNDER: u64 = 14 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -976,12 +1196,77 @@ mod tests {
         assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
-        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
-        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
+        assert_eq!(placement_room_since(f, 0, LOADS_UPSCALED), upscaled - 4 * GIB);
+        assert_eq!(placement_room_since(f, 0, LOADS), plain - 4 * GIB);
         // A placement that fits under four fifths but eats the upscaler's room is refused.
         let f = Figures { used: upscaled, ..f };
-        assert_eq!(placement_room_since(f, 0, true), 0);
-        assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+        assert_eq!(placement_room_since(f, 0, LOADS_UPSCALED), 0);
+        assert!(placement_room_since(f, 0, LOADS) >= UPSCALER_ROOM);
+    }
+
+    const LOADS: Placing = Placing { awaits: false, to_target: false };
+    const LOADS_UPSCALED: Placing = Placing { awaits: true, to_target: false };
+
+    #[test]
+    fn copies_fill_the_card_to_the_target_once_the_world_is_there() {
+        // Of a budget in tenths of a GB, in MB: four fifths, less the upscaler's room, the target, less that room.
+        for (tenths, fifths, awaited, target, target_awaited) in [
+            (32, 2621, 2109, 3116, 2604),
+            (52, 4259, 3747, 5158, 4646),
+            (71, 5816, 5304, 7043, 6531),
+            (110, 9011, 9011, 10912, 10912),
+            (150, 12288, 12288, 14880, 14880),
+        ] {
+            let f = Figures { budget: tenths * GIB / 10, system: tenths * GIB / 10, used: 0 };
+            let room = |awaits, to_target| placement_room_since(f, 0, Placing { awaits, to_target }) >> 20;
+            let near = |is: u64, want: u64| assert!(is.abs_diff(want) <= 1, "{tenths}: {is} for {want}");
+            near(room(false, false), fifths);
+            near(room(true, false), awaited);
+            near(room(false, true), target);
+            near(room(true, true), target_awaited);
+            // Never past the target, and none is left once the card is past it.
+            let full = Figures { used: f.target(), ..f };
+            assert_eq!(placement_room_since(full, 0, Placing { awaits: false, to_target: true }), 0);
+            // What was allowed since the look counts.
+            assert_eq!(placement_room_since(f, f.target(), Placing { awaits: false, to_target: true }), 0);
+        }
+    }
+
+    #[test]
+    fn the_target_is_filled_after_a_minute_of_the_world_and_by_large_copies() {
+        let mut play = Play::new();
+        let (mut draws, mut frames) = (0, 0);
+        let mut second = |play: &mut Play, a_frame: u64, holds: bool| {
+            (draws, frames) = (draws + 30 * a_frame, frames + 30);
+            play.step(draws, frames, holds);
+        };
+        for _ in 0..WORLD_SETTLED - 1 {
+            second(&mut play, 1500, false);
+        }
+        assert_eq!(play.placing(LARGE_COPY, false), LOADS);
+        second(&mut play, 1500, false);
+        assert_eq!(play.placing(LARGE_COPY, false), Placing { awaits: false, to_target: true });
+        assert_eq!(play.placing(LARGE_COPY - 1, false), LOADS);
+        // The upscaler's room is kept until its textures have been there for a while.
+        assert!(play.placing(LARGE_COPY, true).awaits);
+        for _ in 0..UPSCALER_SETTLED {
+            assert!(play.placing(LARGE_COPY, true).awaits);
+            second(&mut play, 1500, true);
+        }
+        assert!(!play.placing(LARGE_COPY, true).awaits);
+        // A menu or a load: the fifth is kept again; the upscaler goes, and its room is kept for the next.
+        second(&mut play, 20, false);
+        assert_eq!(play.placing(LARGE_COPY, true), LOADS_UPSCALED);
+    }
+
+    #[test]
+    fn a_card_of_twelve_gb_shares_the_pool_and_one_of_sixteen_does_not() {
+        let of = |tenths: u64, in_tiles| shares(tenths * GIB / 10, in_tiles);
+        for tenths in [32, 52, 71] {
+            assert!(of(tenths, true) && of(tenths, false), "{tenths}");
+        }
+        assert!(of(110, true) && !of(110, false));
+        assert!(!of(150, true) && !of(150, false));
     }
 
     #[test]
@@ -1000,8 +1285,9 @@ mod tests {
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+    const PRESSED: Sample =
+        Sample { refused: 1000, pool_milli: 1000, card_over: false, outside: None, since: Duration::from_millis(77) };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, ..PRESSED };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -1030,7 +1316,7 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { pool_milli: 950, ..CALM }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -1041,12 +1327,12 @@ mod tests {
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { pool_milli: 990, ..CALM }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [4]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { pool_milli: 500, card_over: true, ..CALM }, RAISE_FRAMES), [1]);
     }
 
     #[test]
@@ -1062,13 +1348,13 @@ mod tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { pool_milli: 500, card_over: true, ..CALM };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        let hot = Sample { refused: 5, pool_milli: 1000, ..OVER };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 3), [3, 4, 5]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
@@ -1092,5 +1378,100 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    /// A 4 GB card at 13 FPS, past its target as it always is, with `mb` of streamed textures outside.
+    fn outside(mb: u64) -> Sample {
+        Sample { card_over: true, outside: Some(Card::by_outside(mb << 20)), ..CALM }
+    }
+
+    fn small_card() -> Pressure {
+        Pressure { card_most: 4, ..Pressure::NEW }
+    }
+
+    /// The changes of the level, by the second they come in, over `seconds` with `mb` outside at each: given the
+    /// second and the level.
+    fn over_time(p: &mut Pressure, seconds: u64, mut mb: impl FnMut(f64, u32) -> u64) -> Vec<(f64, u32)> {
+        let mut changes = Vec::new();
+        let mut at = 0.0;
+        while at < seconds as f64 {
+            let s = outside(mb(at, p.level));
+            at += s.since.as_secs_f64();
+            changes.extend(p.step(s).map(|level| (at, level)));
+        }
+        changes
+    }
+
+    #[test]
+    fn what_lies_outside_has_a_wide_gap_between_too_much_and_calm() {
+        let cards = [0, 95, 96, 256, 257, 1300].map(|mb| Card::by_outside(mb << 20));
+        assert_eq!(cards, [Card::Calm, Card::Calm, Card::Holds, Card::Holds, Card::Over, Card::Over]);
+    }
+
+    #[test]
+    fn the_level_falls_back_in_a_calm_place_after_loading() {
+        let mut p = small_card();
+        assert_eq!(run(&mut p, outside(408), 100), [1, 2, 3, 4], "the world loads");
+        // By the whole use it would stay for good.
+        assert!(run(&mut { p }, Sample { outside: None, ..outside(40) }, 100_000).is_empty());
+        // Between the two it stays, too.
+        assert!(run(&mut p, outside(200), 10_000).is_empty());
+        let changes = over_time(&mut p, 60, |_, _| 40);
+        assert_eq!(changes.iter().map(|c| c.1).collect::<Vec<_>>(), [3, 2, 1, 0]);
+        for (i, (at, _)) in changes.iter().enumerate() {
+            let calm = 10.0 * (i + 1) as f64;
+            assert!((calm..calm + 1.0).contains(at), "{at} s");
+        }
+        assert_eq!(p.bounces, 0);
+        // By the clock, not by the frames: at 60 FPS it takes as long.
+        let mut fast = Pressure { level: 4, ..small_card() };
+        let quick = Sample { since: Duration::from_millis(16), ..outside(40) };
+        assert!(run(&mut fast, quick, 600).is_empty());
+        assert_eq!(run(&mut fast, quick, 30), [3]);
+    }
+
+    #[test]
+    fn a_place_that_swings_between_two_levels_changes_them_no_more_than_once_a_minute() {
+        // At level 4 the textures fit; at 3 they do not, once they are there after some seconds.
+        for seconds in [1.0, 5.0, 40.0, 100.0] {
+            let mut p = Pressure { level: 4, ..small_card() };
+            let mut last = (4, 0.0);
+            let changes = over_time(&mut p, 3600, |at, level| {
+                if last.0 != level {
+                    last = (level, at);
+                }
+                let settled = at - last.1 >= seconds;
+                if (level >= 4) == settled { 60 } else { 300 }
+            });
+            let first = changes.iter().find(|c| c.1 == 4).expect("it is undone").0;
+            let after: Vec<f64> = changes.iter().map(|c| c.0 - first).filter(|&at| at > 0.0).collect();
+            assert!(!after.is_empty());
+            for (i, at) in after.iter().enumerate() {
+                assert!((i + 1) as f64 <= at / 60.0, "{seconds}: change {} after {at} s", i + 1);
+            }
+        }
+        // A street and a square in turns, 20 seconds each: after the first round it stays as the street needs it.
+        let mut p = Pressure { level: 4, ..small_card() };
+        let changes = over_time(&mut p, 1800, |at, _| if (at as u64 / 20).is_multiple_of(2) { 40 } else { 500 });
+        assert!(changes.iter().all(|c| c.0 < 60.0), "{changes:?}");
+        assert_eq!((p.level, p.bounces), (4, 1));
+    }
+
+    #[test]
+    fn a_lowering_that_stands_takes_a_bounce_off() {
+        let mut p = Pressure { level: 4, bounces: 1, ..small_card() };
+        let changes = over_time(&mut p, 300, |_, _| 0);
+        let at: Vec<u64> = changes.iter().map(|c| c.0 as u64).collect();
+        assert_eq!(at, [120, 240, 250, 260]);
+        assert_eq!((p.level, p.bounces), (0, 0));
+    }
+
+    #[test]
+    fn the_titles_full_pool_raises_and_holds_whatever_lies_outside() {
+        let mut p = small_card();
+        assert_eq!(run(&mut p, Sample { refused: 5, ..outside(0) }, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4, 5]);
+        assert!(run(&mut p, Sample { pool_milli: 950, ..outside(0) }, 10_000).is_empty());
+        // Past what the card alone raises it to, it comes down with the card over, and not below.
+        assert_eq!(run(&mut p, outside(500), 10_000), [4]);
     }
 }

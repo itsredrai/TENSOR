@@ -382,9 +382,6 @@ struct State {
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -395,8 +392,26 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Copies waiting for the next submission, and their bytes.
+/// TENSOR: under a lock of their own, held for a push or a take only, and taken inside [`STATE`]'s or alone: a
+/// submission that takes them ([`take`]) need not wait for a thread that makes or releases pieces. Such a one holds
+/// the table's lock while it looks through the free runs, and if it loses its processor there, until it has one again.
+#[derive(Default)]
+struct Waiting {
+    copies: Vec<crate::host::CopyUp>,
+    bytes: u64,
+}
+// SAFETY: as [`State`]'s: D3D12 objects are free-threaded.
+unsafe impl Send for Waiting {}
+
+static WAITING: Mutex<Waiting> = Mutex::new(Waiting { copies: Vec::new(), bytes: 0 });
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
+
+fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -762,6 +777,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
+    // TENSOR: (Before the lock, which every submission takes in [`take`]. A piece's own buffer takes no chunks.)
+    if plen <= OWN {
+        crate::sparse::heaps_ready(crate::sparse::Class::Geometry, chunk(), plen);
+    }
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
@@ -886,11 +905,12 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(len as u64);
         return;
     };
     let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    // (With the table's lock held: the piece is not released in between.)
+    waiting().copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
@@ -903,8 +923,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+    let mut g = waiting();
+    let busy = |w: &Waiting| w.bytes > 0 && w.bytes + len > MOST;
     if busy(&g) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -917,26 +937,31 @@ fn wait_for_room(len: u64) {
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    g.bytes += len;
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+    let mut w = waiting();
+    w.bytes = w.bytes.saturating_sub(len);
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
+/// TENSOR: what rests is settled only if nobody has the table; else at the next submission, or by whoever makes a
+/// piece before it. `LARP_PIECES_ASIDE=0` (live): the submission waits for the table, as before.
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
-    if had != 0 {
+    static ASIDE: crate::live::Live = crate::live::Live::new("LARP_PIECES_ASIDE", true);
+    let mut table = match STATE.try_lock() {
+        Ok(table) => Some(table),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => (!ASIDE.on()).then(state),
+    };
+    if let Some(s) = table.as_mut().and_then(|g| g.as_mut()) {
+        s.settle();
+    }
+    drop(table);
+    let Waiting { copies, bytes } = std::mem::take(&mut *waiting());
+    if bytes != 0 {
         DRAINED.notify_all();
     }
     copies
@@ -1521,7 +1546,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            waiting().bytes,
         )
     });
     tracing::debug!(
@@ -1682,6 +1707,22 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod chunk_tests {
     use super::{CHUNK, LARGE, chunk_of};
+
+    #[test]
+    fn a_submission_takes_what_waits_while_another_thread_has_the_table() {
+        super::wait_for_room(7);
+        let table = super::state();
+        let taken = std::thread::spawn(|| super::take().len());
+        // (It would wait here for good.)
+        assert_eq!(taken.join().unwrap(), 0);
+        assert_eq!(super::waiting().bytes, 0);
+        drop(table);
+        super::wait_for_room(9);
+        super::release_room(4);
+        assert_eq!(super::waiting().bytes, 5);
+        super::take();
+        assert_eq!(super::waiting().bytes, 0);
+    }
 
     #[test]
     fn a_chunk_is_a_power_of_two_that_divides_a_large_buffer() {

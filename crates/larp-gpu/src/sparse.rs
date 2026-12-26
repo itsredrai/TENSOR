@@ -179,6 +179,32 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// TENSOR: whether the heaps a span needs are made ahead of the locks ([`heaps_ready`]). `LARP_HEAPS_AHEAD=0`: under them,
+/// as before.
+static AHEAD: crate::live::Live = crate::live::Live::new("LARP_HEAPS_AHEAD", true);
+
+/// TENSOR: with no lock held, ahead of a [`Sparse::span`] of `len` bytes of a buffer of `class` in chunks of `chunk`: the
+/// heaps have its chunks' pieces free, so that no heap is made under [`SPARSE`], which every submission that maps takes
+/// ([`send`]). (One chunk more than its bytes fill: they need not begin with one.)
+pub(crate) fn heaps_ready(class: Class, chunk: u64, len: u64) {
+    // (Below the tier the buffers are whole ones. Not asked yet: the first buffer is still to be made.)
+    if TIER.load(Ordering::Relaxed) < class.tier() || !AHEAD.on() {
+        return;
+    }
+    if let Some(host) = crate::host::host() {
+        crate::heaps::ready_for(&host.device, class.pool(), chunk, len.div_ceil(chunk) + 1);
+    }
+}
+
+/// TENSOR: tells for how long a span held [`SPARSE`], for the line of a long frame.
+struct Held(std::time::Instant);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::host::note_hitch_most(crate::host::HITCH_SPAN, self.0.elapsed().as_micros() as u64);
+    }
+}
+
 /// Whether [`send`] has immediate work (`to_map` or `dead` non-empty):
 /// set under [`SPARSE`]'s lock, read without it.
 static URGENT: AtomicBool = AtomicBool::new(false);
@@ -323,6 +349,7 @@ impl Sparse {
         let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
         let host = crate::host::host()?;
         let mut r = registry();
+        let _held = Held(std::time::Instant::now());
         let Registry { buffers, to_map, .. } = &mut *r;
         let entry = buffers.get_mut(&self.id)?;
         for c in first..=last {

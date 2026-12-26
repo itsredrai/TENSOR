@@ -1933,6 +1933,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
+        crate::poolheap::fed::filled(start, len as usize);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
@@ -2268,6 +2269,14 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     }
     CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
     feed().cards_own = joined;
+}
+
+/// TENSOR: gives back the card's memory of what of the heap holds nothing (`crate::poolheap::fed`), once the title has told
+/// which ranges the card alone writes.
+pub(crate) fn leave_zeros_out() {
+    let Some((_, start, len)) = card_buffer() else { return };
+    let Some(own) = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    crate::poolheap::fed::leave_out(start as usize, len as usize, &own);
 }
 
 /// TENSOR: the bytes of the heap the card alone writes ([`cards_own`]).

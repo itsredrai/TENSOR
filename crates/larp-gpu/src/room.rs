@@ -28,12 +28,20 @@
 //!   and then the textures come back (`crate::heapuse` `Fill`).
 //! - Where a thread that looks once a second finds memory of high priority that stays outside, they go at once, and the
 //!   system gives the room to what waits, by priority: 239 MB were back on the card within five seconds.
+//! - The shadow maps no list uses (`crate::resource` `idle_maps`) go ahead of the textures, and are taken back last: the
+//!   system moves nothing under some 3 MB off the card, and they are of 1 MB on average, so they stay there whatever their
+//!   priority. After a quarter of an hour in the town 66 to 92 MB of 145 were such, and 26 to 31 MB of their twins. For
+//!   them alone room is made too, while the picture stands still ([`Still`]): in a menu, at a load or a cut nobody sees the
+//!   stop. Only at its beginning: some seconds later no list has named any map, those of the world behind it neither
+//!   ([`KNOWN`]).
+//!
+//! - One heap of the title's targets is too large for any piece made so: what brings that back is in [`whole`].
 //!
 //! `LARP_CARD_ROOM=0` (a live switch) leaves all to the system.
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -42,16 +50,18 @@ use windows::core::Interface;
 use crate::host::Host;
 use crate::live::Live;
 
+mod whole;
+
 static ON: Live = Live::new("LARP_CARD_ROOM", true);
 /// For the bench: room is made once each time this is turned on.
 static NOW: Live = Live::new("LARP_CARD_ROOM_NOW", false);
-/// Whether room for what lies outside is taken from the shadow maps no list uses, too, ahead of all else
-/// (`crate::resource` `idle_maps`), and how much of it at most. Off: what it brings in the game is not measured.
-static MAPS: Live = Live::new("LARP_CARD_ROOM_MAPS", false);
+/// Whether room for what lies outside is taken from the shadow maps no list uses, too, ahead of all else, and made for
+/// their sake alone (module comment); and how much of it at most.
+static MAPS: Live = Live::new("LARP_CARD_ROOM_MAPS", true);
 const OF_MAPS: u64 = 256 << 20;
 
-/// For the bench: while this is on, 96 MB of the card are held by heaps nobody uses, to see what the last hundred
-/// megabytes are worth.
+/// For the bench: while this is on, 96 MB of the card (`LARP_CARD_BALLAST_MB`) are held by heaps nobody uses, to see what
+/// the last hundred megabytes are worth, or how it goes beside a browser.
 static BALLAST: Live = Live::new("LARP_CARD_BALLAST", false);
 
 struct Ballast(Vec<ID3D12Heap>);
@@ -75,7 +85,8 @@ pub(crate) fn ballast(host: &Host) {
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         ..Default::default()
     };
-    held.0.extend((0..6).filter_map(|_| crate::hostmem::create_heap(&host.device, &desc, true).ok()));
+    let mb = std::env::var("LARP_CARD_BALLAST_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(96u64);
+    held.0.extend((0..mb / 16).filter_map(|_| crate::hostmem::create_heap(&host.device, &desc, true).ok()));
     tracing::info!(heaps = held.0.len(), "card memory: ballast of 16 MB heaps held (LARP_CARD_BALLAST)");
 }
 
@@ -86,6 +97,28 @@ const PIECES_OF: [u64; 5] = [64 << 20, 32 << 20, 16 << 20, 8 << 20, 4 << 20];
 /// The room for a change of the mode: the targets (at most 331 MB), the upscaler's own (93) and the title's two
 /// largest buffers (69), which it makes anew some seconds later.
 const FOR_CHANGE: u64 = 512 << 20;
+/// Whether the room for a change is what the last ones took, and is taken from as many of the textures' heaps as it needs.
+/// Letting go of all of them and taking them back was most of the 0.33 to 0.78 s of a room; on a model of the game's memory
+/// 128 MB from 12 heaps took 45 to 52 ms, where 512 MB from all 136 took 1.0 to 1.6 s. `LARP_CARD_ROOM_TO_NEED=0`:
+/// [`FOR_CHANGE`], from all of them, as before.
+static TO_NEED: Live = Live::new("LARP_CARD_ROOM_TO_NEED", true);
+/// The bytes made of the room at the last changes, the latest first; 0: none yet. (What `crate::recycle` gives back is not
+/// made, and takes none.)
+static TOOK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The room for a change where the last ones took `took`: the more of the two and an eighth, since one goes to a larger size
+/// and one to a smaller; at the first one all of it, or half where the targets that stay are not made again (`gives_back`).
+fn needs(took: [u64; 2], gives_back: bool) -> u64 {
+    match took {
+        [0, _] if gives_back => FOR_CHANGE / 2,
+        [0, _] => FOR_CHANGE,
+        [last, before] => {
+            let most = last.max(before);
+            (most + most / 8).next_multiple_of(16 << 20).clamp(32 << 20, FOR_CHANGE)
+        }
+    }
+}
+
 /// The most room made for what lies outside, and what is made beyond what lies there.
 const MOST: u64 = 512 << 20;
 const SPARE: u64 = 32 << 20;
@@ -289,24 +322,48 @@ struct Made {
     ms: [u64; 3],
 }
 
+/// Held while room is made, and by the worker that gives a texture a heap of its own (`crate::pictures`) for each it makes:
+/// what is let go of for the room is not for those.
+static MAKING: RwLock<()> = RwLock::new(());
+
+fn making() -> RwLockWriteGuard<'static, ()> {
+    MAKING.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// While what this gives is held nobody makes room. None: somebody does, or waits to.
+pub(crate) fn none_made() -> Option<RwLockReadGuard<'static, ()>> {
+    match MAKING.try_read() {
+        Ok(held) => Some(held),
+        Err(TryLockError::Poisoned(held)) => Some(held.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Makes `room` bytes of room on the card at the cost of the streamed textures (module comment), and of the streamed
 /// geometry where that is of lower priority too; with `at_once` it is let go of again before anybody else makes
-/// anything. None where the card did not come to rest, or there is nothing to take the room from.
-fn make(host: &Host, room: u64, at_once: bool) -> Option<Made> {
+/// anything. None where the card did not come to rest, or there is nothing to take the room from. With `maps` the idle
+/// shadow maps go first (with `at_once` only: they are taken back into what the pieces leave).
+fn make(host: &Host, room: u64, at_once: bool, maps: bool) -> Option<Made> {
+    if !at_once && TO_NEED.on() {
+        return make_some(host, room);
+    }
     let started = Instant::now();
     let pageables = |heaps: Vec<ID3D12Heap>| -> Vec<Option<ID3D12Pageable>> {
         heaps.into_iter().filter_map(|heap| heap.cast::<ID3D12Pageable>().ok()).map(Some).collect()
     };
     // (Looked up before the rest: one that a list names meanwhile is resident again before any list runs.)
-    let (maps, maps_bytes) = if at_once && MAPS.on() { crate::resource::idle_maps() } else { (Vec::new(), 0) };
+    let (maps, maps_bytes) = if at_once && maps { crate::resource::idle_maps() } else { (Vec::new(), 0) };
+    let _making = making();
     host.at_rest(|| {
         let mut made = Made::default();
         made.ms[0] = started.elapsed().as_millis() as u64;
         // (What is taken back first gets the room there is.)
         let geometry =
             if crate::hostmem::geometry_high() { Vec::new() } else { pageables(crate::heaps::streamed_geometry()) };
+        let own = pageables(crate::texheap::own_holding());
         let textures = pageables(crate::texheap::holding(D3D12_RESIDENCY_PRIORITY_HIGH));
-        made.heaps = geometry.len() + textures.len();
+        let all = [&geometry, &own, &textures];
+        made.heaps = all.iter().map(|heaps| heaps.len()).sum();
         if made.heaps == 0 {
             return None;
         }
@@ -327,7 +384,7 @@ fn make(host: &Host, room: u64, at_once: bool) -> Option<Made> {
             made.pieces = pieces(host, maps_bytes.min(OF_MAPS));
             made.maps = [maps_bytes, made.pieces.iter().map(|piece| piece.size).sum()];
         }
-        for heaps in [&geometry, &textures] {
+        for (before, heaps) in all.iter().enumerate() {
             // SAFETY: live heaps, resident since they were made, that nothing on the card uses: it is at rest until
             // this returns.
             if !heaps.is_empty()
@@ -335,8 +392,8 @@ fn make(host: &Host, room: u64, at_once: bool) -> Option<Made> {
             {
                 // (It is refused as a whole: the first are given back.)
                 tracing::warn!(%error, "room on the card: the system lets go of nothing");
-                if std::ptr::eq(heaps, &textures) {
-                    back(&host.device, &geometry, &mut made.pieces);
+                for heaps in &all[..before] {
+                    back(&host.device, heaps, &mut made.pieces);
                 }
                 if maps_gone {
                     back(&host.device, &maps, &mut made.pieces);
@@ -348,8 +405,9 @@ fn make(host: &Host, room: u64, at_once: bool) -> Option<Made> {
         made.pieces.extend(pieces(host, room));
         made.ms[1] = at.elapsed().as_millis() as u64;
         let at = Instant::now();
-        back(&host.device, &geometry, &mut made.pieces);
-        back(&host.device, &textures, &mut made.pieces);
+        for heaps in all {
+            back(&host.device, heaps, &mut made.pieces);
+        }
         if maps_gone {
             // (Last, and while the pieces are there still: they go to the PC's memory.)
             back(&host.device, &maps, &mut made.pieces);
@@ -361,6 +419,59 @@ fn make(host: &Host, room: u64, at_once: bool) -> Option<Made> {
         }
         made.ms[2] = at.elapsed().as_millis() as u64;
         Some(made)
+    })
+    .flatten()
+}
+
+/// How much is let go of at a time for `missing` bytes of room: some of it lies outside, and gives none.
+fn step(missing: u64) -> u64 {
+    missing + missing / 4 + (16 << 20)
+}
+
+/// [`make`] for a change of the mode: what the title let go of ahead of it leaves the card first, then as many heaps of
+/// streamed textures as the room takes, a [`step`] at a time; those of one texture that is drawn with last.
+fn make_some(host: &Host, room: u64) -> Option<Made> {
+    let started = Instant::now();
+    let _making = making();
+    host.at_rest(|| {
+        let mut made = Made::default();
+        made.ms[0] = started.elapsed().as_millis() as u64;
+        let at = Instant::now();
+        crate::host::bury_now();
+        let mut heaps = crate::texheap::holding(D3D12_RESIDENCY_PRIORITY_HIGH).into_iter().chain(crate::texheap::own_holding());
+        let mut gone: Vec<Option<ID3D12Pageable>> = Vec::new();
+        while made.room < room {
+            let (mut some, mut bytes) = (Vec::new(), 0);
+            // SAFETY: a plain query of a live heap.
+            while bytes < step(room - made.room)
+                && let Some(heap) = heaps.next()
+            {
+                bytes += unsafe { heap.GetDesc() }.SizeInBytes;
+                some.extend(heap.cast::<ID3D12Pageable>().ok().map(Some));
+            }
+            if some.is_empty() {
+                break;
+            }
+            // SAFETY: live heaps, resident since they were made, that nothing on the card uses: it is at rest until
+            // this returns.
+            if let Err(error) = unsafe { host.device.Evict(&some) } {
+                tracing::warn!(%error, "room on the card: the system lets go of nothing");
+                break;
+            }
+            made.heaps += some.len();
+            gone.append(&mut some);
+            std::thread::sleep(LETS_GO);
+            let more = pieces(host, room - made.room);
+            made.room += more.iter().map(|piece| piece.size).sum::<u64>();
+            made.pieces.extend(more);
+        }
+        made.ms[1] = at.elapsed().as_millis() as u64;
+        let at = Instant::now();
+        back(&host.device, &gone, &mut made.pieces);
+        made.room = made.pieces.iter().map(|piece| piece.size).sum();
+        made.sizes = told_by_size(&made.pieces);
+        made.ms[2] = at.elapsed().as_millis() as u64;
+        (made.heaps != 0).then_some(made)
     })
     .flatten()
 }
@@ -514,8 +625,15 @@ pub(crate) fn before_change() {
     }
     crate::heapuse::stop_filling();
     // (What is left of the room of a change just before this one stays.)
-    let missing = FOR_CHANGE.saturating_sub(kept().pieces.iter().map(|piece| piece.size).sum());
-    let Some(made) = make(host, missing, false) else {
+    let took = TOOK.each_ref().map(|took| took.load(Relaxed));
+    let needed = if TO_NEED.on() { needs(took, crate::recycle::on()) } else { FOR_CHANGE };
+    let missing = needed.saturating_sub(kept().pieces.iter().map(|piece| piece.size).sum());
+    if missing == 0 {
+        let mut kept = kept();
+        (kept.open, kept.made) = (0, [0; 2]);
+        return;
+    }
+    let Some(made) = make(host, missing, false, false) else {
         tracing::warn!("room on the card: none could be made for the change of the mode");
         // (The change goes on all the same: [`looks`] ends it, and the card is filled only then.)
         if PIECES.load(Relaxed) == 0 {
@@ -544,7 +662,7 @@ pub(crate) fn before_change() {
 }
 
 /// Draws a frame from which on a frame shows the world: the pause menu has two, the town 5,000.
-const WORLD_DRAWS: u64 = 400;
+pub(crate) const WORLD_DRAWS: u64 = 400;
 /// The new targets are made as the first frames of the world are drawn, and two large buffers (69 MB) 4 to 5 seconds
 /// later. So this long after the last of the first the room goes but for as much as those take, and the rest this long
 /// after the last of all, or after this long in the menu.
@@ -602,6 +720,9 @@ fn let_go_rest(why: &str) {
     let rest = std::mem::take(&mut kept.pieces);
     PIECES.store(0, Relaxed);
     let [objects, bytes] = kept.made;
+    if bytes != 0 {
+        TOOK[1].store(TOOK[0].swap(bytes, Relaxed), Relaxed);
+    }
     let ms = kept.since.take().map_or(0, |since| since.elapsed().as_millis() as u64);
     let rest_mb = rest.iter().map(|piece| piece.size).sum::<u64>() >> 20;
     drop(rest);
@@ -621,11 +742,41 @@ pub(crate) fn changes() -> (usize, bool) {
 // ---------------------------------------------------------------------------------------------------------------
 // What came to lie outside
 
-/// One look: what lies outside, and how much more the process may have on the card by its budget.
+/// One look: what lies outside, how much more the process may have on the card by its budget, and whether what it has
+/// there is getting less by itself ([`Uses`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct Look {
     out: Outside,
     unused: u64,
+    falling: bool,
+}
+
+/// Whether no room is made while the card's use falls ([`Look::falling`]). `LARP_CARD_ROOM_FALLING=0`: as at any other time.
+static FALLING: Live = Live::new("LARP_CARD_ROOM_FALLING", true);
+/// Whether what every frame needs comes back ahead of the textures ([`high_first`]). `LARP_CARD_ROOM_FIRST=0`: they wait
+/// 12 seconds for it, whatever became of its room.
+static FIRST: Live = Live::new("LARP_CARD_ROOM_FIRST", true);
+/// Whether the card is filled again after every room, not only after one for the maps. What a room pushed out is of low
+/// priority, and over the budget the system brings none of that back: ten seconds after the rooms of a session of 80
+/// minutes 150 MB more of it lay outside than before them (the middle of twelve). `LARP_CARD_ROOM_REFILL=0`: it waits for
+/// the next fill that comes by itself, as before.
+static REFILL: Live = Live::new("LARP_CARD_ROOM_REFILL", true);
+/// It falls where it is this much under what it was five looks ago. After a change of scene the title let its old
+/// textures go: 4755 MB, 4569 five seconds later, 3862 after eleven more. In the middle of that every submission was held
+/// back for a third of a second for 31 MB outside, and ten seconds later the same 31 MB were.
+const FALLS: u64 = 64 << 20;
+
+/// What the process had on the card at the last looks, the oldest first (0: before the first).
+#[derive(Debug, Default)]
+struct Uses([u64; 6]);
+
+impl Uses {
+    /// Another look found `used`: whether the use is falling.
+    fn fall(&mut self, used: u64) -> bool {
+        self.0.rotate_left(1);
+        self.0[5] = used;
+        self.0[0] > used + FALLS
+    }
 }
 
 /// Decides from look to look, a second apart, whether room is made.
@@ -643,6 +794,10 @@ struct Watch {
     /// Since the last room for what every frame needs, the looks in a row that found at most half of it outside: now, and
     /// the most there were.
     held: [u32; 2],
+    /// Whether the last look found so much of that outside as is worth a room, and the rooms for it, in a row, that did not
+    /// bring it back.
+    lies: bool,
+    vain: u32,
 }
 
 impl Watch {
@@ -657,6 +812,16 @@ impl Watch {
     /// 40 MB came back for a look or two and were out again: that counted as help, and the game was stopped 19 times in
     /// 35 minutes for nothing.)
     const PAYS: u64 = 600 << 20;
+    /// Looks after a room for what every frame needs in which nothing else is to be brought in ([`Watch::first`]): what it
+    /// was made for was back within five to ten seconds.
+    const COMES: u32 = 15;
+
+    /// Whether what every frame needs is to come back ahead of all else: it lies outside, and its room is about to be made
+    /// or was made just now.
+    fn first(&self) -> bool {
+        let made = self.last[1].is_some() && self.pause[1].saturating_sub(self.rest[1]) < Self::COMES;
+        self.lies && (made || self.rest[1] <= Self::HIGH.saturating_sub(self.high))
+    }
 
     /// The bytes of room to make now, none: nothing to do.
     fn step(&mut self, look: Look) -> Option<u64> {
@@ -672,9 +837,14 @@ impl Watch {
         }
         let held = if self.last[1].is_some_and(|(bytes, _)| out.high <= bytes / 2) { self.held[0].saturating_add(1) } else { 0 };
         self.held = [held, self.held[1].max(held)];
-        self.high = if out.high >= worth() { self.high + 1 } else { 0 };
+        self.lies = out.high >= worth();
+        self.high = if self.lies { self.high + 1 } else { 0 };
         self.gaps = if lies[0] >= WAITING && look.unused >= UNUSED { self.gaps + 1 } else { 0 };
         self.rest = self.rest.map(|looks| looks.saturating_sub(1));
+        // (The looks count on: a room that is still needed is made as soon as the fall is over.)
+        if look.falling {
+            return None;
+        }
         let high = self.high >= Self::HIGH && self.rest[1] == 0;
         if !high && (self.gaps < Self::GAPS || self.rest[0] != 0) {
             return None;
@@ -686,6 +856,9 @@ impl Watch {
             if high { bytes.saturating_mul(self.held[1].into()) >= Self::PAYS } else { least <= bytes / 4 * 3 }
         });
         self.pause[kind] = if helped { Self::LEAST } else { (self.pause[kind].max(Self::LEAST) * 2).min(Self::LONGEST) };
+        if high {
+            self.vain = if helped { 0 } else { self.vain + 1 };
+        }
         self.rest = self.rest.map(|looks| looks.max(Self::LEAST));
         self.rest[kind] = self.pause[kind];
         self.last[kind] = Some((lies[kind], lies[kind]));
@@ -693,8 +866,83 @@ impl Watch {
             self.held = [0; 2];
         }
         (self.high, self.gaps) = (0, 0);
-        Some(if high { (out.high + SPARE).min(MOST) } else { MOST })
+        // (What waits may be one object of 64 MB, and a room of its size came in ranges of 16 and 32: three in a row brought
+        // nothing, at 80 to 110 ms a frame where 62 had been. In a larger one there is a range for it.)
+        Some(if high { ((out.high + SPARE) << self.vain.min(4)).min(MOST) } else { MOST })
     }
+}
+
+/// Without the world the idle shadow maps are known for so many frames: a map counts as idle after 300 that did not name it
+/// (`crate::resource`), and a menu, at 60 to 120 frames a second, names none. Ten seconds into one 222 of 223 were idle,
+/// those every frame of the town reads among them.
+const KNOWN: u64 = 200;
+
+/// The frames shown since the world was last drawn, `before` of them before a look that found `frames` more of `draws`
+/// draws each.
+fn without_world(before: u64, draws: u64, frames: u64) -> u64 {
+    if frames != 0 && draws >= WORLD_DRAWS { 0 } else { before.saturating_add(frames) }
+}
+
+/// Decides from look to look, a second apart, when room is made for the sake of the idle shadow maps alone.
+#[derive(Debug, Default)]
+struct Still {
+    /// Looks that found the world drawn since the last such room, and those in a row that found a picture without it.
+    world: u32,
+    still: u32,
+    /// Looks to go before the next one.
+    rest: u32,
+    /// The bytes of the maps the last room let go of: they lie outside since, if nothing used them.
+    gone: u64,
+}
+
+impl Still {
+    /// The world was there for so many looks: a load's own first frames are no reason. (So one long menu has one room.)
+    const WORLD: u32 = 30;
+    const LOOKS: u32 = 2;
+    /// Looks between two of them, and before the maps are counted again where there were too few.
+    const APART: u32 = 180;
+    const AGAIN: u32 = 10;
+    /// Idle maps on the card, and other memory outside it that could take their place: so much of either is worth it.
+    const WORTH: u64 = 64 << 20;
+
+    /// One look at which `frames` were shown of `draws` draws each: whether this is a moment for it.
+    fn step(&mut self, draws: u64, frames: u64) -> bool {
+        self.rest = self.rest.saturating_sub(1);
+        // (No frame at all is a stall in play as well as a load.)
+        if frames == 0 {
+            return false;
+        }
+        if draws >= WORLD_DRAWS {
+            (self.world, self.still) = (self.world.saturating_add(1), 0);
+            return false;
+        }
+        self.still = self.still.saturating_add(1);
+        self.world >= Self::WORLD && self.still >= Self::LOOKS && self.rest == 0
+    }
+
+    /// Whether it pays: `idle` bytes of maps there are, and `out` lies outside.
+    fn pays(&self, idle: u64, out: Outside) -> bool {
+        let on_card = idle.saturating_sub(self.gone.min(out.least));
+        on_card >= Self::WORTH && out.low + out.normal + out.high >= Self::WORTH
+    }
+
+    fn later(&mut self) {
+        self.rest = self.rest.max(Self::AGAIN);
+    }
+
+    /// Room was made, and `maps` bytes of them went.
+    fn made(&mut self, maps: u64) {
+        *self = Still { rest: Self::APART, gone: maps, ..Still::default() };
+    }
+}
+
+/// Whether what every frame needs lies outside and is to come back first ([`Watch::first`]).
+static HIGH_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// Whether the room on the card is for what every frame needs now: `crate::heapuse` brings no textures in meanwhile. They
+/// would be of the same class, in heaps of 4 to 16 MB, and take the room that was made for it.
+pub(crate) fn high_first() -> bool {
+    HIGH_FIRST.load(Relaxed)
 }
 
 /// What the last look found outside, in bytes, for the summary line: low, normal, high; and the rooms made so far.
@@ -721,24 +969,31 @@ impl std::fmt::Display for Outside {
 /// Whether the thread of [`looks`] runs: without it nobody would let the room of a change go.
 static LOOKS: AtomicBool = AtomicBool::new(false);
 
-/// Starts the looks, once, where the card is small. On one of 5 to 10 GB they only look, for the summary line
-/// (`LARP_CARD_LOOKS=0`: not there).
+/// Starts the looks, once, where the card is small. On one of 5 to 10 GB, and on any with buffers in the part of it the
+/// processor sees (`crate::nvvisible`), they only look, for the summary line and for those buffers (`LARP_CARD_LOOKS=0`:
+/// not there).
 pub(crate) fn start() {
     static LOOKS_ONLY: Live = Live::new("LARP_CARD_LOOKS", true);
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        if !for_this_card() && !(crate::cardmem::tight_budget() && LOOKS_ONLY.on()) {
-            return;
-        }
-        if let Err(error) = std::thread::Builder::new().name("larp-card-room".into()).spawn(looks) {
-            tracing::warn!(%error, "room on the card: no thread for the looks");
-        }
-    });
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    // (Asked at every frame: the first of those buffers may come late.)
+    if STARTED.load(Relaxed)
+        || !for_this_card() && !((crate::cardmem::tight_budget() || crate::nvvisible::any()) && LOOKS_ONLY.on())
+        || STARTED.swap(true, Relaxed)
+    {
+        return;
+    }
+    if let Err(error) = std::thread::Builder::new().name("larp-card-room".into()).spawn(looks) {
+        tracing::warn!(%error, "room on the card: no thread for the looks");
+    }
 }
 
 fn looks() {
     LOOKS.store(true, Relaxed);
-    let mut watch = Watch::default();
+    let (mut watch, mut uses) = (Watch::default(), Uses::default());
+    let mut still = Still::default();
+    let mut whole = whole::Whole::default();
+    let mut idle = crate::pieceuse::Idle::default();
+    let mut without = 0;
     let (mut frames, mut draws) = (crate::queue::presented(), crate::draw::drawn());
     // What the last room was made for, told once it has had its time.
     let mut told: Option<(u32, Outside)> = None;
@@ -748,19 +1003,31 @@ fn looks() {
         std::thread::sleep(if changing { Duration::from_millis(250) } else { Duration::from_secs(1) });
         let Some(host) = crate::host::host() else { continue };
         let (frame, drawn) = (crate::queue::presented(), crate::draw::drawn());
-        let a_frame = drawn.saturating_sub(draws) / frame.saturating_sub(frames).max(1);
+        let shown = frame.saturating_sub(frames);
+        let a_frame = drawn.saturating_sub(draws) / shown.max(1);
         (frames, draws) = (frame, drawn);
+        without = without_world(without, a_frame, shown);
         let out = outside(host);
         if let Some(out) = &out {
             for (seen, bytes) in SEEN.iter().zip([out.least + out.low, out.normal, out.high]) {
                 seen.store(bytes, Relaxed);
             }
             SEEN_IDLE.store(out.least, Relaxed);
+            // (While the card is filled textures are of the highest class, after a change of the mode all is on its way,
+            // and behind another program's window the card is that one's.)
+            let ours = || crate::cardmem::usage().is_some_and(|[_, budget]| budget >= host.adapter_memory() / 2);
+            if !crate::heapuse::filling() && !changes().1 && (out.high == 0 || ours()) {
+                crate::nvvisible::look(out.high, for_this_card());
+            }
         }
+        // (Counted on every card that has this thread.)
+        idle.look(a_frame);
         // (The rules below were measured on 4 GB.)
         if !for_this_card() {
             continue;
         }
+        crate::poolheap::tell_large();
+        whole.hold_out(host);
         // (Ahead of all else: the room of a change goes whatever the system answers.)
         let (since, last) = {
             let kept = kept();
@@ -768,6 +1035,7 @@ fn looks() {
         };
         changing = since.is_some();
         if let Some(since) = since {
+            whole.over();
             let left = left(a_frame, since, last);
             if left == 0 || !ON.on() {
                 let_go_rest(if left == 0 { "drawn" } else { "switched off" });
@@ -775,6 +1043,8 @@ fn looks() {
             } else if left == LATE {
                 let_go_most();
             }
+            // (The looks are nearer to each other here, and the use moves with the new targets.)
+            uses = Uses::default();
             continue;
         }
         let Some(out) = out else { continue };
@@ -796,25 +1066,56 @@ fn looks() {
         }
         // (Behind another program's window the system gives the card to that one: a budget of a few hundred megabytes.)
         if !ON.on() || budget < host.adapter_memory() / 2 {
-            watch = Watch::default();
+            (watch, uses) = (Watch::default(), Uses::default());
+            whole.over();
+            HIGH_FIRST.store(false, Relaxed);
             continue;
         }
+        let falling = uses.fall(used) && FALLING.on();
         // (While the card is being filled the textures outside count as of high priority.)
         if crate::heapuse::filling() {
+            continue;
+        }
+        if whole.look(host, out, falling) {
+            // (The range made for it is no other's until it is there.)
+            watch.rest = watch.rest.map(|looks| looks.max(Watch::LEAST));
+            HIGH_FIRST.store(true, Relaxed);
             continue;
         }
         let asked = NOW.on() && !std::mem::replace(&mut now, NOW.on());
         now &= NOW.on();
         // (Geometry that is read again is on its way back by itself.)
         let high = out.high.saturating_sub(crate::pieceuse::coming_back());
-        let look = Look { out: Outside { high, ..out }, unused: budget.saturating_sub(used) };
-        let Some(room) = watch.step(look).or(asked.then_some(MOST)) else { continue };
-        let Some(made) = make(host, room, true) else {
+        let look = Look { out: Outside { high, ..out }, unused: budget.saturating_sub(used), falling };
+        let for_out = watch.step(look).or(asked.then_some(MOST));
+        HIGH_FIRST.store(watch.first() && FIRST.on(), Relaxed);
+        // (The maps are counted at such a moment only.)
+        let maps = MAPS.on() && without <= KNOWN;
+        let mut for_maps = still.step(a_frame, shown) && maps;
+        if for_maps && !still.pays(crate::resource::idle_maps().1, out) {
+            still.later();
+            for_maps = false;
+        }
+        let Some(room) = for_out.or(for_maps.then_some(SPARE)) else { continue };
+        let Some(made) = make(host, room, true, maps) else {
+            still.later();
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(outside_mb = %out, "room on the card: none could be made for what lies outside (said once)"));
             continue;
         };
         SEEN[3].fetch_add(1, Relaxed);
+        // (Where the system let go of none it is not asked again at the next look: each stops the game.)
+        if for_maps || made.maps[0] != 0 {
+            still.made(made.maps[0]);
+        }
+        if for_maps {
+            // (What waits outside comes in now, and no other room is made meanwhile.)
+            watch.rest = watch.rest.map(|looks| looks.max(Watch::LEAST));
+        }
+        // (After one for what every frame needs that comes first all the same: [`high_first`].)
+        if for_maps || REFILL.on() {
+            crate::heapuse::fill_soon();
+        }
         tracing::info!(
             outside_mb = %out,
             used_mb = used >> 20,
@@ -823,6 +1124,7 @@ fn looks() {
             room_mb = made.room >> 20,
             maps_mb = made.maps[0] >> 20,
             maps_room_mb = made.maps[1] >> 20,
+            for_maps,
             idle_outside_mb = out.least >> 20,
             pieces = made.sizes,
             heaps = made.heaps,
@@ -842,7 +1144,21 @@ mod tests {
     const MB: u64 = 1 << 20;
 
     fn look(low: u64, normal: u64, high: u64, unused: u64) -> Look {
-        Look { out: Outside { least: 0, low: low * MB, normal: normal * MB, high: high * MB }, unused: unused * MB }
+        Look { out: Outside { least: 0, low: low * MB, normal: normal * MB, high: high * MB }, unused: unused * MB, falling: false }
+    }
+
+    /// The room for a change follows what the last two took, within its bounds and in whole pieces, and more heaps are let
+    /// go of than it has bytes.
+    #[test]
+    fn the_room_for_a_change_is_what_the_last_ones_took() {
+        assert_eq!(needs([0; 2], false), FOR_CHANGE);
+        assert_eq!(needs([0; 2], true), FOR_CHANGE / 2);
+        assert_eq!(needs([100 * MB, 0], true), 128 * MB);
+        assert_eq!(needs([64 * MB, 200 * MB], true), 240 * MB);
+        assert_eq!(needs([MB, MB], true), 32 * MB);
+        assert_eq!(needs([500 * MB, 0], true), FOR_CHANGE);
+        assert_eq!(step(128 * MB), 176 * MB);
+        assert_eq!(step(4 * MB), 21 * MB);
     }
 
     #[test]
@@ -864,6 +1180,35 @@ mod tests {
     }
 
     #[test]
+    fn no_room_is_made_while_the_use_falls_by_itself() {
+        let mut watch = Watch::default();
+        let falling = |look: Look| Look { falling: true, ..look };
+        for _ in 0..100 {
+            assert_eq!(watch.step(falling(look(1132, 0, 31, 0))), None);
+        }
+        // What is outside still, once it is over, gets its room at once; what came back meanwhile gets none.
+        assert_eq!(watch.step(look(524, 0, 31, 0)), Some(63 * MB));
+        let mut watch = Watch::default();
+        for _ in 0..100 {
+            assert_eq!(watch.step(falling(look(1132, 0, 31, 0))), None);
+        }
+        assert_eq!(watch.step(look(524, 0, 8, 0)), None);
+    }
+
+    #[test]
+    fn the_use_falls_where_five_looks_took_64_mb() {
+        let mut uses = Uses::default();
+        // The first looks have nothing to go by; then the scene's end, second by second.
+        assert!([4700u64, 4755, 4755, 4755, 4755].iter().all(|used| !uses.fall(used * MB)));
+        let found: Vec<bool> = [4740u64, 4700, 4640, 4600, 4569, 4400, 4100, 3862].iter().map(|used| uses.fall(used * MB)).collect();
+        assert_eq!(found, [false, false, true, true, true, true, true, true]);
+        // It stays there: five looks later that is over. Nor is a card a fall that breathes by some megabytes.
+        let found: Vec<bool> = [3860u64; 6].iter().map(|used| uses.fall(used * MB)).collect();
+        assert_eq!(found, [true, true, true, true, false, false]);
+        assert!([3900u64, 3850, 3890, 3840, 3895, 3845, 3880].iter().all(|used| !uses.fall(used * MB)));
+    }
+
+    #[test]
     fn what_does_not_help_is_not_soon_repeated() {
         let mut watch = Watch::default();
         let mut at = Vec::new();
@@ -877,6 +1222,37 @@ mod tests {
         assert!(apart[5..].iter().all(|&n| n == Watch::LONGEST), "{apart:?}");
         // The most room at once.
         assert_eq!(Watch { high: Watch::HIGH - 1, ..Watch::default() }.step(look(0, 0, 3000, 0)), Some(MOST));
+    }
+
+    #[test]
+    fn a_room_that_brought_nothing_back_is_larger_the_next_time() {
+        // One object of 64 MB: rooms of its size in smaller ranges are nothing to it.
+        let mut watch = Watch::default();
+        let made: Vec<u64> = (0..700).filter_map(|_| watch.step(look(150, 0, 64, 0))).map(|room| room / MB).collect();
+        assert_eq!(made[..4], [96, 192, 384, 512]);
+        // It is back: the next trouble begins anew.
+        assert!((0..700).all(|_| watch.step(look(150, 0, 0, 0)).is_none()));
+        assert_eq!((0..100).find_map(|_| watch.step(look(150, 0, 64, 0))), Some(96 * MB));
+    }
+
+    #[test]
+    fn the_textures_wait_while_room_is_made_for_what_every_frame_needs() {
+        let mut watch = Watch::default();
+        assert!(!watch.first());
+        let mut waits = Vec::new();
+        for _ in 0..60 {
+            let room = watch.step(look(250, 0, 64, 0)).is_some();
+            waits.push((room, watch.first()));
+        }
+        // From the first look on, over the room at the twelfth, and for some seconds after it.
+        let room = waits.iter().position(|w| w.0).unwrap();
+        assert_eq!(room, Watch::HIGH as usize - 1);
+        assert!(waits[..room + Watch::COMES as usize].iter().all(|w| w.1), "{waits:?}");
+        // Then the next room is still far, and the textures may come.
+        assert!(!waits[room + Watch::COMES as usize].1);
+        // Back on the card, nothing waits.
+        watch.step(look(250, 0, 0, 0));
+        assert!(!watch.first());
     }
 
     #[test]
@@ -920,6 +1296,63 @@ mod tests {
         let mut watch = Watch::default();
         let rooms = (0..2100u32).filter(|second| watch.step(look(400, 120, if second % 20 < 3 { 0 } else { 24 }, 0)).is_some()).count();
         assert!((2..=9).contains(&rooms), "{rooms} in 35 minutes");
+    }
+
+    #[test]
+    fn idle_maps_go_while_the_picture_stands_still_and_not_soon_again() {
+        let mut still = Still::default();
+        // The first menu, before the world: whatever it takes.
+        assert!((0..500).all(|_| !still.step(2, 60)));
+        assert!((0..Still::WORLD).all(|_| !still.step(5000, 17)));
+        // One look without the world may be a cut between two frames of it, and a stall shows nothing at all.
+        assert!(!still.step(2, 60));
+        assert!(!still.step(5000, 17));
+        assert!((0..20).all(|_| !still.step(0, 0)));
+        assert!(!still.step(2, 60));
+        assert!(still.step(2, 60));
+        still.made(120 * MB);
+        // The rest of that menu, and one soon after.
+        assert!((0..1000).all(|_| !still.step(2, 60)));
+        still.made(120 * MB);
+        assert!((0..60).all(|_| !still.step(5000, 17)));
+        assert!((0..10).all(|_| !still.step(2, 60)));
+        assert!((0..120).all(|_| !still.step(5000, 17)));
+        assert!(!still.step(2, 60));
+        assert!(still.step(2, 60));
+        // Too few of them: they are counted again some looks later, not at each.
+        still.later();
+        assert_eq!((0..20).position(|_| still.step(2, 60)), Some(Still::AGAIN as usize - 1));
+    }
+
+    #[test]
+    fn the_idle_maps_are_known_only_soon_after_the_world() {
+        let looks = |looks: &[(u64, u64)]| looks.iter().fold(0, |before, &(draws, frames)| without_world(before, draws, frames));
+        // The second look into the pause menu at 60 frames a second, and at 100.
+        assert!(looks(&[(5000, 12), (100, 60), (100, 60)]) <= KNOWN);
+        assert!(looks(&[(5000, 12), (2, 100), (2, 100)]) <= KNOWN);
+        // Four seconds into it, and before there was a world.
+        assert!(looks(&[(5000, 12), (100, 60), (100, 60), (100, 60), (100, 60)]) > KNOWN);
+        assert!(looks(&[(14, 120); 10]) > KNOWN);
+        // A stall names nothing and shows nothing; the world again.
+        assert_eq!(looks(&[(100, 60), (3000, 0)]), 60);
+        assert_eq!(looks(&[(100, 60), (400, 9)]), 0);
+    }
+
+    #[test]
+    fn idle_maps_go_only_where_it_pays() {
+        let out = |least: u64, low: u64| Outside { least: least * MB, low: low * MB, normal: 0, high: 0 };
+        let mut still = Still::default();
+        assert!(still.pays(139 * MB, out(0, 200)));
+        // (What lies outside of their class before the first room is geometry.)
+        assert!(still.pays(139 * MB, out(150, 200)));
+        assert!(!still.pays(40 * MB, out(0, 200)), "too few");
+        assert!(!still.pays(139 * MB, out(0, 30)), "the card has room");
+        // They lie outside since the last one; 70 MB more are idle later.
+        still.made(139 * MB);
+        assert!(!still.pays(139 * MB, out(139, 200)));
+        assert!(still.pays(209 * MB, out(139, 200)));
+        // They came back on their own.
+        assert!(still.pays(139 * MB, out(20, 200)));
     }
 
     #[test]

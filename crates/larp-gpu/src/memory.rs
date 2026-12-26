@@ -177,7 +177,7 @@ impl Memory {
         // PC's memory each was a trip over the bus.
         let on_card = host
             .card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4)
-            .or_else(|| crate::nvvisible::buffer(host, crate::hostmem::Pool::Bind, dwords * 4));
+            .or_else(|| crate::nvvisible::table(host, crate::hostmem::Pool::Bind, dwords * 4));
         let directory = match on_card {
             Some((buffer, data)) => {
                 crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
