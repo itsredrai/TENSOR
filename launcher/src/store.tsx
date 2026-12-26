@@ -217,7 +217,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       config,
       hardware,
       nvidia,
-      softwareRt: nvidia && !gpu.includes('rtx'),
+      softwareRt: hardware?.rays === 'none',
       values,
       bindings,
       process,

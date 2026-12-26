@@ -127,9 +127,25 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     }
 }
 
+/// The PC, and what a new installation starts with on it.
+#[derive(Serialize)]
+struct Pc {
+    #[serde(flatten)]
+    hardware: hardware::Hardware,
+    start: Start,
+}
+
+#[derive(Serialize)]
+struct Start {
+    values: settings::Values,
+    launch: serde_json::Map<String, serde_json::Value>,
+}
+
 #[tauri::command]
-fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+fn hardware_info() -> Pc {
+    let hardware = hardware::detect();
+    let start = Start { values: settings::start(&hardware), launch: Config::start_launch(&hardware) };
+    Pc { hardware, start }
 }
 
 #[tauri::command]
@@ -477,6 +493,7 @@ const LINKS: &[(&str, &str)] = &[
     ("vodka", "https://github.com/skuza-oss/vodka"),
     ("optiscaler", "https://github.com/optiscaler/OptiScaler"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("windows-screen", "ms-settings:display-advanced"),
 ];
 
 /// The folder the engine runs from (its runtimes, the MFG ini), or the

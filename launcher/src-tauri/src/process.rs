@@ -249,16 +249,20 @@ const SMOOTH_DEFAULTS: &[(&str, &str)] = &[
 /// RAM fewer returned streaming pages (256 MB by default) and unpacked streams (192 MB) kept.
 const COMPACT_MEMORY: &[(&str, &str)] =
     &[("LARP_TEX_BLOCK_MB", "16"), ("LARP_ARENA_KEEP", "64"), ("LARP_INFLATE_CACHE_MB", "64")];
+/// A log larger than this is begun anew with the next start.
+const LOG_MOST: u64 = 8 << 20;
 const RELEASE_DEFAULTS: &[(&str, &str)] = &[(PIPELINE_WORKERS, "8"), ("LARP_COMPILE_RAM_LOW_MB", "1024")];
 
 /// The ray mode the game runs with where `asked` is saved. A GTX (`gtx`) has no RT cores and refuses the programs of
 /// "light", which need ray queries (DXR 1.1): there all is "safe" but "full", which only the player chooses. The walks
 /// of "full" cost a GTX 1660 a third of its frames (27 to 17 fps).
+/// A card with cores for rays runs "light" as "hardware": in "light" every ray of the game misses, which leaves the rooms
+/// dark, and all that the rays go through is built all the same.
 fn ray_mode(asked: &str, gtx: bool) -> &str {
     match asked {
         "full" => "full",
         _ if gtx => "safe",
-        "auto" => "hardware",
+        "auto" | "light" => "hardware",
         _ => asked,
     }
 }
@@ -376,7 +380,7 @@ fn command_on(config: &Config, root: &Path, kind: Kind, hardware: &crate::hardwa
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
-        "That is a launcher, not the engine. Select aura.exe instead."
+        "That is a launcher, not the engine. Select tensor.exe instead."
     );
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);
@@ -547,13 +551,11 @@ fn command_on(config: &Config, root: &Path, kind: Kind, hardware: &crate::hardwa
     }
 
     let smooth = launch.smooth_gtx && launch.engine == "tensor" && hardware.needs_software_rt();
-    if smooth {
-        // As with RELEASE_DEFAULTS, preserve explicit environment overrides.
-        let compact = hardware.vram_gb().is_some_and(|gb| gb > 0.0 && gb < 7.0);
-        for (key, value) in SMOOTH_DEFAULTS.iter().chain(if compact { COMPACT_MEMORY } else { &[] }).copied() {
-            if std::env::var_os(key).is_none() {
-                child.env(key, value);
-            }
+    let compact = launch.engine == "tensor" && hardware.vram_gb().is_some_and(|gb| gb > 0.0 && gb < 7.0);
+    // As with RELEASE_DEFAULTS, preserve explicit environment overrides.
+    for (key, value) in [(smooth, SMOOTH_DEFAULTS), (compact, COMPACT_MEMORY)].into_iter().filter(|(on, _)| *on).flat_map(|(_, all)| all).copied() {
+        if std::env::var_os(key).is_none() {
+            child.env(key, value);
         }
     }
     let mode = ray_mode(&launch.ray_tracing, hardware.needs_software_rt());
@@ -564,7 +566,14 @@ fn command_on(config: &Config, root: &Path, kind: Kind, hardware: &crate::hardwa
     }
     if launch.auto_detail {
         // As AURA starts the game.
-        let range = if launch.vram_guard && hardware.needs_software_rt() { "0.4,0.75" } else { "0.6,0.8" };
+        let range = if launch.vram_guard && hardware.needs_software_rt() {
+            "0.4,0.75"
+        } else if hardware.needs_software_rt() || hardware.under(7.0) {
+            "0.6,0.8"
+        } else {
+            // (These start with 70 % of the distance: no less than that.)
+            "0.7,0.8"
+        };
         let (low, high) = (launch.detail_target - 2, launch.detail_target + 2);
         child.env("LARP_DYN_LOD", format!("{low},{high},{range}"));
     }
@@ -579,9 +588,11 @@ fn command_on(config: &Config, root: &Path, kind: Kind, hardware: &crate::hardwa
     }
     for (key, value) in RELEASE_DEFAULTS {
         if std::env::var_os(key).is_none() {
-            if smooth && *key == PIPELINE_WORKERS && kind == Kind::Play {
+            if *key == PIPELINE_WORKERS && kind == Kind::Play {
+                // No more than the processor has threads for beside the game.
                 let threads = std::thread::available_parallelism().map_or(4, usize::from);
-                child.env(key, (threads / 2).clamp(2, 6).to_string());
+                let workers = if smooth { (threads / 2).clamp(2, 6) } else { (threads * 3 / 4).clamp(2, 8) };
+                child.env(key, workers.to_string());
             } else {
                 child.env(key, value);
             }
@@ -873,6 +884,10 @@ impl Runner {
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
+        // It grew by 4 MB an hour and to 160 MB in four days. The one before stays beside it.
+        if fs::metadata(logs.join("launcher.log")).is_ok_and(|log| log.len() > LOG_MOST) {
+            let _ = fs::rename(logs.join("launcher.log"), logs.join("launcher.old.log"));
+        }
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1909,7 +1924,7 @@ mod tests {
                 };
                 let shaders = variables(Kind::Shaders);
                 assert_eq!(shaders, variables(Kind::Play), "{mode} on {gpu}");
-                let rays = if card.needs_software_rt() || mode != "auto" { "LARP_SOFT_RT_MISS" } else { "LARP_RT" };
+                let rays = if card.needs_software_rt() || !["auto", "light"].contains(&mode) { "LARP_SOFT_RT_MISS" } else { "LARP_RT" };
                 assert!(shaders.contains_key(rays), "{rays} for {mode} on {gpu}");
             }
         }
@@ -1923,7 +1938,7 @@ mod tests {
         for (gpu, gb, mode) in [
             ("NVIDIA GeForce GTX 1650", 4, "auto"),
             ("NVIDIA GeForce GTX 1650", 4, "full"),
-            ("NVIDIA GeForce RTX 4070", 12, "light"),
+            ("NVIDIA GeForce RTX 4070", 12, "safe"),
         ] {
             let card = crate::hardware::Hardware::with_card(gpu, gb);
             config.launch.ray_tracing = mode.into();
@@ -1961,7 +1976,7 @@ mod tests {
         for (asked, gtx, other) in [
             ("auto", "safe", "hardware"),
             ("hardware", "safe", "hardware"),
-            ("light", "safe", "light"),
+            ("light", "safe", "hardware"),
             ("safe", "safe", "safe"),
             ("full", "full", "full"),
         ] {

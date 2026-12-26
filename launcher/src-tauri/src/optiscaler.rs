@@ -162,9 +162,9 @@ pub enum Card {
 impl Card {
     pub fn detect() -> Self {
         let hardware = crate::hardware::detect();
-        match (hardware.needs_software_rt(), hardware.is_nvidia()) {
-            (true, _) => Self::Gtx,
-            (_, true) => Self::Rtx,
+        match (hardware.is_nvidia(), hardware.needs_software_rt()) {
+            (true, true) => Self::Gtx,
+            (true, false) => Self::Rtx,
             _ => Self::Other,
         }
     }

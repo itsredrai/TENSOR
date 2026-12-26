@@ -2,60 +2,24 @@ import { Benchmark } from '../benchmark'
 import { Undo2 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { call, type LaunchOptions, type Session, type Values, type VideoMemory } from '../api'
+import { call, type Session, type VideoMemory } from '../api'
+import { useProfile } from '../given'
 import { tr } from '../i18n'
-import { cardProfiles, consoleProfile, defaultProfile, goodProfile, gtxProfiles, gtxRays, shownRays, validValues, type Profile } from '../profiles'
+import { cardProfiles, cardRays, consoleProfile, defaultProfile, goodProfile, gtxProfiles, gtxRays, shownRays } from '../profiles'
 import { fail, useApp } from '../store'
 import { Button, Page, Progress, Row, Section, Segmented, Switch, Tag } from '../ui'
 import { choiceLabel } from './graphics'
 import { megabytes, when } from './home'
 
-const BEFORE = 'tensor-before-profile'
-interface Before {
-  values: Values
-  launch: Partial<LaunchOptions>
-}
-
 function Profiles() {
-  const { boot, config, values, setValues, setLaunch, playing, hardware, nvidia, softwareRt } = useApp()
-  const [before, setBefore] = useState<Before | null>(() => JSON.parse(localStorage.getItem(BEFORE) ?? 'null'))
+  const { boot, playing, hardware, nvidia, softwareRt } = useApp()
+  const { before, active, apply, undo } = useProfile()
   const gb = (hardware?.vramBytes ?? 0) / 1073741824
-  const upscaler = nvidia ? 'dlss' : 'fsr'
   const profiles = [
-    defaultProfile(boot.definitions, gb, softwareRt, nvidia && !softwareRt),
-    goodProfile(gb, !softwareRt),
+    ...(hardware ? [defaultProfile(boot.definitions, hardware), goodProfile(hardware)] : []),
     consoleProfile(boot.definitions, !softwareRt),
-    ...(softwareRt ? gtxProfiles(gb) : cardProfiles(upscaler)),
+    ...(nvidia && softwareRt ? gtxProfiles(gb) : cardProfiles(nvidia ? 'dlss' : 'fsr')),
   ]
-  /** The ray mode the game runs with (`ray_mode` in src-tauri/src/process.rs). */
-  const rays = (mode: unknown) => (softwareRt && mode !== 'full' ? 'safe' : mode)
-
-  const active = (profile: Profile) =>
-    Object.entries(validValues(profile, boot.definitions)).every(([key, value]) => (values[key] ?? 'default') === value) &&
-    Object.entries(profile.launch).every(([key, value]) =>
-      key === 'rayTracing' ? rays(config.launch.rayTracing) === rays(value) : config.launch[key as keyof LaunchOptions] === value)
-
-  const on = (profile: Profile) => tr(`${profile.name} is on`, `Включено: ${profile.name}`)
-  const apply = async (profile: Profile) => {
-    const next = validValues(profile, boot.definitions)
-    // Going from one profile to another keeps the way back to the player's own settings.
-    const saved: Before = {
-      values: { ...Object.fromEntries(Object.keys(next).map(key => [key, values[key] ?? 'default'])), ...(before?.values ?? {}) },
-      launch: { ...Object.fromEntries(Object.keys(profile.launch).map(key => [key, config.launch[key as keyof LaunchOptions]])), ...(before?.launch ?? {}) },
-    }
-    if (!(await setValues(next))) return
-    setLaunch(profile.launch)
-    localStorage.setItem(BEFORE, JSON.stringify(saved))
-    setBefore(saved)
-    toast(on(profile))
-  }
-  const undo = async () => {
-    if (!before || !(await setValues(before.values))) return
-    setLaunch(before.launch)
-    localStorage.removeItem(BEFORE)
-    setBefore(null)
-    toast(tr('Your settings are back', 'Ваши настройки возвращены'))
-  }
 
   return (
     <Section
@@ -70,12 +34,6 @@ function Profiles() {
         )
       }
     >
-      <Row title={tr('Auto tune', 'Автоподбор')} hint={hardware?.gpu ?? 'GPU'}>
-        <Button disabled={playing || !hardware?.gpu} onClick={() => {
-          if (!active(profiles[0])) void apply(profiles[0])
-          else toast(on(profiles[0]))
-        }}>{tr('Apply for my GPU', 'Подобрать для моей карты')}</Button>
-      </Row>
       {profiles.map(profile => (
         <Row key={profile.id} title={profile.name} hint={profile.hint} tag={active(profile) && <Tag solid>{tr('on', 'включён')}</Tag>}>
           <Button variant={active(profile) ? 'ghost' : 'outline'} size="sm" disabled={playing || active(profile)} onClick={() => void apply(profile)}>
@@ -174,17 +132,16 @@ function Tuning() {
       </Row>
       <Row
         title={light}
-        hint={tr(
-          'Auto uses the RT cores, on a GTX it is RT Off. Full costs a GTX the most: the engine’s authors measured 17 FPS on a GTX 1660.',
-          'Авто берёт RT-ядра, на GTX это RT Off. Полная для GTX самая тяжёлая: авторы движка намерили на GTX 1660 17 FPS.',
-        )}
+        hint={softwareRt
+          ? tr('On a GTX Auto is RT Off. Full costs the most: the engine’s authors measured 17 FPS on a GTX 1660.', 'На GTX «Авто» значит RT Off. «Полная» самая тяжёлая: авторы движка намерили на GTX 1660 17 FPS.')
+          : tr('Auto uses the RT cores. Without rays the light in rooms is simpler. Software does without the cores and is slower.', '«Авто» берёт RT-ядра. С выключенными лучами свет в помещениях проще. «Программная» считает лучи без RT-ядер, это медленнее.')}
       >
         <Segmented
           label={light}
           disabled={playing}
           value={shownRays(launch.rayTracing, softwareRt)}
           onChange={rayTracing => setLaunch({ rayTracing })}
-          options={softwareRt ? gtxRays() : [['auto', tr('Auto', 'Авто')], ['safe', 'GTX · RT Off'], ['light', tr('Light', 'Лёгкая')], ['full', tr('Full', 'Полная')], ['hardware', tr('RT cores', 'RT-ядра')]]}
+          options={softwareRt ? gtxRays() : cardRays()}
         />
       </Row>
       {toggle('vramGuard', tr('Save video memory', 'Беречь видеопамять'), tr('Near textures get simpler too when the card is full. Softer picture, fewer long stutters.', 'Когда память кончается, упрощаются и ближние текстуры. Картинка мягче, долгих рывков меньше.'))}

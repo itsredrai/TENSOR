@@ -1,6 +1,4 @@
-import preset from '../src-tauri/src/preset.ini?raw'
-import presetRtx from '../src-tauri/src/preset-rtx.ini?raw'
-import type { Definition, LaunchOptions, Values } from './api'
+import type { Definition, Hardware, LaunchOptions, Values } from './api'
 import { tr } from './i18n'
 import type { Option } from './ui'
 
@@ -41,8 +39,13 @@ const NICER: Values = { ...LIGHT, texture_quality: 'medium', directional_shadow_
 /** The ray modes to choose from on a GTX. */
 export const gtxRays = (): Option[] => [['auto', tr('Auto', 'Авто')], ['safe', 'GTX · RT Off'], ['full', tr('Full', 'Полная')]]
 
-/** The ray mode a page shows: a GTX runs the saved "light" and "hardware" as "safe" (`ray_mode` in src-tauri/src/process.rs). */
-export const shownRays = (saved: string, gtx: boolean) => (gtx && (saved === 'light' || saved === 'hardware') ? 'safe' : saved)
+/** The same on a card with cores for rays. "Full" has every ray go through blocks in the card's programs, which is there for
+    cards without those cores: here it is both slower and coarser. */
+export const cardRays = (): Option[] => [['auto', tr('Auto', 'Авто')], ['hardware', tr('RT cores', 'RT-ядра')], ['safe', tr('Rays off', 'Лучи выключены')], ['full', tr('Software', 'Программная')]]
+
+/** The ray mode a page shows (`ray_mode` in src-tauri/src/process.rs): a GTX runs the saved "light" and "hardware" as "safe",
+    a card with cores for rays runs "light" as "hardware". */
+export const shownRays = (saved: string, gtx: boolean) => (gtx ? (saved === 'light' || saved === 'hardware' ? 'safe' : saved) : saved === 'light' ? 'hardware' : saved)
 
 /** For GeForce cards without RT cores: GTX 16 and 10. `gb` is the card's memory. All with the rays off ("safe"): a GTX
     refuses the programs of "light", and "full" takes a third of its frames. */
@@ -173,36 +176,19 @@ const PRO: Values = {
   map_msaa: 'on', vrs_enabled: 'on', timecycle_quality: 'medium',
 }
 
-const lines = (ini: string): Values =>
-  Object.fromEntries(ini.split(/\r?\n/).filter(line => /^[a-z]/.test(line)).map(line => line.split('=').map(part => part.trim()) as [string, string]))
-
-/** The settings a new installation starts with (`start_with_preset` in src-tauri/src/settings.rs has the same files). */
-const given = (rtx: boolean): Values => ({ ...lines(preset), ...(rtx ? lines(presetRtx) : {}) })
-
 /** What "Reset" goes back to. */
-export function startingValues(definitions: Definition[], rtx: boolean): Values {
-  const values = given(rtx)
-  return Object.fromEntries(definitions.map(def => [def.key, values[def.key] ?? 'default']))
-}
+export const startingValues = (definitions: Definition[], { start }: Hardware): Values =>
+  Object.fromEntries(definitions.map(def => [def.key, start.values[def.key] ?? 'default']))
 
-/** All that a new installation has on a card of `gb` GB (0: not known): `start_by_card` in src-tauri/src/config.rs.
-    `gtx`: a GeForce without cores for rays, `rtx`: one with them. */
-export function defaultProfile(definitions: Definition[], gb: number, gtx: boolean, rtx: boolean): Profile {
-  const under = (most: number) => gb > 0 && gb < most
+/** All that a new installation has on this PC. */
+export function defaultProfile(definitions: Definition[], hardware: Hardware): Profile {
   const others = definitions.filter(d => !PERSONAL.includes(d.key)).map(d => [d.key, 'default'])
   return {
     id: 'default',
     name: tr('Default', 'По умолчанию'),
-    hint: rtx
-      ? tr('1080p, Balanced, frame generator 6x and full ray tracing.', '1080p, баланс, генератор 6x и полная трассировка лучей.')
-      : tr('1080p, Balanced, frame generator 6x. TENSOR is tested with these on a GTX 1650.', '1080p, баланс, генератор 6x. С ними TENSOR проверен на GTX 1650.'),
-    values: { ...Object.fromEntries(others), ...given(rtx) },
-    launch: {
-      console: 'series-s', asyncCompute: true, lazyPipelines: false, submitAhead: false,
-      rayTracing: 'auto', interiorLight: true, autoDetail: true, detailTarget: 30, keepSmall: true, highPower: true,
-      useMfgUnlocker: false, smoothGtx: gtx,
-      streamBudget: under(5) ? 1024 : under(7) ? 1700 : null, keptMipsMb: under(7) ? 64 : null, vramGuard: under(7),
-    },
+    hint: tr('What TENSOR starts with on this PC. The same as Balanced on the page “For my PC”.', 'С этим TENSOR начинает на вашем ПК. То же, что «Баланс» на странице «Под мой ПК».'),
+    values: { ...Object.fromEntries(others), ...hardware.start.values },
+    launch: hardware.start.launch,
   }
 }
 
@@ -226,8 +212,13 @@ const GOOD: Values = {
   water_reflection_res_x: 'default', water_reflection_res_y: 'default', water_reflection_ssr: 'default',
 }
 
-/** Good shadows, light and water at 1080p. `traces`: the card has cores for rays. */
-export function goodProfile(gb: number, traces: boolean): Profile {
+/** The options that say how exact the rays are. */
+const RAYS = ['rt_directional_shadows', 'rt_local_shadows', 'bvh_quality', 'rt_lod_light_shadows', 'rt_dynamic_shadows', 'global_illumination_quality', 'reflection_quality']
+
+/** Good shadows, light and water at 1080p, on a card with cores for rays with the rays it starts with. */
+export function goodProfile({ vramBytes, rays, start }: Hardware): Profile {
+  const gb = (vramBytes ?? 0) / 1073741824
+  const traces = rays !== 'none'
   const small = gb < 5
   return {
     id: 'good',
@@ -235,7 +226,11 @@ export function goodProfile(gb: number, traces: boolean): Profile {
     hint: small && !traces
       ? tr('1080p, good shadows, light and water. Too much for 4 GB in the long run: after some minutes the card\'s memory is full.', '1080p, хорошие тени, свет и вода. Для 4 ГБ надолго не хватает: через несколько минут память карты заполняется.')
       : tr('1080p, good shadows, light and water.', '1080p, хорошие тени, свет и вода.'),
-    values: { ...GOOD, ...(gb < 7 ? {} : { texture_detail: 'full', ...(traces ? {} : { texture_quality: 'high' }) }) },
+    values: {
+      ...GOOD,
+      ...(traces ? Object.fromEntries(RAYS.filter(key => start.values[key]).map(key => [key, start.values[key]])) : {}),
+      ...(gb < 7 ? {} : { texture_detail: 'full', texture_quality: 'high', ...(traces ? { draw_scale: 'default' } : {}) }),
+    },
     launch: traces ? {} : {
       console: 'series-s', rayTracing: 'safe', interiorLight: true, autoDetail: true, detailTarget: 30, keepSmall: true,
       streamBudget: small ? 1024 : gb < 7 ? 1700 : null, keptMipsMb: gb < 7 ? 64 : null, vramGuard: gb < 7, smoothGtx: true,
@@ -244,7 +239,7 @@ export function goodProfile(gb: number, traces: boolean): Profile {
 }
 
 /** Not the picture: the player's own, whatever console the game is to look like. */
-const PERSONAL = ['resolution', 'display_mode', 'hdr', 'gamma', 'first_person', 'reflex', 'frame_warp', 'sync_interval', 'scaling_mode']
+export const PERSONAL = ['resolution', 'display_mode', 'hdr', 'gamma', 'first_person', 'reflex', 'frame_warp', 'sync_interval', 'scaling_mode']
 
 /** The console's: every option of the picture as the game itself sets it for a big console, 30 frames, nothing of ours over it. */
 export function consoleProfile(definitions: Definition[], traces: boolean): Profile {
@@ -256,7 +251,11 @@ export function consoleProfile(definitions: Definition[], traces: boolean): Prof
       'The game\'s own console settings: full effects, 30 FPS, no upscaler of ours and no generated frames. Needs a strong card; a weak one will be very slow.',
       'Родные консольные настройки игры: полные эффекты, 30 FPS, без нашего апскейлера и генерации кадров. Нужна мощная карта, на слабой будет очень медленно.',
     ) + (traces ? '' : ' ' + tr('Rays are off on this card, so the light is simpler than on the console.', 'Лучи на этой карте выключены, поэтому свет проще, чем на консоли.')),
-    values: { ...Object.fromEntries(own), frame_rate: '30', frame_generation: 'off', upscaler: 'off', texture_detail: 'full' },
+    values: {
+      ...Object.fromEntries(own), frame_rate: '30', frame_generation: 'off', upscaler: 'off', texture_detail: 'full',
+      // (With the rays off every one of them misses: shadows left to them would be gone, not simpler.)
+      ...(traces ? {} : { rt_directional_shadows: 'low', rt_local_shadows: 'low', bvh_quality: 'low', rt_lod_light_shadows: 'off', rt_dynamic_shadows: 'off' }),
+    },
     launch: { console: 'series-x', autoDetail: false, ...(traces ? { rayTracing: 'auto' } : { rayTracing: 'safe', interiorLight: true }) },
   }
 }

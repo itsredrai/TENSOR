@@ -511,7 +511,7 @@ const ru: Record<string, string> = {
   "See-through shadow quality": "Качество полупрозрачных теней",
   "Select a shader replacement folder": "Выберите папку замен шейдеров",
   "Select an existing .{0} file": "Выберите существующий файл .{0}",
-  "Select the AURA executable (aura.exe)": "Выберите исполняемый файл AURA (aura.exe)",
+  "Select the engine: tensor.exe or aura.exe": "Выберите движок: tensor.exe или aura.exe",
   "Series S and Texture Detail −1 or −2 levels (fixes textures staying black or blurry on 6 GB cards)": "Профиль Series S и снижение детализации текстур на 1–2 уровня. Устраняет чёрные или размытые текстуры на картах с 6 ГБ",
   "Series S uses less video memory. Series X shows more detail.": "Series S требует меньше видеопамяти. Series X показывает больше деталей.",
   "Session": "Сеанс",

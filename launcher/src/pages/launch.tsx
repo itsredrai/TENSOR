@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { call, pickFile, type LaunchOptions } from '../api'
 import { t, tr } from '../i18n'
 import { launchFields, type LaunchFieldMeta } from '../meta'
-import { gtxRays, shownRays } from '../profiles'
+import { cardRays, gtxRays, shownRays } from '../profiles'
 import { fail, useApp } from '../store'
 import { Button, NumberInput, Page, Row, Section, Segmented, Select, Switch, type Option } from '../ui'
 import { useFolder } from './tools'
@@ -36,13 +36,7 @@ const sections: [en: string, russian: string, keys: (keyof LaunchOptions)[]][] =
   ['Launcher', 'Лаунчер', ['backupSaves', 'autoMinimize']],
 ]
 
-const rayTracing = (gtx: boolean): Option[] => gtx ? gtxRays() : [
-  ['auto', tr('Auto', 'Авто')],
-  ['safe', tr('GTX · no hardware RT', 'GTX · без аппаратного RT')],
-  ['hardware', tr('Hardware', 'Аппаратная')],
-  ['full', tr('Software, full', 'Программная, полная')],
-  ['light', tr('Software, light', 'Программная, лёгкая')],
-]
+const rayTracing = (gtx: boolean): Option[] => gtx ? gtxRays() : cardRays()
 
 function Control({ field, label }: { field: Field; label: string }) {
   const { config, setLaunch, playing, softwareRt } = useApp()

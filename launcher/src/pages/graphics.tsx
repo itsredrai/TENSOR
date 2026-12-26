@@ -51,7 +51,7 @@ const LABELS: Record<string, [string, string]> = {
 export const choiceLabel = (text: string) => {
   const known = LABELS[text]
   if (known) return tr(...known)
-  return /^\d+x\d+$/.test(text) ? text.replace('x', ' × ') : /^[234]x$/.test(text) ? text.replace('x', '×') : text
+  return /^\d+x\d+$/.test(text) ? text.replace('x', ' × ') : /^[2-6]x$/.test(text) ? text.replace('x', '×') : text
 }
 
 /** The label of an F10 option and its choices, the game's own value first. */
@@ -73,8 +73,8 @@ export function Setting({ def }: { def: Definition }) {
     const size = renderDimensions(config.launch.console, values.resolution ?? 'default', value, values.upscaler ?? 'default', nvidia)
     if (size) hint += ' ' + tr(`Renders at ${size}.`, `Рендер в ${size}.`)
   }
-  if (def.key === 'frame_generation' && softwareRt && values.frame_generator === 'tensor') {
-    hint = tr('TENSOR draws one (2x) to five (6x) pictures between the real ones. A 60 Hz screen shows 60 a second: at 20 real FPS that is 3x, more only takes speed. The controls answer as before or a little later. Turn any other frame generation off.', 'TENSOR дорисовывает от одного (2x) до пяти (6x) кадров между настоящими. Экран на 60 Гц покажет 60 в секунду: при 20 своих FPS это 3x, больше только отнимет скорость. Управление отвечает как раньше или чуть позже. Другую генерацию кадров, если она есть, выключите.')
+  if (def.key === 'frame_generation' && values.frame_generator === 'tensor') {
+    hint = tr('TENSOR draws one (2x) to five (6x) pictures between the real ones. A 60 Hz screen needs no more than 3x. With VSync on, never more than your screen shows. The controls answer as before or a little later. Turn any other frame generation off.', 'TENSOR дорисовывает от одного (2x) до пяти (6x) кадров между настоящими. Экрану на 60 Гц хватает 3x. С VSync не больше, чем покажет ваш монитор. Управление отвечает как раньше или чуть позже. Другую генерацию кадров, если она есть, выключите.')
   } else if (def.key === 'frame_generation' && softwareRt) {
     hint = tr('It takes video memory too. Measured on a GTX 1650 with 4 GB: the game runs slower with it than without. For weak cards pick TENSOR as the frame generator.', 'Тоже занимает видеопамять. Замер на GTX 1650 с 4 ГБ: с ней игра идёт медленнее, чем без неё. Для слабых карт есть TENSOR в «Чем дорисовывать».')
   }
@@ -103,7 +103,7 @@ const NAMES: Record<Tab, [string, string]> = {
 }
 
 function Graphics({ tab }: { tab: Tab }) {
-  const { boot, values, setValues, playing, nvidia, softwareRt } = useApp()
+  const { boot, values, setValues, playing, hardware } = useApp()
   const [query, setQuery] = useState('')
   const [onlyChanged, setOnlyChanged] = useState(false)
   const [resetting, setResetting] = useState(false)
@@ -136,7 +136,7 @@ function Graphics({ tab }: { tab: Tab }) {
             <Search className="absolute top-2.5 left-3 size-4 text-faint" />
             <Input className="w-40 pl-9" placeholder={tr('Search', 'Поиск')} aria-label={tr('Search settings', 'Поиск по настройкам')} value={query} onChange={e => setQuery(e.target.value)} />
           </label>
-        <Button variant="outline" disabled={playing} onClick={() => setResetting(true)}>
+        <Button variant="outline" disabled={playing || !hardware} onClick={() => setResetting(true)}>
           {tr('Reset', 'Сбросить')}
         </Button>
         </>
@@ -171,9 +171,9 @@ function Graphics({ tab }: { tab: Tab }) {
         open={resetting}
         onClose={() => setResetting(false)}
         title={tr('Reset graphics?', 'Сбросить графику?')}
-        hint={tr('Back to the settings TENSOR starts with: 1080p, our upscaler (Balanced) and our frame generator (6x). What you set yourself is lost.', 'Вернутся настройки, с которых TENSOR начинает: 1080p, наш апскейлер («Баланс») и наш генератор кадров (6x). Свои настройки пропадут.')}
+        hint={tr('Back to the settings TENSOR starts with on this PC, with our upscaler (Balanced) and our frame generator (6x). What you set yourself is lost.', 'Вернутся настройки, с которых TENSOR начинает на этом ПК: наш апскейлер («Баланс») и наш генератор кадров (6x). Свои настройки пропадут.')}
         action={tr('Reset', 'Сбросить')}
-        onConfirm={() => void setValues(startingValues(boot.definitions, nvidia && !softwareRt))}
+        onConfirm={() => hardware && void setValues(startingValues(boot.definitions, hardware))}
       />
     </Page>
   )

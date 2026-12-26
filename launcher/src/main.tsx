@@ -15,6 +15,7 @@ import { General } from './pages/general'
 import { Advanced, Effects, Picture, Upscaling, World } from './pages/graphics'
 import { Home, useTensor } from './pages/home'
 import { Launch } from './pages/launch'
+import { MyPc } from './pages/mypc'
 import { OptiScaler } from './pages/optiscaler'
 import { Console, Diagnostics, Mods, Saves } from './pages/tools'
 import { announce, Trophies } from './pages/trophies'
@@ -33,6 +34,7 @@ const DOCK: [icon: LucideIcon, en: string, russian: string, pages: Entry[]][] = 
     'Graphics',
     'Графика',
     [
+      ['mypc', Cpu, MyPc, 'For my PC', 'Под мой ПК'],
       ['graphics', Image, Picture, 'Image', 'Изображение'],
       ['upscaling', ScanLine, Upscaling, 'Upscaling', 'Апскейл'],
       ['effects', Sparkles, Effects, 'Effects', 'Эффекты'],

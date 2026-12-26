@@ -20,8 +20,8 @@ const extra: Record<string, string> = {
   'The AURA engine is no longer where it was. Select aura.exe again.': 'Движка AURA нет на прежнем месте. Выберите aura.exe заново.',
   'The TENSOR engine is missing. Put its folder "TENSOR Engine" beside the launcher.': 'Движок TENSOR не найден. Положите папку «TENSOR Engine» рядом с лаунчером.',
   'Select the AURA engine first: TENSOR takes its libraries from there': 'Сначала подключите движок AURA: TENSOR берёт из него библиотеки',
-  'Select the AURA executable (aura.exe)': 'Выберите aura.exe',
-  'That is a launcher, not the engine. Select aura.exe instead.': 'Это лаунчер, а не движок. Выберите aura.exe.',
+  'Select the engine: tensor.exe or aura.exe': 'Выберите движок: tensor.exe или aura.exe',
+  'That is a launcher, not the engine. Select tensor.exe instead.': 'Это лаунчер, а не движок. Выберите tensor.exe.',
   'OptiScaler is not installed': 'OptiScaler не установлен',
   'Downloading OptiScaler': 'Не удалось скачать OptiScaler',
   'This is not the expected OptiScaler archive (SHA-256 mismatch)':

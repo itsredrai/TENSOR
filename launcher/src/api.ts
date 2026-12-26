@@ -95,8 +95,29 @@ export interface Bootstrap {
 export interface Hardware {
   gpu: string | null
   vramBytes: number | null
+  /** How fast the card draws, a GTX 1650 being 100. */
+  power: number | null
+  /** How exact its rays can be; none without cores for them. */
+  rays: 'none' | 'console' | 'full'
+  /** The processor by the name it gives itself. */
+  cpu: string | null
   logicalCores: number
+  /** The processor in threads of a Core i5-10400F, which has 12. */
+  cpuPower: number
+  ramBytes: number | null
+  /** The main screen, as Windows runs it. */
+  screen: Screen | null
   os: string
+  /** What a new installation has on this PC. Settings not named are the game's own. */
+  start: { values: Values; launch: Partial<LaunchOptions> }
+}
+
+export interface Screen {
+  width: number
+  height: number
+  hz: number
+  /** The most it does at this size. */
+  mostHz: number
 }
 
 export interface Bindings {

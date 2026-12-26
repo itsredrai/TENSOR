@@ -7,12 +7,21 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
+use crate::hardware::{Hardware, Rays};
+
 /// The table of the TENSOR engine, which has all that AURA has.
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
 /// What TENSOR added to it: AURA passes these over.
-const ADDED: &[(&str, &str)] = &[("frame_rate", "90"), ("frame_rate", "120"), ("upscaler", "tensor")];
+const ADDED: &[(&str, &str)] = &[
+    ("frame_rate", "90"),
+    ("frame_rate", "120"),
+    ("frame_rate", "144"),
+    ("frame_rate", "165"),
+    ("frame_rate", "240"),
+    ("upscaler", "tensor"),
+];
 pub use title::{Page, SETTINGS};
 
 pub type Values = BTreeMap<String, String>;
@@ -133,17 +142,67 @@ pub fn path(data_dir: &Path) -> std::path::PathBuf {
 
 /// The settings a new installation starts with, from a GTX 1650 that is played with them.
 const PRESET: &str = include_str!("preset.ini");
-/// What a GeForce RTX has instead of some of them.
-const PRESET_RTX: &str = include_str!("preset-rtx.ini");
+/// What a card with cores for rays has instead of some of them, by [`Rays`].
+const RAYS: &str = include_str!("preset-rays.ini");
+const RAYS_FULL: &str = include_str!("preset-rays-full.ini");
+/// What a card with 10 GB and more has.
+const LARGE: &str = include_str!("preset-large.ini");
+
+/// What this PC has instead of some lines of [`PRESET`]: rays and textures by its card, the size of the picture by its
+/// screen, people and cars by its processor.
+fn instead(pc: &Hardware) -> Values {
+    let lines = |text: &str| -> Vec<(String, String)> {
+        text.lines().filter_map(entry).map(|(key, value)| (key.to_owned(), value.to_owned())).collect()
+    };
+    let mut values = Values::from_iter(match pc.rays {
+        Rays::None => Vec::new(),
+        Rays::Console => lines(RAYS),
+        Rays::Full => lines(RAYS_FULL),
+    });
+    if pc.vram_gb().is_some_and(|gb| gb >= 9.5) {
+        values.extend(lines(LARGE));
+    }
+    if let Some(size) = size(pc) {
+        values.insert("resolution".into(), size.into());
+    }
+    let crowd = match pc.cpu_power {
+        ..8 => Some("65%"),
+        20.. => Some("100%"),
+        _ => None,
+    };
+    for key in ["crowd_density", "traffic_density"] {
+        values.extend(crowd.map(|share| (key.to_owned(), share.to_owned())));
+    }
+    values
+}
+
+/// The size of the picture on this PC, where its screen is known.
+fn size(pc: &Hardware) -> Option<&'static str> {
+    let def = SETTINGS.iter().find(|def| def.key == "resolution")?;
+    pc.size(def.choices.iter().map(|choice| choice.text))
+}
+
+/// The settings a new installation has on this PC.
+pub fn start(pc: &Hardware) -> Values {
+    let mut values = parse(PRESET);
+    for (key, value) in instead(pc) {
+        if value == DEFAULT {
+            values.remove(&key);
+        } else {
+            values.insert(key, value);
+        }
+    }
+    values
+}
 
 /// Puts the launcher's own settings in place. What was there before stays beside them.
-pub fn start_with_preset(data_dir: &Path, rtx: bool) -> Result<()> {
+pub fn start_with_preset(data_dir: &Path, pc: &Hardware) -> Result<()> {
     let path = path(data_dir);
     let before = read_optional(&path)?;
     if !before.trim().is_empty() {
         atomic_write(&path.with_file_name("settings.before-preset.ini"), before.as_bytes())?;
     }
-    let preset = if rtx { rewrite(PRESET, &parse(PRESET_RTX))? } else { PRESET.to_owned() };
+    let preset = rewrite(PRESET, &instead(pc))?;
     atomic_write(&path, preset.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes())
 }
 
@@ -317,14 +376,18 @@ mod tests {
     fn every_line_of_the_preset_is_a_setting_and_the_old_file_is_kept() {
         let lines: Vec<_> = PRESET.lines().filter_map(entry).collect();
         assert!(lines.len() > 50);
-        let rtx: Vec<_> = PRESET_RTX.lines().filter_map(entry).collect();
-        for (key, value) in lines.iter().chain(&rtx) {
+        let instead: Vec<_> = [RAYS, RAYS_FULL, LARGE].into_iter().flat_map(str::lines).filter_map(entry).collect();
+        for (key, value) in lines.iter().chain(&instead) {
             let def = SETTINGS.iter().find(|def| def.key == *key).unwrap_or_else(|| panic!("{key}"));
             assert!(!def.at_launch() && parse_value(def, value).is_some(), "{key} = {value}");
         }
+        // Each of them stands for a line of the preset, with another value.
+        for (key, value) in &instead {
+            assert_ne!(lines.iter().find(|(name, _)| name == key).unwrap_or_else(|| panic!("{key}")).1, *value, "{key}");
+        }
         let dir = tempfile::tempdir().unwrap();
         atomic_write(&path(dir.path()), b"frame_rate = 30\r\n").unwrap();
-        start_with_preset(dir.path(), false).unwrap();
+        start_with_preset(dir.path(), &Hardware::with_card("NVIDIA GeForce GTX 1650", 4)).unwrap();
         assert_eq!(load(dir.path()).unwrap(), parse(PRESET));
         assert_eq!(load(dir.path()).unwrap()["frame_rate"], "120");
         let kept = path(dir.path()).with_file_name("settings.before-preset.ini");
@@ -332,13 +395,22 @@ mod tests {
         // What the player changes afterwards is what is shown.
         save(dir.path(), &Values::from([("crowd_density".into(), "100%".into())])).unwrap();
         assert_eq!(load(dir.path()).unwrap()["crowd_density"], "100%");
-        // An RTX has other values for some lines, and nothing else.
-        start_with_preset(dir.path(), true).unwrap();
-        let mut expected = parse(PRESET);
-        for (key, value) in &rtx {
-            assert_ne!(expected.insert(key.to_string(), value.to_string()).unwrap(), *value, "{key}");
+        // Another PC has other values for some lines, and the page is told the same as is written.
+        let small = Hardware::with_card("NVIDIA GeForce RTX 2060", 6).with_processor("Intel(R) Core(TM) i5-9400F CPU @ 2.90GHz", 6);
+        let large = Hardware::with_card("NVIDIA GeForce RTX 4070", 12)
+            .with_processor("AMD Ryzen 7 7800X3D 8-Core Processor", 16)
+            .with_screen(2560, 1440, 165);
+        for (pc, values) in [
+            (small, [("rt_dynamic_shadows", Some("on")), ("bvh_quality", Some("low")), ("texture_detail", Some("1 level down")), ("tex_lod_scale_hd", Some("0.5")), ("crowd_density", Some("65%")), ("resolution", Some("1920x1080"))]),
+            (large, [("rt_dynamic_shadows", Some("on")), ("bvh_quality", Some("high")), ("texture_detail", Some("full")), ("tex_lod_scale_hd", None), ("crowd_density", Some("100%")), ("resolution", Some("2560x1440"))]),
+        ] {
+            start_with_preset(dir.path(), &pc).unwrap();
+            let written = load(dir.path()).unwrap();
+            assert_eq!(written, start(&pc));
+            for (key, value) in values {
+                assert_eq!(written.get(key).map(String::as_str), value, "{key}");
+            }
         }
-        assert_eq!(load(dir.path()).unwrap(), expected);
     }
 
     #[test]
