@@ -120,6 +120,16 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
+    // TENSOR: the alias pool lies in a range kept for it, its pages on paper (`paper`).
+    if placeholder
+        && base.is_null()
+        && larp_gpu::regions::is_alias_pool(asked_kind, flags, asked_protect)
+        && let Some(at) = paper::reserve(size, &requirements)
+    {
+        larp_gpu::regions::reserved(at, size, asked_kind, flags, asked_protect, false);
+        larp_gpu::changeline::pool_reserved();
+        return at as *mut c_void;
+    }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
@@ -162,6 +172,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+        if larp_gpu::regions::is_alias_pool(asked_kind, flags, asked_protect) {
+            larp_gpu::changeline::pool_reserved();
+        }
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -415,6 +428,10 @@ pub fn alias_pool_pages(count: usize) {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: queries the process's own address space into `info`.
         let known = unsafe { VirtualQuery(page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+        // TENSOR: a page of the pool that nothing is mapped at (`paper`).
+        if known && info.Type != MEM_MAPPED && paper::holds(page) {
+            return if paper::touched(page) { EXCEPTION_CONTINUE_EXECUTION } else { EXCEPTION_CONTINUE_SEARCH };
+        }
         if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
             return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -445,6 +462,8 @@ pub fn alias_pool_pages(count: usize) {
     });
 }
 
+
+mod paper;
 
 /// Which places of a section (64 KiB each, in order) hold a page, a bit
 /// each, and where the search for a free one starts.
@@ -518,6 +537,8 @@ struct Physical {
     /// The placeholders known to cover exactly a range (`map` needs no
     /// split there).
     placeholders: Placeholders,
+    /// TENSOR: the alias pool whose pages are noted and not mapped.
+    paper: Option<paper::Paper>,
 }
 
 /// Placeholders known to cover exactly `[start, start + len)`, by start:
@@ -740,6 +761,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    // TENSOR: (For the line of a change of the upscaler's mode.)
+    let _timed = larp_gpu::changeline::under_way().then(|| paper::Timed::new(n));
+    // SAFETY: the title passes `n` page numbers, or null.
+    if paper::noted(&mut physical, base, n, (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) })) {
+        return address;
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
@@ -873,6 +900,14 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
         while at < (base + len).min(to) {
             out.push((at, [section, slice.index + (at - base) / PAGE]));
             at += PAGE;
+        }
+    }
+    if let Some(paper) = &physical.paper {
+        let views = out.len();
+        paper.pages(from, to, out);
+        // (In address order; the views and the noted pages never lie at one address.)
+        if views != 0 && out.len() != views {
+            out.sort_unstable_by_key(|(at, _)| *at);
         }
     }
     true

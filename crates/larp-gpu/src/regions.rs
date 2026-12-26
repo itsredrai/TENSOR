@@ -134,6 +134,11 @@ static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// physical pages ever back.
 const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
 
+/// TENSOR: whether a reservation asked for with these is the title's alias pool.
+pub fn is_alias_pool(kind: u32, flags: u64, protect: u32) -> bool {
+    (kind, flags, protect) == POOL
+}
+
 /// Who made a range of [`OWNED`] the GPU's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Owner {
@@ -1217,6 +1222,8 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     let mut changed = false;
     if (kind, flags, protect) == POOL {
         POOL_PLACEMENTS.fetch_add(1, Relaxed);
+        // TENSOR: nothing is left of what programs that run seldom have made.
+        crate::cadence::cut();
         let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
         if !held {
             // One pool at a time: the title releases the whole pool before
