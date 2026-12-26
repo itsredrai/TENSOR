@@ -7,8 +7,9 @@
 //! - how many were made before and how long ago: the same place of the same
 //!   file with the same sizes (a request with its source in the title's memory
 //!   has no such name);
-//! - the workers' time by stage, and asleep for want of requests, in
-//!   milliseconds a second over all of them (four workers have 4000);
+//! - the workers' time by stage, waiting for their turn ([`super::crew`]) and
+//!   asleep for want of requests, in milliseconds a second over all of them
+//!   (sixteen workers have 16000);
 //! - how often the title submits and how often it looks for a finished batch;
 //! - how long a request takes from its submission until its bytes are in place
 //!   (their levels queued for the card), and how many waited so long for a
@@ -25,10 +26,12 @@ use std::time::{Duration, Instant};
 use super::{BCPACK, Request, ZLIB, fingerprint};
 
 /// The stages [`timed`] knows besides `stats::Phase`'s five: the end of a mip
-/// buffer's read (its detiling, its copy queued) and the wait for a request.
+/// buffer's read (its detiling, its copy queued), the wait for a request, and
+/// that for a turn.
 pub(super) const LANDING: usize = 5;
 pub(super) const ASLEEP: usize = 6;
-const STAGES: [&str; 7] = ["read", "inflate", "unpack", "write", "store", "landing", "asleep"];
+pub(super) const TURN: usize = 7;
+const STAGES: [&str; 8] = ["read", "inflate", "unpack", "write", "store", "landing", "asleep", "their turn"];
 
 const KINDS: [&str; 3] = ["plain", "zlib", "BCPack"];
 /// How long ago a request was made before, by upper ends in seconds. Past the
@@ -47,7 +50,7 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_DSTORAGE_COUNT").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Runs `f`, a worker's `stage` (`stats::Phase` or one of the two here); a
+/// Runs `f`, a worker's `stage` (`stats::Phase` or one of the three here); a
 /// stage inside it takes its own time.
 pub(super) fn timed<T>(stage: usize, f: impl FnOnce() -> T) -> T {
     if on() { clocked(stage, f) } else { f() }
@@ -230,7 +233,7 @@ mod tests {
         assert_eq!((count.file_bytes, count.memory), (2000, 1));
 
         // What was made is known over a line, and forgotten in time.
-        let line = count.line(at(30), [0, 3_000_000_000, 0, 0, 0, 0, 0], 60, 3000, [2, 1]);
+        let line = count.line(at(30), [0, 3_000_000_000, 0, 0, 0, 0, 0, 0], 60, 3000, [2, 1]);
         let parts = [
             "last 30.0 s: 0 requests",
             "longer ago or never 2 (0.0 MB)",

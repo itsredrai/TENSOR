@@ -23,7 +23,10 @@
 //! build with `LARP_DSTORAGE_COUNT=1` ([`census`]). The one of the title's
 //! threads that submits them at idle priority is kept from starving
 //! ([`feed`]), and a read that has waited long can be run above normal
-//! priority ([`late`]: off unless asked for).
+//! priority ([`late`]: off unless asked for). There are more workers than
+//! may work at once: the rest wait for the disk ([`crew`]), which is asked
+//! for blocks side by side at once ([`ahead`]). While a scene films the log
+//! tells how the reads keep up with it ([`pace`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -33,16 +36,19 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod ahead;
 mod census;
+mod crew;
 mod feed;
 mod inflate_cache;
 mod late;
+mod pace;
 mod stats;
 mod store;
 
@@ -570,15 +576,17 @@ fn scheduler() -> Option<&'static Scheduler> {
                 },
                 |n| n.clamp(1, 64),
             );
-        let started = (0..workers)
-            .filter(|i| {
+        crew::open(workers, parallelism, ecores >= 4);
+        let asked = std::env::var("LARP_DSTORAGE_READERS").ok().and_then(|n| n.trim().parse().ok());
+        let started = (0..crew::readers(workers, asked))
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(readers = started, workers, "dstorage: readers, and how many of them may work at once");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -610,8 +618,8 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// A worker, the `index`th: runs the next read of the most deserving queue.
+fn work(scheduler: &'static Scheduler, index: usize) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
@@ -625,7 +633,7 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(mut job) = crew::takes(index).then(|| lanes.start()).flatten() else {
             lanes = census::timed(census::ASLEEP, || {
                 scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner())
             });
@@ -637,6 +645,10 @@ fn work(scheduler: &'static Scheduler) {
         // (Until its status entry may be written: the title has nothing of the
         // read before.)
         let raised = late::raise(job.class, job.queued.at.elapsed());
+        let block = crew::Block;
+        let run = job.request.run.take();
+        let shared = run.is_some();
+        ahead::begin(run);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -654,10 +666,16 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
+            if matches!(into, Destination::Buffer(_)) {
+                crew::turn();
+            }
             census::timed(census::LANDING, || larp_gpu::mips::landed(into, result.is_ok()));
         }
+        ahead::begin(None);
+        drop(block);
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         census::finished(&job.request, result.is_ok(), job.queued.at);
+        pace::finished(&job.request, shared, job.queued.at);
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
@@ -757,6 +775,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        crew::waiting(self.waiting());
         Some(Job {
             lane: id,
             class,
@@ -766,6 +785,11 @@ impl Lanes {
             staging,
             queued,
         })
+    }
+
+    /// Reads that no worker has taken, over every queue.
+    fn waiting(&self) -> usize {
+        self.lanes.values().map(|l| l.reads.len()).sum()
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -805,19 +829,31 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Submitted { stamp: Stamp::now(), at: Instant::now() };
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        let mut commands = std::mem::take(&mut lane.unsubmitted);
+        let mut reads: Vec<_> = commands
+            .iter_mut()
+            .map(|c| match c {
+                Command::Read(request, _) => Some(request),
+                Command::Status(_) => None,
+            })
+            .collect();
+        ahead::link(&mut reads);
+        for command in commands {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
-                    status.submitted = now.stamp;
+                    status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        let waiting = self.waiting();
+        crew::waiting(waiting);
+        pace::submitted(waiting);
+        stats::depth(waiting);
     }
 }
 
@@ -859,7 +895,8 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
+            stats::status_written(status.submitted.stamp);
+            pace::batch(status.submitted.at);
         }
     }
 }
@@ -920,6 +957,7 @@ fn close_lane(id: u64) {
             .unwrap_or_else(|e| e.into_inner());
     }
     lanes.lanes.remove(&id);
+    crew::waiting(lanes.waiting());
     scheduler.finished.notify_all();
     drop(lanes);
     drop(dropped_requests);
@@ -971,6 +1009,8 @@ impl Request {
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    /// What it is read together with, if anything ([`ahead`]).
+    run: Option<Arc<ahead::Run>>,
 }
 
 impl QueuedRequest {
@@ -978,7 +1018,7 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self { request, run: None }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1054,7 +1094,7 @@ struct Status {
     array: Array,
     index: u32,
     /// When the title submitted it.
-    submitted: Stamp,
+    submitted: Submitted,
 }
 
 impl Drop for Status {
@@ -1097,7 +1137,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         Command::Status(Status {
             array,
             index,
-            submitted: Stamp::now(),
+            submitted: Submitted { stamp: Stamp::now(), at: Instant::now() },
         }),
     );
 }
@@ -1166,7 +1206,6 @@ fn queue(this: QueueRef, command: Command) {
 
 extern "system" fn submit(this: QueueRef) {
     let _zone = larp_tracy::zone!("dstorage: the title submits");
-    feed::ahead();
     census::submitted();
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
@@ -1177,7 +1216,9 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
+    drop(lanes);
     scheduler.work.notify_all();
+    feed::ahead(pending);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1261,6 +1302,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     if let Some(result) = inflate_cache::serve(request) {
         let data = result?;
+        crew::turn();
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 out[..data.len()].copy_from_slice(&data);
@@ -1275,6 +1317,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let wanted = store::wanted(request, file_id(request));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
+        crew::turn();
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
@@ -1329,9 +1372,11 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 }
 
 /// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
+/// with zlib before BCPack (the console's order) inflated. Once it is read
+/// the worker has its turn ([`crew`]).
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+    crew::turn();
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(request, &source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
@@ -1509,6 +1554,9 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
+    if let Some(bytes) = stats::timed(Phase::Read, || ahead::source(request)) {
+        return Ok(Cow::Owned(bytes));
+    }
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
     Ok(Cow::Owned(bytes))
@@ -1526,6 +1574,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    read_range(request, request.offset, out)
+}
+
+/// Fills `out` from the request's file, from `from` on.
+fn read_range(request: &Request, from: u64, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let owned = entry.reader();
@@ -1535,7 +1588,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match file.seek_read(&mut out[done..], from + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
@@ -1689,6 +1742,85 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    /// TENSOR: not a test but a measurement: `LARP_TEST_REPLAY` names a list of
+    /// zlib streams of the file `LARP_TEST_REPLAY_FILE` (offset, packed and
+    /// unpacked size on a line), and they are read as the title reads, in
+    /// batches of `LARP_TEST_BATCH`, each once the one before it is done. Each
+    /// stream should be there once: the first read of a place is the disk's.
+    #[test]
+    #[ignore = "a measurement on the title's files"]
+    fn replay() {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let list = std::fs::read_to_string(var("LARP_TEST_REPLAY")).expect("the list");
+        let streams: Vec<[u64; 3]> = list
+            .lines()
+            .map(|l| std::array::from_fn(|n| l.split(' ').nth(n).and_then(|s| s.parse().ok()).expect("three numbers")))
+            .collect();
+        let path = var("LARP_TEST_REPLAY_FILE");
+        // Opened past the file cache once, the system lets go of what it has of it.
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        let past = std::os::windows::fs::OpenOptionsExt::custom_flags(
+            std::fs::OpenOptions::new().read(true),
+            FILE_FLAG_NO_BUFFERING,
+        )
+        .open(&path);
+        drop(past.expect("the file"));
+        let batch = var("LARP_TEST_BATCH").parse().unwrap_or(1000);
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let (mut file, mut array, mut queue) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut file), S_OK);
+        assert_eq!(create_status_array(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), &mut array), S_OK);
+        let desc = QueueDesc { source_type: 0, capacity: 4159, priority: 2, name: std::ptr::null(), unknown: 1 };
+        assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut queue), S_OK);
+        let most = streams.chunks(batch).map(|c| c.iter().map(|s| s[2].next_multiple_of(4096)).sum::<u64>()).max();
+        let mut arena = vec![1u8; most.unwrap_or(0) as usize];
+        let (mut sum, mut took, mut bytes) = (0u32, Vec::new(), [0u64; 2]);
+        for chunk in streams.chunks(batch).filter(|c| c.len() == batch) {
+            let start = Instant::now();
+            let mut at = 0;
+            for &[offset, packed, unpacked] in chunk {
+                let request = Request {
+                    options: ZLIB,
+                    destination: arena[at..].as_mut_ptr().cast(),
+                    _page_offset: 0,
+                    destination_size: unpacked as u32,
+                    source: file,
+                    offset,
+                    source_size: packed as u32,
+                    intermediate_size: 0,
+                    tag: 0,
+                    name: std::ptr::null(),
+                };
+                enqueue_request(queue.cast(), &request);
+                at += unpacked.next_multiple_of(4096) as usize;
+                bytes = [bytes[0] + packed, bytes[1] + unpacked];
+            }
+            enqueue_status(queue.cast(), array.cast(), 0);
+            submit(queue.cast());
+            while !is_complete(array.cast(), 0) {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+            took.push(start.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(status_result(array.cast(), 0), S_OK);
+            sum ^= zlib_rs::crc32::crc32(sum, &arena[..at]);
+        }
+        let all: f64 = took.iter().sum();
+        let mut order = took.clone();
+        order.sort_by(f64::total_cmp);
+        println!(
+            "{} batches of {batch}: {:.0} ms in the middle, {:.0} to {:.0}; {:.0} reads a second, {:.0} MB of the file a second, {:.0} MB unpacked; sum {sum:08x}",
+            took.len(),
+            order[order.len() / 2],
+            order[0],
+            order[order.len() - 1],
+            (took.len() * batch) as f64 / all * 1e3,
+            bytes[0] as f64 / all / 1e3,
+            bytes[1] as f64 / all / 1e3,
+        );
+        println!("{}", pace::line(std::time::Duration::from_secs_f64(all / 1e3)));
+        close(queue.cast());
     }
 
     fn test_lanes(staging: u64) -> Lanes {
