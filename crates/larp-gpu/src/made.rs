@@ -15,10 +15,15 @@
 use std::collections::HashMap;
 use std::panic::Location;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 type Site = (&'static str, &'static Location<'static>);
 
 static MADE: Mutex<Option<HashMap<Site, (u64, u64)>>> = Mutex::new(None);
+
+/// TENSOR: the presents so far, and how many each site made since which of them.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static LATELY: Mutex<Option<HashMap<Site, (u64, u64)>>> = Mutex::new(None);
 
 /// One host object of kind `what`, `bytes` long, was made for the caller of
 /// the function this is called in (which is `#[track_caller]`).
@@ -29,6 +34,33 @@ pub(crate) fn at(what: &'static str, bytes: u64) {
     let entry = made.get_or_insert_with(HashMap::new).entry(site).or_default();
     entry.0 += 1;
     entry.1 += bytes;
+    drop(made);
+    note(&mut LATELY.lock().unwrap_or_else(|e| e.into_inner()), site, PRESENTS.load(Relaxed));
+}
+
+fn note(lately: &mut Option<HashMap<Site, (u64, u64)>>, site: Site, frame: u64) {
+    let entry = lately.get_or_insert_with(HashMap::new).entry(site).or_default();
+    *entry = (frame, if entry.0 == frame { entry.1 + 1 } else { 1 });
+}
+
+/// TENSOR: a frame was presented: its number, for [`most`].
+pub(crate) fn presented() -> u64 {
+    PRESENTS.fetch_add(1, Relaxed)
+}
+
+/// TENSOR: what was made most in the frame of that number, where, and how many: for the line of a long frame.
+pub(crate) fn most(frame: u64) -> String {
+    most_of(LATELY.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), frame)
+}
+
+fn most_of(lately: Option<&HashMap<Site, (u64, u64)>>, frame: u64) -> String {
+    let sites = lately.into_iter().flatten().filter(|(_, n)| n.0 == frame);
+    sites.max_by_key(|(_, n)| n.1).map_or_else(String::new, |((what, at), (_, n))| format!("{n} {what} at {}", short(at)))
+}
+
+fn short(l: &Location) -> String {
+    let file = l.file().rsplit(['/', '\\']).next().unwrap_or("?").to_owned();
+    format!("{file}:{}", l.line())
 }
 
 /// Says what was made since the last line, per frame, most made first.
@@ -38,10 +70,6 @@ pub(crate) fn log(frames: f64) {
     sites.sort_by_key(|&(_, (n, _))| std::cmp::Reverse(n));
     let all: u64 = sites.iter().map(|s| s.1.0).sum();
     let bytes: u64 = sites.iter().map(|s| s.1.1).sum();
-    let short = |l: &Location| {
-        let file = l.file().rsplit(['/', '\\']).next().unwrap_or("?").to_owned();
-        format!("{file}:{}", l.line())
-    };
     let said: Vec<String> = sites
         .iter()
         .take(16)
@@ -61,4 +89,23 @@ pub(crate) fn log(frames: f64) {
         sites.len(),
         said.join(", ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_site_that_made_most_in_a_frame_is_told() {
+        let mut lately = None;
+        assert_eq!(most_of(lately.as_ref(), 0), "");
+        let (one, other) = (Location::caller(), Location::caller());
+        (0..3).for_each(|_| note(&mut lately, ("heap", one), 7));
+        (0..2).for_each(|_| note(&mut lately, ("card buffer", other), 7));
+        assert_eq!(most_of(lately.as_ref(), 7), format!("3 heap at made.rs:{}", one.line()));
+        assert_eq!(most_of(lately.as_ref(), 6), "");
+        // The next frame counts anew.
+        note(&mut lately, ("card buffer", other), 8);
+        assert_eq!(most_of(lately.as_ref(), 8), format!("1 card buffer at made.rs:{}", other.line()));
+    }
 }

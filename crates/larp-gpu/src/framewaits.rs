@@ -28,6 +28,9 @@
 //! one in which the title records nothing and submits nothing. What its
 //! threads do otherwise is theirs, and is in the sampled profile's shares
 //! of a processor by thread.
+//!
+//! TENSOR: the line of a long frame tells, without the card's time summed too, at which of those polls the title
+//! stood longer than it usually does ([`frame_slept`]): a pool that has run out is seen there.
 
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
@@ -216,23 +219,73 @@ const PLACES: usize = 256;
 struct Place {
     at: AtomicUsize,
     sums: [AtomicU64; 4],
+    /// TENSOR: its calls since the last present and their nanoseconds since then, the nanoseconds of the frames before
+    /// back to the last line of a long frame, and the most milliseconds it ever asked for.
+    lately: [AtomicU64; 4],
 }
 
-static SLEEPS: [Place; PLACES + 1] =
-    [const { Place { at: AtomicUsize::new(0), sums: [const { AtomicU64::new(0) }; 4] } }; PLACES + 1];
+static SLEEPS: [Place; PLACES + 1] = [const {
+    Place { at: AtomicUsize::new(0), sums: [const { AtomicU64::new(0) }; 4], lately: [const { AtomicU64::new(0) }; 4] }
+}; PLACES + 1];
 
-/// The sums of the place `key`, which takes a free one the first time.
-fn place(key: usize) -> &'static [AtomicU64; 4] {
+/// The place `key`, which takes a free one the first time.
+fn place(key: usize) -> &'static Place {
     for place in &SLEEPS[..PLACES] {
         let at = match place.at.load(Relaxed) {
             0 => place.at.compare_exchange(0, key, Relaxed, Relaxed).err().unwrap_or(key),
             at => at,
         };
         if at == key {
-            return &place.sums;
+            return place;
         }
     }
-    &SLEEPS[PLACES].sums
+    &SLEEPS[PLACES]
+}
+
+/// TENSOR: when the last frame was presented, and the last line of a long frame told ([`now`]).
+static FRAME_AT: AtomicU64 = AtomicU64::new(0);
+static LINE_AT: AtomicU64 = AtomicU64::new(0);
+
+/// TENSOR: who asks for longer is a thread with nothing to do.
+const POLLS_MOST: u64 = 4;
+
+/// TENSOR: where the title slept in a frame that ends now: the place, its calls, their nanoseconds, and those of the
+/// frames before it; and the nanoseconds these took.
+pub(crate) struct Slept {
+    places: Vec<(usize, [u64; 3])>,
+    before: u64,
+}
+
+/// TENSOR: at each present. (A sleep over a present counts in the frame it ends in, from that frame's beginning on.)
+pub(crate) fn frame_slept() -> Slept {
+    let since = FRAME_AT.swap(now(), Relaxed);
+    let places = SLEEPS.iter().take_while(|p| p.at.load(Relaxed) != 0).filter_map(|p| {
+        let [calls, ns] = [p.lately[0].swap(0, Relaxed), p.lately[1].swap(0, Relaxed)];
+        let before = p.lately[2].fetch_add(ns, Relaxed);
+        (calls > 0 && p.lately[3].load(Relaxed) <= POLLS_MOST).then(|| (p.at.load(Relaxed), [calls, ns, before]))
+    });
+    Slept { places: places.collect(), before: since.saturating_sub(LINE_AT.load(Relaxed)) }
+}
+
+impl Slept {
+    /// The two places where the title slept longest past what falls on a time of `frame` before it, from 2 ms on:
+    /// calls, milliseconds, and the usual ones. The frames after it are the next line's.
+    pub(crate) fn line(&self, frame: Duration) -> String {
+        LINE_AT.store(FRAME_AT.load(Relaxed), Relaxed);
+        SLEEPS.iter().for_each(|p| p.lately[2].store(0, Relaxed));
+        self.told(frame)
+    }
+
+    fn told(&self, frame: Duration) -> String {
+        let usual = |before: u64| before as f64 * frame.as_nanos() as f64 / self.before.max(1) as f64;
+        let mut by: Vec<_> = self.places.iter().map(|&(at, [n, ns, before])| (ns as f64 - usual(before), at, n, ns, before)).collect();
+        by.retain(|p| p.0 >= 2e6);
+        by.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let one = |&(_, at, n, ns, before): &(f64, usize, u64, u64, u64)| {
+            format!("+{:#x} {n}x {:.1} usual {:.1}", at - 1, ns as f64 / 1e6, usual(before) / 1e6)
+        };
+        by.iter().take(2).map(one).collect::<Vec<_>>().join(", ")
+    }
 }
 
 /// Two `Sleep` calls from one place on one thread are passes of one loop
@@ -248,11 +301,19 @@ thread_local! {
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+    let key = at + 1;
+    let place = place(key);
+    let from = now();
+    let sleep = || {
+        sleep();
+        place.lately[0].fetch_add(1, Relaxed);
+        place.lately[1].fetch_add(now().saturating_sub(from.max(FRAME_AT.load(Relaxed))), Relaxed);
+        place.lately[3].fetch_max(u64::from(ms), Relaxed);
+    };
     if !crate::cardzones::times() {
         return sleep();
     }
-    let key = at + 1;
-    let sums = place(key);
+    let sums = &place.sums;
     let began = Instant::now();
     if let Some((last, returned)) = LAST_SLEEP.get()
         && last == key
@@ -364,4 +425,23 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_polls_that_took_longer_than_usual_are_told() {
+        // 1 s of frames before one of 100 ms.
+        let slept = |places| Slept { places, before: 1_000_000_000 };
+        let frame = Duration::from_millis(100);
+        assert_eq!(slept(vec![]).told(frame), "");
+        // 20 ms a second are 2 in such a frame; and one whose 9 ms are as usual is left out.
+        let one = (0x3a1a215, [31, 52_300_000, 20_000_000]);
+        assert_eq!(slept(vec![(0x11, [4, 9_000_000, 90_000_000]), one]).told(frame), "+0x3a1a214 31x 52.3 usual 2.0");
+        // The longest two, the longest first.
+        let three = vec![(0x21, [1, 5_000_000, 0]), one, (0x31, [2, 8_000_000, 0])];
+        assert_eq!(slept(three).told(frame), "+0x3a1a214 31x 52.3 usual 2.0, +0x30 2x 8.0 usual 0.0");
+    }
 }

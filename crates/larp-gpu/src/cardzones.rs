@@ -90,8 +90,10 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
-    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK,
+    D3D12_QUERY_DATA_PIPELINE_STATISTICS1, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12GraphicsCommandList, ID3D12QueryHeap,
     ID3D12Resource,
 };
@@ -119,6 +121,22 @@ fn times_init(on: &OnceLock<bool>) -> bool {
     *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// TENSOR: whether each stretch also counts what the card made in it (`LARP_CARD_STATS=1`, beside `LARP_CARD_TIMES`
+/// and with `LARP_CARD_TIMES_DIR`): pixels shaded, triangles, mesh threads, in `counts-N.tsv` beside the times. The
+/// counting takes time of its own on the card: of such a run the counts are of use, the times are not.
+fn counts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| times() && std::env::var("LARP_CARD_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What is told of the counts of a stretch, in this order.
+const COUNTED: [&str; 6] = ["pixels", "triangles in", "triangles drawn", "mesh threads", "mesh triangles", "vertices"];
+
+/// [`COUNTED`] of what the card counted.
+fn counted(c: &D3D12_QUERY_DATA_PIPELINE_STATISTICS1) -> [u64; 6] {
+    [c.PSInvocations, c.CInvocations, c.CPrimitives, c.MSInvocations, c.MSPrimitives, c.VSInvocations]
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
@@ -137,6 +155,33 @@ fn limit() -> usize {
     if times() { 4095 } else { 255 }
 }
 
+/// TENSOR: the marks one timestamp heap of a list holds: a list with more takes another heap, up to [`limit`]
+/// marks in all. A heap lies on the card at 16 bytes a timestamp and 8 more beside it, and every one of the some
+/// 600 lists a game comes to have keeps its own: each with room for 4,095 marks they took 62 MB of a GTX 1650's
+/// 4 GB in every run that measures, and the title's textures lay in the PC's memory for it. With 254 a heap
+/// takes 8 KB there: 5 MB for all lists, 10 to 20 once most have needed two to four.
+/// `LARP_CARD_TIMES_ROOM=4095`: as it was.
+fn room() -> usize {
+    static ROOM: OnceLock<usize> = OnceLock::new();
+    *ROOM.get_or_init(|| room_of(std::env::var("LARP_CARD_TIMES_ROOM").ok().as_deref()))
+}
+
+fn room_of(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).map_or(254, |marks: usize| marks.clamp(1, 4095))
+}
+
+/// TENSOR: the heap mark `at` of a list lies in, and its place there.
+fn place(at: usize, room: usize) -> (usize, usize) {
+    (at / room, at % room)
+}
+
+/// TENSOR: how many of `marks` marks (at least one) the last heap of a list holds, and which that is: the close's
+/// timestamp follows them there, also in a heap that is full of marks.
+fn last_of(marks: usize, room: usize) -> (usize, usize) {
+    let last = (marks - 1) / room;
+    (last, marks - last * room)
+}
+
 /// Marks not taken since the last report because their list was full.
 static FULL: AtomicU64 = AtomicU64::new(0);
 
@@ -148,8 +193,42 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() {
+    if times() && !settles() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// TENSOR: `LARP_CARD_TIMES_LEVERS=1` (beside `LARP_CARD_TIMES_DIR`): the reports go with the bench's levers and not with
+/// the frame line. Each is of what ran between two moves of theirs, without the first [`SETTLES`] behind a move, and
+/// names the levers it ran under. So many versions of a program are timed one after the other in seconds.
+fn by_levers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| times() && dump_dir().is_some() && std::env::var("LARP_CARD_TIMES_LEVERS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What the card runs this long after a move of the levers may have been recorded before it.
+const SETTLES: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// The levers' text since their last move, and when that was.
+static LEVERS: Mutex<(String, Option<std::time::Instant>)> = Mutex::new((String::new(), None));
+
+/// Whether the levers moved a moment ago: nothing is summed then.
+#[inline(always)]
+fn settles() -> bool {
+    by_levers() && LEVERS.lock().unwrap_or_else(|e| e.into_inner()).1.is_some_and(|moved| moved.elapsed() < SETTLES)
+}
+
+/// The levers now say `text`: the report of what ran under the last ones.
+pub(crate) fn levers(text: &str) {
+    if !by_levers() {
+        return;
+    }
+    let text = text.trim().replace(['\r', '\n', '\t'], ";");
+    let ran = std::mem::replace(&mut *LEVERS.lock().unwrap_or_else(|e| e.into_inner()), (text, Some(std::time::Instant::now()))).0;
+    report_of(&ran);
+    // (What is not summed is no gap between lists.)
+    for spans in &SPANS {
+        spans.lock().unwrap_or_else(|e| e.into_inner()).reach = 0;
     }
 }
 
@@ -187,6 +266,22 @@ struct Stamps {
     at: *const u64,
     /// The heap's timestamps: the bytes of half of `back`, over 8.
     count: u32,
+    counts: Option<Counts>,
+}
+
+impl Stamps {
+    /// The marks it holds: beside them the close's timestamp and a measured read-back's.
+    fn room(&self) -> usize {
+        self.count as usize - 2
+    }
+}
+
+/// TENSOR: the counts of a list's marks ([`counts`]), mark `i` at query `i`, and where they are read.
+struct Counts {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    /// `back`, mapped for as long as it lives.
+    at: *const D3D12_QUERY_DATA_PIPELINE_STATISTICS1,
 }
 
 /// A place in a list where its work became another kind.
@@ -199,8 +294,10 @@ struct Mark {
 
 #[derive(Default)]
 struct Marks {
-    stamps: Option<Stamps>,
-    /// Mark `i` is at timestamp `i`.
+    /// TENSOR: of one size ([`room`]), kept over resets; the first is made at the first mark and each other once
+    /// those before it are full.
+    stamps: Vec<Stamps>,
+    /// Mark `i` is at timestamp `i` ([`place`]).
     marks: Vec<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
@@ -246,8 +343,8 @@ impl OnList {
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
-/// measures its read-back takes.
-fn stamps(count: u32) -> Option<Stamps> {
+/// measures its read-back takes. `counting`: with the counts of its marks.
+fn stamps(count: u32, counting: bool) -> Option<Stamps> {
     let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
@@ -277,7 +374,46 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+    let counts = if counting { counts_of(count) } else { None };
+    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, counts })
+}
+
+/// TENSOR: room for the counts of `count` marks.
+fn counts_of(count: u32) -> Option<Counts> {
+    let device = &crate::host::host()?.device;
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    let mut back: Option<ID3D12Resource> = None;
+    let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(count) * size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>() as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut at = std::ptr::null_mut();
+    // SAFETY: plain object creation; a read-back buffer may stay mapped.
+    let made = unsafe {
+        device
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: count, NodeMask: 0 },
+                &mut heap,
+            )
+            .and_then(|()| {
+                device.CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+            })
+            .and_then(|()| back.as_ref().map_or(Ok(()), |back| back.Map(0, None, Some(&mut at))))
+    };
+    if let Err(error) = made {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(%error, "LARP_CARD_STATS: the card counts nothing (said once)"));
+        return None;
+    }
+    crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+    Some(Counts { heap: heap?, back: back?, at: at.cast() })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -314,28 +450,61 @@ fn marked(
     let mut m = zones.marks();
     if m.marks.is_empty() {
         m.on = times() || larp_tracy::connected();
-        if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
-            m.on = m.stamps.is_some();
+        if m.on && m.stamps.is_empty() {
+            m.stamps.extend(stamps_for(list));
+            m.on = !m.stamps.is_empty();
         }
     }
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    let at = m.marks.len();
+    if at >= limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
+    }
+    let (heap, slot) = place(at, m.stamps[0].room());
+    if heap == m.stamps.len() {
+        let Some(more) = stamps_for(list) else {
+            FULL.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        m.stamps.push(more);
     }
     let under = zones.under.swap(0, Ordering::Relaxed);
     if let Some(last) = m.marks.last_mut() {
         last.draws = under;
     }
-    let at = m.marks.len() as u32;
-    if let Some(stamps) = &m.stamps {
-        // SAFETY: an open list and its own heap.
-        unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+    // SAFETY: an open list and its own heaps; the counts of the mark before were begun with it.
+    unsafe {
+        end_count(list, &m);
+        let stamps = &m.stamps[heap];
+        list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot as u32);
+        if let Some(counts) = &stamps.counts {
+            list.BeginQuery(&counts.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, slot as u32);
+        }
     }
     m.marks.push(Mark { scope, name, draws: 0 });
+}
+
+/// TENSOR: a heap for [`room`] marks of `list`, with the counts where they are asked for.
+fn stamps_for(list: &ID3D12GraphicsCommandList) -> Option<Stamps> {
+    // SAFETY: a plain question to an open list.
+    let direct = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    stamps(room().min(limit()) as u32 + 2, counts() && direct)
+}
+
+/// TENSOR: ends the count begun with the last of `m`'s marks, if one was.
+///
+/// # Safety
+/// `list` is open, `m` its marks, and the last one's count was not ended.
+unsafe fn end_count(list: &ID3D12GraphicsCommandList, m: &Marks) {
+    let Some(at) = m.marks.len().checked_sub(1) else { return };
+    let (heap, slot) = place(at, m.stamps[0].room());
+    if let Some(counts) = &m.stamps[heap].counts {
+        // SAFETY: the caller's.
+        unsafe { list.EndQuery(&counts.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, slot as u32) };
+    }
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -347,10 +516,26 @@ pub(crate) fn close(list: &HostList) {
     close_on(&list.list, &list.zones);
 }
 
+/// Instead of [`close`], for a list with no work of the card's: its marks go. A count begun with the last one is ended
+/// first, or the list does not close.
+pub(crate) fn leave(list: &HostList) {
+    if !on() {
+        return;
+    }
+    {
+        let m = list.zones.marks();
+        if m.on && m.closed == 0 {
+            // SAFETY: an open list and its own heap; the count was begun with the last mark.
+            unsafe { end_count(&list.list, &m) };
+        }
+    }
+    list.zones.reset();
+}
+
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
-    let count = m.marks.len() as u32;
+    let count = m.marks.len();
     if !m.on || count == 0 {
         return;
     }
@@ -358,24 +543,36 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     if let Some(last) = m.marks.last_mut() {
         last.draws = under;
     }
-    let Some(stamps) = &m.stamps else {
-        return;
-    };
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
     let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
-    // SAFETY: an open list, its own heap and read-back buffer.
+    let room = m.stamps[0].room();
+    let (last, held) = last_of(count, room);
+    // SAFETY: an open list, its own heaps and read-back buffers.
     unsafe {
-        list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-        if probed {
-            let half = u64::from(stamps.count) * 8;
-            list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, &stamps.back, half);
-            list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count + 1);
+        end_count(list, &m);
+        list.EndQuery(&m.stamps[last].heap, D3D12_QUERY_TYPE_TIMESTAMP, held as u32);
+        let marks = |heap: usize| (if heap == last { held } else { room }) as u32;
+        for (heap, stamps) in m.stamps[..=last].iter().enumerate() {
+            if let Some(counts) = &stamps.counts {
+                list.ResolveQueryData(&counts.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0, marks(heap), &counts.back, 0);
+            }
         }
-        list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
+        // (Of the last heap the close's timestamp too, and `more`.)
+        let read_back = |second: bool, more: u32| {
+            for (heap, stamps) in m.stamps[..=last].iter().enumerate() {
+                let (more, to) = (if heap == last { 1 + more } else { 0 }, if second { u64::from(stamps.count) * 8 } else { 0 });
+                list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, marks(heap) + more, &stamps.back, to);
+            }
+        };
+        if probed {
+            read_back(true, 0);
+            list.EndQuery(&m.stamps[last].heap, D3D12_QUERY_TYPE_TIMESTAMP, held as u32 + 1);
+        }
+        read_back(false, u32::from(probed));
     }
-    (m.closed, m.probed) = (count as usize + 1, probed);
+    (m.closed, m.probed) = (count + 1, probed);
 }
 
 /// A list's read-back of its timestamps is on the card behind its last
@@ -387,7 +584,7 @@ const PROBE_EVERY: u64 = 8;
 static PROBES: AtomicU64 = AtomicU64::new(0);
 
 /// What the measured read-backs took since the last report, per host queue.
-static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0, draws: 0 }) }; 2];
+static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum::NONE) }; 2];
 
 /// A list of the layer's own ([`layer`]), one recording of it: its one
 /// mark, the host queue that runs it, and where among its submission's
@@ -437,11 +634,11 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
         Some(layer) => layer,
         None => {
             // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
+            let Some(stamps) = stamps(3, false) else {
                 return;
             };
             let zones = OnList::default();
-            zones.marks().stamps = Some(stamps);
+            zones.marks().stamps = vec![stamps];
             Layer { list: 0, zones, queue: 0, ahead: false, prepended: false, at: None, sent: Sending::default() }
         }
     };
@@ -686,17 +883,46 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     landed_on(queue, &list.zones, sent);
 }
 
+/// TENSOR: the first `all` values of a list's heaps, one behind the other: `room` of each and what is left of the
+/// one numbered `last`, which holds the values behind the marks too. `read(heap, n)`: the first `n` of one.
+fn joined<'a, T: Clone>(all: usize, room: usize, last: usize, read: impl Fn(usize, usize) -> &'a [T]) -> Cow<'a, [T]> {
+    if last == 0 {
+        return Cow::Borrowed(read(0, all));
+    }
+    let mut out = Vec::with_capacity(all);
+    for heap in 0..last {
+        out.extend_from_slice(read(heap, room));
+    }
+    out.extend_from_slice(read(last, all - last * room));
+    Cow::Owned(out)
+}
+
+/// TENSOR: the timestamps of a list's marks `m`, the close's and a measured read-back's behind them.
+///
+/// # Safety
+/// The list was closed with marks, and the card is through with it.
+unsafe fn taken(m: &Marks) -> Cow<'_, [u64]> {
+    let room = m.stamps[0].room();
+    let (last, _) = last_of(m.marks.len(), room);
+    // SAFETY: the mapped buffers the list's run copied `closed` timestamps into; the run is over.
+    joined(m.closed + usize::from(m.probed), room, last, |heap, n| unsafe { std::slice::from_raw_parts(m.stamps[heap].at, n) })
+}
+
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let m = zones.marks();
-    let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
+    if m.stamps.is_empty() || m.marks.is_empty() || m.closed != m.marks.len() + 1 {
         return;
-    };
-    // SAFETY: the mapped buffer the list's run copied `closed` timestamps
-    // into; the run is over.
-    let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if times() {
-        sum(queue, &m.marks, t);
+    }
+    // SAFETY: a closed list's, and the run is over.
+    let t = unsafe { taken(&m) };
+    let t = &t[..];
+    if times() && !settles() {
+        let (room, last) = (m.stamps[0].room(), last_of(m.marks.len(), m.stamps[0].room()).0);
+        let counted = m.stamps[..=last].iter().map(|s| s.counts.as_ref().map(|c| c.at)).collect::<Option<Vec<_>>>();
+        // SAFETY: as in `taken`, for the counts the close copied out, one for each mark.
+        let counted = counted.map(|at| joined(m.marks.len(), room, last, |heap, n| unsafe { std::slice::from_raw_parts(at[heap], n) }));
+        sum(queue, &m.marks, t, counted.as_deref().unwrap_or_default());
         timeline(queue, &m.marks, t, sent);
         track(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -748,6 +974,8 @@ struct Sum {
     longest: u64,
     /// Draws and dispatches in the stretches ([`Mark::draws`]).
     draws: u64,
+    /// TENSOR: what the card counted in them ([`COUNTED`]).
+    counts: [u64; 6],
 }
 
 /// TENSOR: where every report goes whole (`LARP_CARD_TIMES_DIR`, a folder), since the log has the
@@ -757,6 +985,11 @@ struct Sum {
 fn dump_dir() -> Option<&'static std::path::Path> {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| std::env::var_os("LARP_CARD_TIMES_DIR").map(std::path::PathBuf::from)).as_deref()
+}
+
+/// TENSOR: [`dump_dir`], for what else the bench has written there (`crate::waits`).
+pub(crate) fn folder() -> Option<&'static std::path::Path> {
+    dump_dir()
 }
 
 /// Reports kept in [`dump_dir`].
@@ -780,7 +1013,7 @@ static TIMELINE: Mutex<Vec<Stretch>> = Mutex::new(Vec::new());
 
 /// Notes a landed list's stretches for the timeline.
 fn timeline(queue: usize, marks: &[Mark], t: &[u64], sent: Sending) {
-    if dump_dir().is_none() {
+    if dump_dir().is_none() || by_levers() {
         return;
     }
     let mut line = TIMELINE.lock().unwrap_or_else(|e| e.into_inner());
@@ -874,18 +1107,36 @@ fn track(queue: usize, marks: &[Mark], t: &[u64]) {
 
 /// Writes a report's `kinds` (ms a frame, stretches a frame, draws a frame, longest stretch, name)
 /// and the timeline to [`dump_dir`], on a thread of its own: the caller is presenting a frame.
-fn dump(dir: &'static std::path::Path, frames: f64, hz: [Option<u64>; 2], kinds: Vec<(f64, f64, f64, f64, String)>) {
+fn dump(
+    dir: &'static std::path::Path,
+    frames: f64,
+    hz: [Option<u64>; 2],
+    kinds: Vec<(f64, f64, f64, f64, String)>,
+    counts: Vec<(f64, [u64; 6], String)>,
+    under: String,
+) {
     static REPORTS: AtomicU64 = AtomicU64::new(0);
     let n = REPORTS.fetch_add(1, Ordering::Relaxed);
     let mut line = std::mem::take(&mut *TIMELINE.lock().unwrap_or_else(|e| e.into_inner()));
     std::thread::spawn(move || {
         use std::fmt::Write;
         let _ = std::fs::create_dir_all(dir);
-        let mut text = format!("# frames {frames:.0}\nms\tstretches\tdraws\tlongest\tname\n");
+        let mut text = format!("# frames {frames:.0} levers {under}\nms\tstretches\tdraws\tlongest\tname\n");
         for (ms, stretches, draws, longest, name) in &kinds {
             let _ = writeln!(text, "{ms:.4}\t{stretches:.2}\t{draws:.2}\t{longest:.4}\t{name}");
         }
         let _ = std::fs::write(dir.join(format!("kinds-{n:04}.tsv")), text);
+        if !counts.is_empty() {
+            let mut text = format!("# a frame, over {frames:.0}\nms\t{}\tname\n", COUNTED.join("\t"));
+            for (ms, counts, name) in &counts {
+                let _ = write!(text, "{ms:.4}");
+                for n in counts {
+                    let _ = write!(text, "\t{:.0}", *n as f64 / frames);
+                }
+                let _ = writeln!(text, "\t{name}");
+            }
+            let _ = std::fs::write(dir.join(format!("counts-{n:04}.tsv")), text);
+        }
         line.sort_by_key(|s| (s.queue, s.start));
         let mut text = String::from("queue\tstart_ms\tms\tdraws\tsubmission\tscope\tname\n");
         for queue in 0..2 {
@@ -906,9 +1157,10 @@ fn dump(dir: &'static std::path::Path, frames: f64, hz: [Option<u64>; 2], kinds:
             }
         }
         let _ = std::fs::write(dir.join(format!("timeline-{n:04}.tsv")), text);
-        if n >= DUMPS_KEPT {
-            for kind in ["kinds", "timeline"] {
-                let _ = std::fs::remove_file(dir.join(format!("{kind}-{:04}.tsv", n - DUMPS_KEPT)));
+        let kept = if by_levers() { 100 * DUMPS_KEPT } else { DUMPS_KEPT };
+        if n >= kept {
+            for kind in ["kinds", "timeline", "counts"] {
+                let _ = std::fs::remove_file(dir.join(format!("{kind}-{:04}.tsv", n - kept)));
             }
         }
     });
@@ -917,8 +1169,8 @@ fn dump(dir: &'static std::path::Path, frames: f64, hz: [Option<u64>; 2], kinds:
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
-/// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+/// Adds a landed list's stretches to the sums of `queue`; `counts`: what the card counted in each, or nothing.
+fn sum(queue: usize, marks: &[Mark], t: &[u64], counts: &[D3D12_QUERY_DATA_PIPELINE_STATISTICS1]) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
@@ -931,6 +1183,11 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
         s.draws += u64::from(mark.draws);
+        if let Some(c) = counts.get(k) {
+            for (sum, n) in s.counts.iter_mut().zip(counted(c)) {
+                *sum = sum.wrapping_add(n);
+            }
+        }
     }
 }
 
@@ -988,6 +1245,8 @@ struct Gaps {
 }
 
 impl Sum {
+    const NONE: Self = Self { stretches: 0, ticks: 0, longest: 0, draws: 0, counts: [0; 6] };
+
     fn add(&mut self, ticks: u64) {
         if ticks > 0 {
             self.stretches += 1;
@@ -1063,13 +1322,18 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
-    if !times() {
-        return;
+    if times() && !by_levers() {
+        report_of("");
     }
+}
+
+/// [`report`], of what ran under the levers' text `under`.
+fn report_of(under: &str) {
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     // TENSOR: all kinds with their draws, for the folder ([`dump_dir`]).
     let mut kinds: Vec<(f64, f64, f64, f64, String)> = Vec::new();
+    let mut counts: Vec<(f64, [u64; 6], String)> = Vec::new();
     let mut clocks: [Option<u64>; 2] = [None; 2];
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -1097,6 +1361,8 @@ pub(crate) fn report() {
             }
         }
         if dump_dir().is_some() {
+            let counting = sums.iter().filter(|(_, s)| s.counts != [0; 6]);
+            counts.extend(counting.map(|(name, s)| (ms(s.ticks) / frames, s.counts, format!("{name}{tag}"))));
             kinds.extend(sums.iter().map(|(name, s)| {
                 (ms(s.ticks) / frames, s.stretches as f64 / frames, s.draws as f64 / frames, ms(s.longest), format!("{name}{tag}"))
             }));
@@ -1154,7 +1420,11 @@ pub(crate) fn report() {
                 .map(|(ms, n, longest, name)| (*ms, *n, 0.0, *longest, name.clone())),
         );
         kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
-        dump(dir, frames, clocks, kinds);
+        counts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        dump(dir, frames, clocks, kinds, counts, under.to_owned());
+    }
+    if by_levers() {
+        return;
     }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
@@ -1257,5 +1527,74 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_go_on_in_the_next_heap_and_the_close_stays_behind_the_last() {
+        for room in [1, 3, 254, 4095] {
+            for marks in [1, 2, 3, 4, 253, 254, 255, 508, 509, 4095] {
+                let (last, held) = last_of(marks, room);
+                assert_eq!(place(marks - 1, room), (last, held - 1), "{marks} marks, {room} a heap");
+                assert!((1..=room).contains(&held), "the close and a measured read-back have room behind them");
+                // Read back they are one row again: the marks, the close's and the measured read-back's.
+                let heaps: Vec<Vec<usize>> = (0..=last)
+                    .map(|heap| (0..room + 2).map(|slot| if slot < room || heap == last { heap * room + slot } else { usize::MAX }).collect())
+                    .collect();
+                for more in [1, 2] {
+                    let t = joined(marks + more, room, last, |heap, n| &heaps[heap][..n]);
+                    assert!(t.iter().copied().eq(0..marks + more), "{marks} marks, {room} a heap, {more} behind them");
+                }
+            }
+        }
+    }
+
+    /// Timestamps of 1, 254, 255 and 700 marks come back whole and in their order, from as many heaps as they need.
+    #[test]
+    #[ignore = "requires a D3D12 device and LARP_CARD_TIMES=1"]
+    fn the_card_writes_the_marks_of_several_heaps_in_a_row() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert!(times(), "LARP_CARD_TIMES=1");
+        let host = crate::host::host().unwrap();
+        let zones = OnList::default();
+        let mut probed = 0;
+        for round in 0..40 {
+            let marks = [1, 254, 255, 700][round % 4];
+            zones.reset();
+            // SAFETY: objects of this test's, which waits for the card before it reads.
+            unsafe {
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                for mark in 0..marks {
+                    marked(&list, &zones, mark + 1, None, Cow::Borrowed("a mark"));
+                }
+                close_on(&list, &zones);
+                list.Close().unwrap();
+                let queue = host.graphics_queue();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, 1).unwrap();
+                while fence.GetCompletedValue() < 1 {
+                    host.device.GetDeviceRemovedReason().unwrap();
+                    std::thread::yield_now();
+                }
+                let m = zones.marks();
+                let t = taken(&m);
+                probed += usize::from(m.probed);
+                assert_eq!(t.len(), marks as usize + 1 + usize::from(m.probed));
+                assert!(t[0] != 0 && t.windows(2).all(|w| w[0] <= w[1]), "round {round}: {marks} marks out of their order");
+            }
+        }
+        assert_eq!((zones.marks().stamps.len(), probed), (3, 5));
+    }
+
+    #[test]
+    fn a_heap_is_small_unless_asked_otherwise() {
+        assert_eq!([None, Some(""), Some("x"), Some("0"), Some(" 4095 "), Some("9999")].map(room_of), [254, 254, 254, 1, 4095, 4095]);
     }
 }
