@@ -38,6 +38,8 @@ use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 use super::steps::{Look, Steps};
 
+mod later;
+
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
 /// Previously drawn in an earlier session (`drawn-pipelines.txt`), bake, or cull.
@@ -260,7 +262,7 @@ fn preload_allowed_for(tier: u8) -> bool {
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
     preload_tier: AtomicU8,
@@ -280,6 +282,8 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// TENSOR: it is made for its blob, in the form its programs have now ([`later`]).
+    anew: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -314,7 +318,7 @@ impl Pending {
         };
         Pending {
             shaders,
-            graphics,
+            graphics: graphics.map(super::host::shared_state),
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
             made: OnceLock::new(),
@@ -324,6 +328,25 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
+            anew: false,
+        }
+    }
+
+    /// TENSOR: the same pipeline, not made, to be made for the blob of its programs' present form ([`later`]).
+    fn anew(&self) -> Pending {
+        Pending {
+            shaders: self.shaders.clone(),
+            graphics: self.graphics.clone(),
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            preload_tier: AtomicU8::new(TIER_NONE),
+            made: OnceLock::new(),
+            key: self.key.clone(),
+            asked: AtomicU64::new(u64::MAX),
+            warmed: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            dropped: Mutex::new(None),
+            base: self.base.clone(),
+            anew: true,
         }
     }
 
@@ -343,6 +366,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
+            anew: false,
         }
     }
 
@@ -385,10 +409,10 @@ impl Pending {
             NOT_MADE[1].fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+        let host_of = |shaders: &[Arc<Shader>]| match &self.base {
+            None => HostPipeline::new(shaders, self.graphics.as_ref(), false),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new(shaders, base.graphics.as_ref(), true);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
@@ -413,7 +437,7 @@ impl Pending {
         let remade = FOR_BLOBS.load(Ordering::Relaxed) && super::blobs::another_drivers();
         let warming =
             !is_compute && !keep_preload && !remade && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if warming && !self.anew { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -421,6 +445,19 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
+        // TENSOR: of the form its programs had, if it has a blob of that one alone ([`later`]) and the host takes it:
+        // another driver's is refused, and the form of now is compiled then, not the older one.
+        let older = if skip { None } else { later::older(self, &host_of) };
+        let host = || {
+            if let Some(programs) = &older {
+                let (made, without) = later::as_it_was(|| super::blobs::from_its_blob(|| host_of(programs)));
+                if !without {
+                    return made;
+                }
+                forget_described();
+            }
+            host_of(&self.shaders)
+        };
         let warmed = warm_or_make(
             skip,
             || {
@@ -559,11 +596,14 @@ impl Pending {
     /// Whether this pipeline is a non-lasting depth-tested world geometry,
     /// depth-only/shadow, or quad-mask geometry pipeline that can compile
     /// asynchronously without stalling the frame.
+    /// (TENSOR: not the tiled lighting: without its draw every tile of a class
+    /// of material stays unlit, black rectangles on hair, eyes and skin until
+    /// the pipeline is there, and a scene's new faces ask for new ones.)
     fn is_async_geometry(&self) -> bool {
         !self.lasting()
             && self
                 .graphics_state()
-                .is_some_and(GraphicsState::is_depth_tested_geometry)
+                .is_some_and(|g| g.is_depth_tested_geometry() && !(g.paints_tiles() && LIGHTING_WAITS.on()))
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -786,11 +826,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// `LARP_LIGHTING_WAITS=0`: the tiled lighting's draws are let go while their
+/// pipeline is being made, as the world's are.
+static LIGHTING_WAITS: crate::live::Live = crate::live::Live::new("LARP_LIGHTING_WAITS", true);
+
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
 /// geometry and shadow PSOs (useful for deterministic benchmarks or debugging).
 fn wait_all_graphics() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
+    static ON: crate::live::Live = crate::live::Live::new("LARP_WAIT_PIPELINES", false);
+    ON.on()
 }
 
 /// `LARP_QUAD_VARIANT_WAIT=1` restores synchronous waiting on non-lasting quad
@@ -1411,7 +1455,7 @@ fn listed() {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
-                .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
+                .map(|(stage, hash)| containers.get(hash).map(|container| super::shader_of(stage, container)))
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
@@ -1612,6 +1656,7 @@ pub fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
+    later::begin();
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -1939,7 +1984,13 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        // TENSOR: in play most workers may take nothing, or only what a draw asks for ([`next`]). One woken alone can
+        // be such a one, waits again and does not pass the word on, and the pipeline stays unmade.
+        if bulk_building() {
+            AVAILABLE.notify_one();
+        } else {
+            AVAILABLE.notify_all();
+        }
     }
 }
 
@@ -2146,6 +2197,19 @@ fn workers_for_memory(commit: u64, phys: u64, phys_low: u64) -> usize {
     const STEP: u64 = 256 << 20;
     let spare = commit.saturating_sub(RESERVE).min(phys.saturating_sub(phys_low));
     THROTTLED_WORKERS + usize::try_from(spare / STEP).unwrap_or(usize::MAX - THROTTLED_WORKERS)
+}
+
+/// TENSOR: whether there is memory for a few more pipelines compiled beside the title ([`later`]), those before them
+/// begun `ago`.
+fn room_for_later(ago: Duration) -> bool {
+    avail_memory_headroom().is_none_or(|(commit, phys)| room_beside_title(commit, phys, ago))
+}
+
+/// [`room_for_later`] with this much commit and physical memory left. Without commit an allocation of the title's
+/// fails, so some is left in any case. Little physical memory only slows them down: a PC with 16 GB has hardly any
+/// free while the title runs, and would never come to them.
+fn room_beside_title(commit: u64, phys: u64, ago: Duration) -> bool {
+    commit >= COMMIT_LOW_BYTES && (phys >= 768 << 20 || ago >= Duration::from_secs(5))
 }
 
 /// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation, holds worker
@@ -2528,6 +2592,13 @@ fn say_drained() {
             left_whole = unread[2].load(Ordering::Relaxed),
             "mesh outputs: not stored where the pixel program does not read them"
         );
+        let packed = &super::host::PACKED;
+        tracing::info!(
+            pipelines = packed[0].load(Ordering::Relaxed),
+            words = packed[1].load(Ordering::Relaxed),
+            pairs_of_our_own = super::host::OWN_PAIRS.load(Ordering::Relaxed),
+            "mesh outputs: two halves in a word where that lets more groups run"
+        );
         let (from_cache, ran) = crate::shader_cache::counts();
         let [taken_over, compared, unlike] = crate::shader_cache::taken_over();
         tracing::info!(from_cache, translated = ran - taken_over, taken_over, compared, unlike, "shader translations so far");
@@ -2539,6 +2610,95 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    /// What a start's list holds for the rest of the run, of the lists in `LARP_KNOWN_PIPELINES`.
+    /// `cargo test -p larp-gpu what_the_list_holds -- --ignored --nocapture`, with `LARP_SHARED_STATES=0` and
+    /// `LARP_MAPPED_CONTAINERS=0` for each pipeline's own.
+    #[test]
+    #[ignore = "needs the lists of a run"]
+    fn what_the_list_holds() {
+        super::super::blobs::use_pipeline_cache(std::env::var_os("LARP_KNOWN_PIPELINES").expect("the lists' folder").into());
+        let mb = || crate::memsum::private() as f64 / (1 << 20) as f64;
+        let start = mb();
+        let list = super::super::created::list();
+        let read = mb();
+        let containers = super::super::created::containers();
+        println!("{} pipelines {:.0} MB, {} containers {:.0} MB", list.len(), read - start, containers.len(), mb() - read);
+        let began = Instant::now();
+        let shaders: HashMap<&String, Arc<Shader>> = list
+            .iter()
+            .flat_map(|l| &l.shaders)
+            .filter_map(|(stage, hash)| Some((hash, super::super::shader_of(stage, containers.get(hash)?))))
+            .collect();
+        let with_shaders = mb();
+        println!("{} shaders kept: {:.0} MB more", shaders.len(), with_shaders - read);
+        let made: Vec<Pending> = list
+            .iter()
+            .filter_map(|l| {
+                let of = l.shaders.iter().map(|(_, hash)| shaders.get(hash).cloned()).collect::<Option<Vec<_>>>()?;
+                Some(Pending::new(of, l.graphics()))
+            })
+            .collect();
+        let took = began.elapsed();
+        println!("{} of them kept: {:.0} MB more, in {took:.1?}", made.len(), mb() - with_shaders);
+        let states: HashSet<_> = made.iter().filter_map(|p| p.graphics.as_ref()).map(Arc::as_ptr).collect();
+        let texts = made.iter().filter_map(|p| p.graphics.as_ref()).map(|g| g.describe().len()).collect::<Vec<_>>();
+        println!(
+            "{} states for {}, {} bytes each and a text of {} on average",
+            states.len(),
+            texts.len(),
+            size_of::<GraphicsState>(),
+            texts.iter().sum::<usize>() / texts.len().max(1)
+        );
+        drop((list, containers));
+        println!("the list let go: {:.0} MB more than at the start", mb() - start);
+    }
+
+    /// What draws with programs of the title: of the lists in `LARP_KNOWN_PIPELINES`, and of the pipelines drawn with
+    /// in the runs whose folders `LARP_DRAWN_IN` names (by `;`), into the file `LARP_DRAWN_TO`: for each pipeline
+    /// that draws its programs (`<stage> <hash>`), whether it was drawn with, itself or its quad mask variant, and
+    /// whether no draw waits for it.
+    #[test]
+    #[ignore = "needs the lists of a run"]
+    fn what_the_list_draws() {
+        super::super::blobs::use_pipeline_cache(std::env::var_os("LARP_KNOWN_PIPELINES").expect("the lists' folder").into());
+        let runs = std::env::var("LARP_DRAWN_IN").expect("LARP_DRAWN_IN names folders");
+        let drawn: HashSet<String> = runs
+            .split(';')
+            .flat_map(|dir| std::fs::read_to_string(std::path::Path::new(dir).join("drawn-pipelines.txt")).unwrap().lines().map(str::to_owned).collect::<Vec<_>>())
+            .collect();
+        let containers = super::super::created::containers();
+        let (mut text, mut found) = (String::new(), 0);
+        for listed in super::super::created::list() {
+            let Some(graphics) = listed.graphics() else { continue };
+            let shaders = listed.shaders.iter().map(|(stage, hash)| Some(super::super::shader_of(stage, containers.get(hash)?)));
+            let Some(shaders) = shaders.collect::<Option<Vec<_>>>() else { continue };
+            let p = Pending::new(shaders, Some(graphics));
+            let seen = [p.key().to_owned(), quad_key(p.key())].map(|key| drawn.contains(&key));
+            found += seen.iter().filter(|seen| **seen).count();
+            let programs: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+            text += &format!("{}\t{}\t{}\t{}\n", programs.join("\t"), u8::from(seen[0]), u8::from(seen[1]), u8::from(p.is_async_geometry()));
+        }
+        println!("{found} of {} drawn", drawn.len());
+        std::fs::write(std::env::var_os("LARP_DRAWN_TO").expect("LARP_DRAWN_TO names a file"), text).unwrap();
+    }
+
+    #[test]
+    fn pipelines_of_one_state_hold_one() {
+        let of = |mask: u32| {
+            let mut state = Box::new(GraphicsState::default());
+            let mask = [9, mask];
+            // SAFETY: a whole subobject: its type, then a sample mask.
+            assert!(unsafe { state.read(9, mask.as_ptr().cast()) });
+            Pending::new(Vec::new(), Some(state))
+        };
+        let [one, same, other] = [of(0xffff), of(0xffff), of(0xff)];
+        let state = |p: &Pending| Arc::as_ptr(p.graphics.as_ref().unwrap());
+        assert_eq!(state(&one), state(&same));
+        assert_ne!(state(&one), state(&other));
+        assert_eq!(one.key(), same.key());
+        assert_ne!(one.key(), other.key());
+    }
 
     #[test]
     fn selective_startup_keeps_blocking_dispatches_and_draw_history() {

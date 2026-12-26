@@ -300,8 +300,16 @@ fn load_disk(dir: &Path) -> io::Result<Disk> {
 /// `path` (behind `tag` in a new file); the file's length then.
 fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> std::io::Result<u64> {
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    file.set_len(whole)?;
-    file.seek(SeekFrom::End(0))?;
+    // (Windows cuts nothing off a file that is mapped, [`map`]: an end torn in this run is then written over. What is
+    // mapped lies before `whole`, and the batch that broke off is part of the next one.)
+    let len = file.metadata()?.len();
+    if len != whole
+        && let Err(e) = file.set_len(whole)
+        && len < whole
+    {
+        return Err(e);
+    }
+    file.seek(SeekFrom::Start(whole))?;
     let mut out = BufWriter::with_capacity(IO_BUFFER, file);
     if whole == 0 {
         out.write_all(tag)?;
@@ -375,7 +383,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     };
     if !new_shaders.is_empty() {
-        let bodies = new_shaders.iter().map(|s| s.container.as_slice());
+        let bodies = new_shaders.iter().map(|s| &s.container[..]);
         match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, bodies) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
@@ -423,6 +431,12 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
 /// the length up to the last whole one. Parallelizes blake3 hashing across
 /// up to 8 threads for large shader stores (`larpcity/larp#4038`).
 fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
+    let (stored, whole) = shaders_in(bytes);
+    (stored.into_iter().map(|(hash, container)| (hash, container.to_vec())).collect(), whole)
+}
+
+/// [`parse_shaders`], each container where it lies in `bytes`.
+fn shaders_in(bytes: &[u8]) -> (HashMap<String, &[u8]>, u64) {
     if !bytes.starts_with(SHADERS_TAG) {
         return (HashMap::new(), 0);
     }
@@ -441,7 +455,7 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     let mut stored = HashMap::with_capacity(slices.len());
     if threads <= 1 || bytes.len() < 256 * 1024 {
         for container in slices {
-            stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container.to_vec());
+            stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container);
         }
         return (stored, whole as u64);
     }
@@ -465,7 +479,7 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     for (chunk, slot) in chunks.into_iter().zip(results) {
         let hashes = slot.into_inner().unwrap_or_else(|e| e.into_inner()).expect("all chunks hashed");
         for (&container, hash) in chunk.iter().zip(hashes) {
-            stored.insert(hash, container.to_vec());
+            stored.insert(hash, container);
         }
     }
     (stored, whole as u64)
@@ -473,9 +487,96 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
 
 /// The container of every shader a listed creation names, by its hash as
 /// logged; empty with no cache folder or no file.
-pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
+pub(crate) fn containers() -> HashMap<String, Stored> {
     let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+    let path = dir.join(SHADERS_FILE);
+    if std::env::var("LARP_MAPPED_CONTAINERS").is_ok_and(|v| v.trim() == "0") {
+        return parse_shaders(&std::fs::read(path).unwrap_or_default()).0.into_iter().map(|(h, c)| (h, Stored::Own(c))).collect();
+    }
+    mapped_containers(&path)
+}
+
+/// [`containers`] of the file at `path`, mapped if it is whole to its end and read if it is not: the next save cuts a
+/// torn end off ([`append`]), which Windows refuses for as long as that part is mapped.
+fn mapped_containers(path: &Path) -> HashMap<String, Stored> {
+    if let Some(bytes) = map(path) {
+        let (stored, whole) = shaders_in(bytes);
+        if whole == bytes.len() as u64 {
+            MAPPED.store(whole, std::sync::atomic::Ordering::Relaxed);
+            return stored.into_iter().map(|(hash, container)| (hash, Stored::Mapped(container))).collect();
+        }
+        // SAFETY: nothing made from the view is left.
+        unsafe { unmap(bytes.as_ptr()) };
+    }
+    parse_shaders(&std::fs::read(path).unwrap_or_default()).0.into_iter().map(|(h, c)| (h, Stored::Own(c))).collect()
+}
+
+/// The bytes of [`SHADERS_FILE`] this run has mapped, for the memory line.
+pub(crate) static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The file at `path` as it is now, mapped for reading; `None` for an empty one, or if Windows does not. It stays
+/// mapped until it is unmapped by hand. What is appended later ([`append`]) lies behind the mapped part.
+fn map(path: &Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok().filter(|&len| len > 0)?;
+    // SAFETY: a live file; the section's handle is closed once the view, which keeps it, is there. The file is only
+    // ever appended to while the game runs (`append`), so the mapped bytes do not change.
+    unsafe {
+        let section =
+            CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        if section.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, len).Value;
+        CloseHandle(section);
+        (!view.is_null()).then(|| std::slice::from_raw_parts(view.cast::<u8>(), len))
+    }
+}
+
+/// Ends the view [`map`] made that begins at `view`.
+///
+/// # Safety
+/// Nothing reads the view's bytes any more.
+unsafe fn unmap(view: *const u8) {
+    use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+    // SAFETY: the caller's promise.
+    unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast_mut().cast() }) };
+}
+
+/// TENSOR: a shader container's bytes: a copy of ours, or where they lie in the mapped [`SHADERS_FILE`]. Every one of the
+/// list's 20,000 and more is kept for the run, to be translated from if a pipeline is made late, and most are never
+/// looked at again: 200 MB of the PC's memory that Windows can only put into the page file, where a mapped file's pages
+/// are let go and read again (`LARP_MAPPED_CONTAINERS=0`: copies).
+#[derive(Clone)]
+pub(crate) enum Stored {
+    Own(Vec<u8>),
+    Mapped(&'static [u8]),
+}
+
+impl std::ops::Deref for Stored {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Stored::Own(bytes) => bytes,
+            Stored::Mapped(bytes) => bytes,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Stored {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl From<Vec<u8>> for Stored {
+    fn from(bytes: Vec<u8>) -> Stored {
+        Stored::Own(bytes)
+    }
 }
 
 /// TENSOR: [`FILE`], [`QUADS_FILE`] and [`DRAWN_FILE`] as many runs of the title left them, for a PC where it has not run
@@ -850,6 +951,44 @@ mod tests {
         std::fs::remove_file(shader)?;
         std::fs::remove_file(pipeline)?;
         std::fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn mapped_containers_do_not_stop_a_save() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-mapped-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(SHADERS_FILE);
+        assert!(mapped_containers(&path).is_empty(), "no file");
+        let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex()[..16].to_owned();
+        let large = vec![3; 300_000];
+        let whole = append(&path, 0, SHADERS_TAG, [b"first".as_slice(), &large].into_iter())?;
+        let held = mapped_containers(&path);
+        let holds = |held: &HashMap<String, Stored>| {
+            assert!(matches!(held[&hash(&large)], Stored::Mapped(_)));
+            assert_eq!((&held[&hash(b"first")][..], &held[&hash(&large)][..]), (&b"first"[..], &large[..]));
+        };
+        assert_eq!(held.len(), 2);
+        holds(&held);
+        // Saves behind what is mapped.
+        let end = append(&path, whole, SHADERS_TAG, [b"second".as_slice()].into_iter())?;
+        assert_eq!(parse_shaders(&std::fs::read(&path)?).0.len(), 3);
+        holds(&held);
+        // One that broke off: the next is written over its end while the file is mapped.
+        std::fs::OpenOptions::new().append(true).open(&path)?.write_all(&[20, 0, 0, 0, 1])?;
+        assert_eq!(parse_shaders(&std::fs::read(&path)?).1, end);
+        // A torn file is read, not mapped, or the next save could not cut its end off.
+        let torn = mapped_containers(&path);
+        assert!(torn.len() == 3 && torn.values().all(|c| matches!(c, Stored::Own(_))));
+        assert_eq!(append(&path, end, SHADERS_TAG, [b"third".as_slice()].into_iter())?, end + 9);
+        assert_eq!(parse_shaders(&std::fs::read(&path)?).0.len(), 4);
+        holds(&held);
+        // (The first container lies behind the file's tag and its own length.)
+        let view = held[&hash(b"first")].as_ptr().wrapping_sub(SHADERS_TAG.len() + 4);
+        drop(held);
+        // SAFETY: the containers that were read there are gone.
+        unsafe { unmap(view) };
+        std::fs::remove_dir_all(dir)
     }
 
     #[test]

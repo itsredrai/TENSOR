@@ -8,7 +8,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -36,6 +37,40 @@ pub(crate) struct GraphicsState {
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
     described: OnceLock<String>,
+}
+
+// SAFETY: plain values; the input elements' names point into the state's own `names`, which nothing changes once the
+// state is shared (`read` takes it whole).
+unsafe impl Send for GraphicsState {}
+// SAFETY: as above.
+unsafe impl Sync for GraphicsState {}
+
+/// TENSOR: pipelines of the same graphics state hold one between them, with its text (`LARP_SHARED_STATES=0`: each its
+/// own). A start lists a hundred thousand pipelines and each kept some kilobytes of it for the whole run.
+static SHARED_STATES: crate::live::Live = crate::live::Live::new("LARP_SHARED_STATES", true);
+
+/// The states shared so far, by the hash of their text, which holds everything a state does
+/// ([`GraphicsState::describe`]) and is what tells two pipelines apart (`super::make::key_of`).
+static STATES: std::sync::Mutex<Option<std::collections::HashMap<[u8; 32], Arc<GraphicsState>>>> =
+    std::sync::Mutex::new(None);
+
+/// For the memory line: pipelines given a state, and the different ones that are shared.
+pub(crate) static STATES_GIVEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `state`, or the one like it that another pipeline holds already.
+pub(super) fn shared_state(state: Box<GraphicsState>) -> Arc<GraphicsState> {
+    use std::sync::atomic::Ordering::Relaxed;
+    STATES_GIVEN[0].fetch_add(1, Relaxed);
+    if !SHARED_STATES.on() {
+        return Arc::from(state);
+    }
+    let text = *blake3::hash(state.describe().as_bytes()).as_bytes();
+    let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let one = states.get_or_insert_default().entry(text).or_insert_with(|| {
+        STATES_GIVEN[1].fetch_add(1, Relaxed);
+        Arc::from(state)
+    });
+    Arc::clone(one)
 }
 
 impl Default for GraphicsState {
@@ -107,6 +142,14 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool()
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.targets.NumRenderTargets > 0
+    }
+
+    /// TENSOR: whether it draws the console's rectangles by their depth, which no
+    /// thing of the world is made of: the title's tiled lighting, one draw for
+    /// each class of material (hair, eyes, skin), whose tiles have the depth
+    /// that says the class.
+    pub(crate) fn paints_tiles(&self) -> bool {
+        self.topology.0 == RECTANGLES && self.is_depth_tested_geometry()
     }
 }
 
@@ -587,6 +630,169 @@ fn code_read_by(mesh: &Shader, t: &Translated, code: &[u8], pixel: Option<&[u8]>
     Some(Arc::from(dxil))
 }
 
+/// TENSOR: how many words of two halves a mesh program that stores `floats` components for each of up to `vertices`
+/// vertices needs for one more of its groups to run at a time on a GeForce with 48 KB for them (as a GTX 1650
+/// has: a group takes the room of one component more than it stores). From 48 components on one group runs, from 32
+/// on two. For three and four the words cost what they brought, and other counts of vertices were not measured.
+fn words_wanted(floats: u32, vertices: u32) -> u8 {
+    match floats {
+        _ if vertices.next_multiple_of(32) != 128 => 0,
+        48.. => u8::try_from(floats - 47).unwrap_or(0),
+        32..=47 => (floats - 31) as u8,
+        _ => 0,
+    }
+}
+
+/// TENSOR: what to ask the translator for so that mesh program `mesh` stores two halves in a word where pixel program
+/// `pixel` can take them apart (their host code; [`larp_shader::emit::ReadOutput::words`]), if fewer components would
+/// let more groups run ([`words_wanted`]).
+fn halves_to_ask(mesh: &[u8], pixel: &[u8]) -> Option<Vec<larp_shader::emit::ReadOutput>> {
+    use larp_shader::emit::ReadOutput;
+    use larp_shader::{Container, FourCC};
+    let OutputsRead { mut read, unstored: 0, .. } = outputs_read(mesh, Some(pixel))? else { return None };
+    let (first, second) = (Container::parse(mesh).ok()?, Container::parse(pixel).ok()?);
+    let outputs = parse_dxbc_sig(first.part(FourCC::OSG1)?.data)?;
+    let inputs = parse_dxbc_sig(second.part(FourCC::ISG1)?.data)?;
+    let of_system: u32 = outputs.iter().filter(|o| o.sys_val != 0).map(|o| o.mask.count_ones()).sum();
+    let floats = of_system + read.iter().map(|r| r.mask.count_ones()).sum::<u32>();
+    let words = words_wanted(floats, larp_shader::emit::most_vertices(mesh)?);
+    if words == 0 {
+        return None;
+    }
+    let plain = larp_shader::emit::plain_inputs(pixel)?;
+    let mut halves = Vec::new();
+    for r in &read {
+        let input = inputs.iter().find(|i| i.sys_val == 0 && i.index == r.index && i.name.eq_ignore_ascii_case(r.name.as_bytes()))?;
+        let here = plain.iter().filter(|p| p.0 == input.register).fold(0, |all, p| all | p.1);
+        let mask = r.mask & input.mask & here;
+        if mask != 0 {
+            halves.push(ReadOutput { mask, ..r.clone() }.as_halves());
+        }
+    }
+    if halves.iter().map(|h| h.mask.count_ones()).sum::<u32>() < 2 * u32::from(words) {
+        return None;
+    }
+    let rows = outputs.iter().chain(&inputs).map(|e| e.register).filter(|&r| r != u32::MAX);
+    let row = rows.max()? + 1;
+    read.extend(halves);
+    read.push(ReadOutput::words(row, words));
+    Some(read)
+}
+
+/// TENSOR: what to ask the translator for so that a pixel program reads what the mesh program made for `ask`
+/// ([`halves_to_ask`]) stores in words (`mesh`: its host code). None where it stores none.
+fn halves_stored(mesh: &[u8], ask: &[larp_shader::emit::ReadOutput]) -> Option<Vec<larp_shader::emit::ReadOutput>> {
+    use larp_shader::emit::{PACKED_INDEX, ReadOutput};
+    let container = larp_shader::Container::parse(mesh).ok()?;
+    let outputs = parse_dxbc_sig(container.part(larp_shader::FourCC::OSG1)?.data)?;
+    let (words, list) = ask.split_last()?;
+    let of = |name: &str, index: u32| outputs.iter().find(move |o| o.sys_val == 0 && o.index == index && o.name.eq_ignore_ascii_case(name.as_bytes()));
+    of("TEXCOORD", PACKED_INDEX).filter(|o| o.register == words.index)?;
+    let mut packed = Vec::new();
+    for r in list {
+        // (An entry says what is read, or, under another name, what of it may be packed.)
+        let stored = of(&r.name, r.index).map_or(0, |o| o.mask & !o.rw_mask);
+        let gone = ReadOutput { mask: r.mask & !stored, ..r.clone() }.as_halves();
+        if gone.mask != 0 && list.iter().any(|l| l.name == gone.name && l.index == gone.index && l.mask & gone.mask == gone.mask) {
+            packed.push(gone);
+        }
+    }
+    if packed.iter().map(|p| p.mask.count_ones()).sum::<u32>() != 2 * u32::from(words.mask) {
+        return None;
+    }
+    packed.push(words.clone());
+    Some(packed)
+}
+
+/// TENSOR: what to ask the translator for so that mesh program `mesh` hands on by `plan` (`larp_shader::emit::meaning`)
+/// what pixel program `pixel` reads of it (their host code), the plan last: that alone for the second.
+fn meaning_to_ask(mesh: &[u8], pixel: &[u8], plan: &str) -> Option<Vec<larp_shader::emit::ReadOutput>> {
+    use larp_shader::{Container, FourCC};
+    let OutputsRead { mut read, unstored: 0, .. } = outputs_read(mesh, Some(pixel))? else { return None };
+    let (first, second) = (Container::parse(mesh).ok()?, Container::parse(pixel).ok()?);
+    let outputs = parse_dxbc_sig(first.part(FourCC::OSG1)?.data)?;
+    let inputs = parse_dxbc_sig(second.part(FourCC::ISG1)?.data)?;
+    let rows = outputs.iter().chain(&inputs).map(|e| e.register).filter(|&r| r != u32::MAX);
+    read.push(larp_shader::emit::ReadOutput::meant(rows.max()? + 1, plan)?);
+    Some(read)
+}
+
+/// TENSOR: the code of a mesh program and its pixel program (each with its translation and that one's code) that hand
+/// some components on packed, so that more groups of the first run at a time: by what they mean where the pair has a
+/// plan for that ([`meaning_to_ask`]; not with `LARP_MESH_MEANT=0`), else two in a word, as halves
+/// ([`halves_to_ask`]). None, and the pipeline is as ever, where that would let no more run or the program has not
+/// the halves for it; for replacements; on another card than a GeForce (what is known of the room for
+/// outputs is known of those), or one that gives pixel programs no barycentrics; for a program no timed run saw at work
+/// (`larp_shader::emit::may_pack`); and with `LARP_MESH_PACK=0`.
+fn codes_packed(mesh: (&Shader, &Translated, &[u8]), pixel: (&Shader, &Translated, &[u8])) -> Option<[Arc<[u8]>; 2]> {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_MESH_PACK").map_or(true, |v| v.trim() != "0"));
+    let ours = mesh.1.replaced || pixel.1.replaced;
+    let may = !ours && *ON && larp_shader::emit::host_nvidia() && larp_shader::emit::may_pack(&mesh.0.container);
+    if !may || !host()?.barycentrics() {
+        return None;
+    }
+    static MEANT: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_MESH_MEANT").map_or(true, |v| v.trim() != "0"));
+    let made = |shader: &Shader, t: &Translated, ask: &[larp_shader::emit::ReadOutput]| {
+        let mut made = crate::shader_cache::host_shader_read_by(&shader.container, ask).ok()?;
+        let dxil = std::mem::take(&mut made.dxil);
+        bound_by(&made, &t.host).then(|| Arc::<[u8]>::from(dxil))
+    };
+    // (The second has to read just what the first stores: one that could not be made so is the translation as ever.)
+    let fit = |first: &[u8], second: &[u8]| outputs_read(first, Some(second)).is_some_and(|r| (r.unread, r.unstored) == (0, 0));
+    let count = |words: Option<&larp_shader::emit::ReadOutput>| {
+        PACKED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PACKED[1].fetch_add(words.map_or(0, |words| words.mask.into()), std::sync::atomic::Ordering::Relaxed);
+    };
+    if *MEANT && let Some(plan) = larp_shader::emit::meaning(&mesh.0.container, &pixel.0.container) {
+        let by_plan = || {
+            let ask = meaning_to_ask(mesh.2, pixel.2, plan)?;
+            let first = made(mesh.0, mesh.1, &ask)?;
+            let second = made(pixel.0, pixel.1, std::slice::from_ref(ask.last()?))?;
+            fit(&first, &second).then(|| (count(ask.last()), [first, second]).1)
+        };
+        if let Some(both) = by_plan() {
+            return Some(both);
+        }
+        tracing::warn!(mesh = %mesh.0.hash, pixel = %pixel.0.hash, "host pipeline: a plan for what a pair hands on does not fit");
+    }
+    let ask = halves_to_ask(mesh.2, pixel.2)?;
+    let first = made(mesh.0, mesh.1, &ask)?;
+    let stored = halves_stored(&first, &ask)?;
+    let second = made(pixel.0, pixel.1, &stored)?;
+    if !fit(&first, &second) {
+        return None;
+    }
+    count(stored.last());
+    Some([first, second])
+}
+
+/// TENSOR: our own code for a mesh program and its pixel program together ([`crate::shader_replace::pair`]), with
+/// few enough components between them for more groups to run at a time. For what [`codes_packed`] is for, and where
+/// neither has a replacement of its own; what the second reads the first has to store, in the same places. (What the
+/// second takes a vertex at a time dxc does not list as read, so nothing is said of what it leaves unread.)
+fn codes_of_pair(mesh: (&Shader, &Translated), pixel: (&Shader, &Translated)) -> Option<[Arc<[u8]>; 2]> {
+    if mesh.1.replaced || pixel.1.replaced || !larp_shader::emit::host_nvidia() || !host()?.barycentrics() {
+        return None;
+    }
+    let [first, second] =
+        crate::shader_replace::pair((&mesh.0.hash, &mesh.1.host), (&pixel.0.hash, &pixel.1.host))?;
+    if outputs_read(first, Some(second)).is_none_or(|r| r.unstored > 0) {
+        tracing::warn!(mesh = %mesh.0.hash, pixel = %pixel.0.hash, "host pipeline: the two programs of a pair do not fit");
+        return None;
+    }
+    OWN_PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some([first.into(), second.into()])
+}
+
+/// TENSOR: the pipelines made of a pair of our own ([`codes_of_pair`]). Read by the "host pipelines: all made" line.
+pub(crate) static OWN_PAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// TENSOR: the pipelines whose programs hand halves on two in a word ([`codes_packed`]), and those words in all of them.
+/// Read by the "host pipelines: all made" line.
+pub(crate) static PACKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// TENSOR: the pipelines whose mesh program stores less than it did ([`code_read_by`]), the components
 /// left out in all of them, and the pipelines where they could not be. Read by the "host pipelines: all
 /// made" line.
@@ -712,6 +918,9 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// TENSOR: the root parameter with the title's table of instance buffers, where the program picks its textures by the
+    /// numbers in a row of one of them (`crate::pictures`).
+    pub(crate) rows: Option<u8>,
 }
 
 /// One table of a [`Plan`].
@@ -771,7 +980,7 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let tables = slots
+        let tables: Vec<TablePlan> = slots
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
@@ -821,7 +1030,18 @@ impl Plan {
                 }
             })
             .collect();
+        let rows = host
+            .user_data
+            .iter()
+            .find(|u| u.index == crate::pictures::TABLE && u.root == RootType::Table)
+            .filter(|_| host.user_data.iter().any(|u| u.index == crate::pictures::ROW))
+            .map(|u| u.slot)
+            .filter(|&slot| {
+                let named = |t: &TablePlan| t.named.get(crate::pictures::ROWS as usize).is_some_and(Option::is_some);
+                tables.iter().any(|t| t.slot == slot && named(t))
+            });
         Plan {
+            rows,
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -851,6 +1071,70 @@ impl Stage {
     }
 }
 
+/// Serializes the first `SetPipelineState` of each host PSO across threads
+/// (vodka #2656, HombaGay420, by AURA ef5232c).
+///
+/// With deferred lists several translation threads can bind the same new PSO
+/// at the same moment. On NVIDIA drivers (seen by others on 621.24 and 621.47,
+/// RTX 3080 to RTX 5050) two such first binds have faulted together on one
+/// driver object: `nvwgf2umx.dll` reads `0x444` from a null pointer, or the
+/// driver fast-fails (0xC0000409) a moment later. D3D12 allows the overlap; the
+/// driver presumably finishes per-PSO work on its first bind and does not
+/// guard that against a second thread. One thread now binds first while the
+/// others for that PSO wait; every later bind skips the lock after one load of
+/// the flag. The locks are striped by PSO address so first binds of different
+/// PSOs mostly still run in parallel. `LARP_PSO_FIRST_BIND_LOCK=0` turns this
+/// off.
+#[derive(Default)]
+pub(crate) struct FirstBind(AtomicBool);
+
+/// Lock stripes for [`FirstBind`]: a power of two.
+const FIRST_BIND_STRIPES: usize = 64;
+
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] = [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+fn first_bind_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| first_bind_lock_of(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
+}
+
+/// On unless the variable is `0`, `off`, `false` or `no`.
+fn first_bind_lock_of(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+/// The stripe for the object at `key`: its low bits are alignment, so the
+/// address is mixed before the stripe is taken of it.
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    /// Runs `bind` for the object at `key`: under its stripe's lock until a
+    /// first bind of it has returned, then without any lock.
+    #[inline]
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        // (Acquire, a plain load on x86-64: whatever the finished first bind
+        // did happens before ours.)
+        if self.0.load(Ordering::Acquire) || !first_bind_lock() {
+            return bind();
+        }
+        self.run_locked(key, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        // `SetPipelineState` returns nothing and does not call back into the
+        // layer, so a poisoned stripe guards nothing broken.
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        self.0.store(true, Ordering::Release);
+        result
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -861,6 +1145,10 @@ pub(crate) struct HostPipeline {
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
     pub(crate) root_unk: Option<windows::core::IUnknown>,
+    /// Whether any thread has bound `pso` yet.
+    first_bind: FirstBind,
+    /// Whether it is one of those shaded coarser.
+    pub(crate) coarse: crate::coarse::Known,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -890,8 +1178,90 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
-    /// TENSOR: the state with the other code of its programs, for the bench (`crate::shader_replace::SECOND`).
-    second: Option<(ID3D12PipelineState, Option<windows::core::IUnknown>)>,
+    /// TENSOR: the states with the other code of its programs, by its set, for the bench
+    /// (`crate::shader_replace::SECOND`); none in a run that compares nothing.
+    second: Option<&'static Seconds>,
+}
+
+/// TENSOR: a state with the code of one set in place of its programs' own.
+struct Second {
+    set: usize,
+    pso: ID3D12PipelineState,
+    unk: Option<windows::core::IUnknown>,
+    first: FirstBind,
+}
+
+/// TENSOR: a pipeline's second states and what they are made of, for the whole run: when the code is read again
+/// ([`seconds_again`]) new states take their place. The old ones are not freed, a list may run them yet.
+pub(crate) struct Seconds {
+    shaders: Vec<Arc<Shader>>,
+    graphics: Option<Arc<GraphicsState>>,
+    root: ID3D12RootSignature,
+    now: std::sync::atomic::AtomicPtr<Vec<Second>>,
+}
+
+// SAFETY: device objects any thread may use, as those of `HostPipeline`, and values nothing changes.
+unsafe impl Send for Seconds {}
+// SAFETY: as above; `now` points at states that are whole and stay.
+unsafe impl Sync for Seconds {}
+
+/// Those of all pipelines made in this run.
+static SECONDS: Mutex<Vec<&'static Seconds>> = Mutex::new(Vec::new());
+
+impl Seconds {
+    fn all(&self) -> &'static [Second] {
+        // SAFETY: null or a leaked, finished list (`make`).
+        unsafe { self.now.load(Ordering::Acquire).as_ref() }.map_or(&[], |all| all)
+    }
+
+    /// The state of the set that is turned on, if one is and the pipeline has code of it.
+    fn on(&self) -> Option<&'static Second> {
+        self.all().iter().find(|second| crate::shader_replace::SECOND[second.set].on())
+    }
+
+    /// Makes the states of `sets` anew, beside those of the others: how many were made, and how many the host refused.
+    fn make(&self, sets: &[usize]) -> [usize; 2] {
+        let kept = self.all().iter().filter(|second| !sets.contains(&second.set));
+        let mut all: Vec<Second> = kept
+            .map(|s| Second { set: s.set, pso: s.pso.clone(), unk: s.unk.clone(), first: FirstBind::default() })
+            .collect();
+        let (mut count, there) = ([0; 2], crate::shader_replace::second_sets(self.shaders.iter().map(|s| (&*s.hash, s.stage))));
+        for &set in sets.iter().filter(|set| there.contains(set)) {
+            let made = crate::shader_replace::making_second(set, || {
+                HostPipeline::build(&self.shaders, self.graphics.as_deref(), false, false, true)
+            });
+            tracing::info!(shaders = ?self.shaders, set, made = made.is_some(), "a second state to compare with");
+            // (Its bindings are the first one's: the same root signature.)
+            let made = made.filter(|made| made.root == self.root);
+            count[usize::from(made.is_none())] += 1;
+            all.extend(made.map(|made| Second { set, pso: made.pso, unk: made.pso_unk, first: made.first_bind }));
+        }
+        self.now.store(Box::into_raw(Box::new(all)), Ordering::Release);
+        count
+    }
+}
+
+/// Makes the second states anew whose code `changed` (set, hash, stage) says is new, gone or other, on four threads:
+/// how many were made, and how many the host refused.
+pub(crate) fn seconds_again(changed: impl Fn(usize, &str, &str) -> bool + Sync) -> [usize; 2] {
+    let all = SECONDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let sets = |s: &Seconds| -> Vec<usize> {
+        (0..crate::shader_replace::SECOND.len()).filter(|&set| s.shaders.iter().any(|p| changed(set, &p.hash, p.stage))).collect()
+    };
+    let work: Vec<_> = all.into_iter().map(|s| (s, sets(s))).filter(|(_, sets)| !sets.is_empty()).collect();
+    let (next, count) = (std::sync::atomic::AtomicUsize::new(0), Mutex::new([0; 2]));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some((s, sets)) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let made = s.make(sets);
+                    let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
+                    *count = [count[0] + made[0], count[1] + made[1]];
+                }
+            });
+        }
+    });
+    count.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -970,6 +1340,7 @@ impl HostPipeline {
         lines.of(&self.root);
         lines.of(&self.pso_unk);
         lines.of(&self.root_unk);
+        lines.of(&self.first_bind);
         lines.of(&self.second);
         lines.of(&self.stages[..]);
         for stage in &self.stages {
@@ -980,22 +1351,30 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let mut made = Self::build(shaders, g, quad, false, true)?;
-        if !quad && shaders.iter().any(|s| crate::shader_replace::has_second(&s.hash, s.stage)) {
-            let second = crate::shader_replace::making_second(|| Self::build(shaders, g, quad, false, true));
-            tracing::info!(?shaders, made = second.is_some(), "a second state to compare with");
-            // (Its bindings are the first one's: the same root signature.)
-            made.second = second.filter(|second| second.root == made.root).map(|second| (second.pso, second.pso_unk));
+    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&Arc<GraphicsState>>, quad: bool) -> Option<HostPipeline> {
+        let mut made = Self::build(shaders, g.map(|g| &**g), quad, false, true)?;
+        if !quad && crate::shader_replace::compares() {
+            let seconds: &'static Seconds = Box::leak(Box::new(Seconds {
+                shaders: shaders.to_vec(),
+                graphics: g.cloned(),
+                root: made.root.clone(),
+                now: Default::default(),
+            }));
+            SECONDS.lock().unwrap_or_else(|e| e.into_inner()).push(seconds);
+            let sets = crate::shader_replace::second_sets(shaders.iter().map(|s| (&*s.hash, s.stage)));
+            if !sets.is_empty() {
+                seconds.make(&sets);
+            }
+            made.second = Some(seconds);
         }
         Some(made)
     }
 
-    /// The state the card runs now, and the same pre-cast.
-    pub(crate) fn now(&self) -> (&ID3D12PipelineState, Option<&windows::core::IUnknown>) {
-        match &self.second {
-            Some((pso, unk)) if crate::shader_replace::SECOND.on() => (pso, unk.as_ref()),
-            _ => (&self.pso, self.pso_unk.as_ref()),
+    /// The state the card runs now, the same pre-cast, and the turn its first bind takes.
+    pub(crate) fn now(&self) -> (&ID3D12PipelineState, Option<&windows::core::IUnknown>, &FirstBind) {
+        match self.second.and_then(Seconds::on) {
+            Some(second) => (&second.pso, second.unk.as_ref(), &second.first),
+            None => (&self.pso, self.pso_unk.as_ref(), &self.first_bind),
         }
     }
 
@@ -1106,9 +1485,25 @@ impl HostPipeline {
                 );
                 return Self::build(shaders, g, quad, true, rooted);
             }
-            if (rooted || !reads_records(ms, false))
-                && let Some(less) = code_read_by(ms, t, code, pixel)
-            {
+            let whole = rooted || !reads_records(ms, false);
+            // TENSOR: and hands the pixel program two halves in a word where that lets more of its groups run, or
+            // the two are our own for that.
+            let packed = match (find("pixel"), pixel) {
+                (Some(ps), Some(read_by))
+                    if whole
+                        && !quad
+                        && (rooted || !reads_records(ps, false))
+                        && crate::shader_replace::second_code(&ps.hash, ps.stage).is_none() =>
+                {
+                    let read = translation(ps, false, fallback)?;
+                    codes_of_pair((ms, t), (ps, read)).or_else(|| codes_packed((ms, t, code), (ps, read, read_by)))
+                }
+                _ => None,
+            };
+            if let Some([first, second]) = packed {
+                dxils[0] = Some(first);
+                dxils[1] = Some(second);
+            } else if whole && let Some(less) = code_read_by(ms, t, code, pixel) {
                 dxils[0] = Some(less);
             }
         }
@@ -1443,6 +1838,8 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                first_bind: FirstBind::default(),
+                coarse: Default::default(),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1525,6 +1922,8 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                first_bind: FirstBind::default(),
+                coarse: Default::default(),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1683,6 +2082,8 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
+            first_bind: FirstBind::default(),
+            coarse: Default::default(),
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
@@ -2146,6 +2547,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_bind_lock_is_on_unless_turned_off() {
+        for raw in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
+            assert!(first_bind_lock_of(raw), "{raw:?}");
+        }
+        for raw in [Some("0"), Some(" off\r"), Some("FALSE"), Some("No")] {
+            assert!(!first_bind_lock_of(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn first_bind_stripes_spread_aligned_addresses() {
+        let used: std::collections::HashSet<usize> =
+            (0..256usize).map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
+        assert!(used.iter().all(|&s| s < FIRST_BIND_STRIPES));
+        assert!(used.len() > FIRST_BIND_STRIPES / 2, "{} stripes used", used.len());
+    }
+
+    #[test]
+    fn first_binds_of_one_pso_never_overlap_and_later_binds_skip_the_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let first = FirstBind::default();
+        let inside = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let key = 0x7ff0_1234_5670;
+        let bind = || {
+            let now = inside.fetch_add(1, SeqCst) + 1;
+            most.fetch_max(now, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            inside.fetch_sub(1, SeqCst);
+        };
+        // Threads that find the state unbound, as those of one stripe do that wait for its turn.
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| first.run_locked(key, bind));
+            }
+        });
+        assert!(first.0.load(SeqCst));
+        assert_eq!(most.load(SeqCst), 1, "first binds overlapped");
+        // Once a bind has finished, others run side by side, even while the
+        // stripe is held (here by this thread).
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap();
+        assert_eq!(first.run(key, || 7), 7);
+    }
+
+    #[test]
     fn dual_source_blending_disables_unused_independent_targets() {
         let mut g = GraphicsState::default();
         g.targets.NumRenderTargets = 1;
@@ -2393,6 +2839,40 @@ mod tests {
         assert_eq!(outputs_read(&dxbc_container(&[]), None), None);
     }
 
+    #[test]
+    fn words_are_wanted_where_one_more_group_runs() {
+        let wanted = |floats| words_wanted(floats, 128);
+        assert_eq!([31, 32, 33, 47, 48, 49, 56].map(wanted), [0, 1, 2, 16, 1, 2, 9]);
+        assert_eq!([words_wanted(49, 64), words_wanted(49, 126)], [0, 2]);
+    }
+
+    #[test]
+    fn the_pixel_program_is_asked_for_what_the_mesh_program_packed() {
+        use larp_shader::emit::{PACKED_INDEX, ReadOutput};
+        let read = |index, mask| ReadOutput { name: "TEXCOORD".into(), index, mask };
+        let ask = [read(0, 0xf), read(1, 0x7), read(0, 0xf).as_halves(), read(1, 0x3).as_halves(), ReadOutput::words(5, 2)];
+        // (Registers are the places in the list: the words are in the sixth.)
+        let mesh = |first: u8, second: u8, words: u8| {
+            let none = (&b"SV_Position"[..], 0, 1, 0xf, 0);
+            dxbc_container(&[(
+                *b"OSG1",
+                sig_part(&[
+                    none,
+                    (b"TEXCOORD", 0, 0, 0xf, first),
+                    (b"TEXCOORD", 1, 0, 0x7, second),
+                    none,
+                    none,
+                    (b"TEXCOORD", PACKED_INDEX, 0, words, 0),
+                ]),
+            )])
+        };
+        let stored = |mesh: &[u8]| halves_stored(mesh, &ask);
+        assert_eq!(stored(&mesh(0xe, 0x1, 3)), Some(vec![read(0, 0xe).as_halves(), read(1, 0x1).as_halves(), ReadOutput::words(5, 2)]));
+        // Fewer or more gone than two for each word, one gone that was not to be packed, and no words at all.
+        assert_eq!([stored(&mesh(0xe, 0, 3)), stored(&mesh(0xf, 0x1, 3)), stored(&mesh(0x7, 0x4, 3))], [None, None, None]);
+        assert_eq!(stored(&dxbc_container(&[(*b"OSG1", sig_part(&[(b"TEXCOORD", 0, 0, 0xf, 0)]))])), None);
+    }
+
     /// The title's programs and pipelines as a run listed them (`super::super::created`: the folder
     /// `LARP_KNOWN_PIPELINES` names).
     struct LocalList {
@@ -2532,10 +3012,40 @@ mod tests {
         println!("{seen} pipelines: {full} root signatures of more than 64 dwords, the most {} ({} stages with the root view): {:x?}", most.0, most.1, most.2);
     }
 
+    /// Of a local list's pixel programs, the road's and one in thirty of the others, those of which it is known what textures
+    /// they pick by number (`Plan::rows`, `crate::pictures`).
+    #[test]
+    #[ignore = "looks through a local list's programs (LARP_KNOWN_PIPELINES)"]
+    fn the_local_list_s_rows_are_found() {
+        let LocalList { programs: by, pipelines, .. } = LocalList::read();
+        let mut uses = std::collections::BTreeMap::<u64, usize>::new();
+        pipelines.iter().flatten().filter(|(stage, _)| *stage == 1).for_each(|(_, hash)| *uses.entry(*hash).or_default() += 1);
+        let (mut known, mut of_all) = ([0; 2], [0; 2]);
+        for (n, (hash, uses)) in uses.into_iter().enumerate() {
+            let road = crate::coarse::ROAD_PROGRAMS.contains(&format!("{hash:016x}").as_str());
+            let Some(container) = by.get(&hash).filter(|_| road || n % 30 == 0) else { continue };
+            let Ok(host) = larp_shader::emit::translate(container) else { continue };
+            let programs = larp_shader::Container::parse(container).ok().and_then(|c| {
+                larp_shader::native_programs(c.part(larp_shader::FourCC::DXIL)?.data).ok()
+            });
+            let t = crate::pipeline::native_half(host, programs.unwrap_or_default());
+            let (rows, name) = (Plan::of(&t).rows, format!("{hash:016x}"));
+            of_all = [of_all[0] + 1, of_all[1] + uses];
+            known = if rows.is_some() { [known[0] + 1, known[1] + uses] } else { known };
+            if road {
+                println!("the road's {name}, in {uses} pipelines: {rows:?}");
+                assert!(rows.is_some(), "{name}");
+            }
+        }
+        println!("known of {} programs of {}, in {} pipelines of {}", known[0], of_all[0], known[1], of_all[1]);
+        assert_ne!(known[0], 0);
+    }
+
     /// Writes the translations of the programs `LARP_DUMP_PROGRAMS` names (`<16 hex digits>` or
     /// `<16 hex digits>.<stage>`, by spaces or commas) under this process' switches into the folder
     /// `LARP_DUMP_TO`, as `<hash>.<stage>.dxil`: what `LARP_SHADER_AB` takes. The programs are
-    /// [`LocalList`]'s.
+    /// [`LocalList`]'s. A mesh program named with pixel programs, `<mesh>:<pixel>+<pixel>`, stores only what one of
+    /// those reads.
     #[test]
     #[ignore = "writes translations of a local list's programs (LARP_KNOWN_PIPELINES, LARP_DUMP_PROGRAMS, LARP_DUMP_TO)"]
     fn the_local_list_writes_its_translations() {
@@ -2545,12 +3055,31 @@ mod tests {
         let names = std::env::var("LARP_DUMP_PROGRAMS").expect("LARP_DUMP_PROGRAMS names programs");
         std::fs::create_dir_all(&to).unwrap();
         for name in names.split([' ', ',']).filter(|n| !n.is_empty()) {
+            let (name, pixels) = name.split_once(':').unwrap_or((name, ""));
             let hash = u64::from_str_radix(name.split('.').next().unwrap(), 16).unwrap();
             let Some(container) = list.programs.get(&hash) else {
                 println!("{name}: not in the list");
                 continue;
             };
-            match larp_shader::emit::translate(container) {
+            let mut made = larp_shader::emit::translate(container);
+            let (mut read, mut unread) = (Vec::<larp_shader::emit::ReadOutput>::new(), u32::MAX);
+            for pixel in pixels.split('+').filter(|p| !p.is_empty()) {
+                let pixel = list.programs.get(&u64::from_str_radix(pixel, 16).unwrap()).map(|c| larp_shader::emit::translate(c));
+                let (Ok(mesh), Some(Ok(pixel))) = (&made, pixel) else { panic!("{name}: a pixel program does not translate") };
+                let of = outputs_read(&mesh.dxil, Some(&pixel.dxil)).expect("the two fit");
+                unread = unread.min(of.unread);
+                for one in of.read {
+                    match read.iter_mut().find(|r| (&r.name, r.index) == (&one.name, one.index)) {
+                        Some(known) => known.mask |= one.mask,
+                        None => read.push(one),
+                    }
+                }
+            }
+            if !matches!(unread, 0 | u32::MAX) {
+                made = larp_shader::emit::translate_read_by(container, &read);
+                println!("{hash:016x}: {unread} components stored that none of its pixel programs reads, at most");
+            }
+            match made {
                 Ok(t) => {
                     let stage = match t.stage {
                         HwStage::Ps => "pixel",
@@ -2663,6 +3192,156 @@ mod tests {
         assert_eq!(unfit, 0);
     }
 
+    /// The pipelines of [`LocalList`] whose mesh programs would run one more group at a time with a few components
+    /// fewer: how many can hand halves on two in a word, that both programs bind as before and fit each other, and that
+    /// dxil.dll takes them. With `LARP_DUMP_TO=<folder>` each such pair is written there as `<mesh>-<pixel>.<stage>.dxil`.
+    #[test]
+    #[ignore = "reads a local list of the title's pipelines (LARP_KNOWN_PIPELINES=<its folder>)"]
+    fn the_local_list_packs_its_halves() {
+        use larp_shader::emit::{self, HostShader};
+        use std::sync::Mutex;
+        let LocalList { programs: by, pipelines, part: (k, n) } = LocalList::read();
+        let to = std::env::var_os("LARP_DUMP_TO").map(std::path::PathBuf::from);
+        let of = |stages: &[(u8, u64)], stage| stages.iter().find(|s| s.0 == stage).map(|s| s.1);
+        let pairs: std::collections::BTreeSet<(u64, u64)> =
+            pipelines.iter().filter_map(|stages| Some((of(stages, 7)?, of(stages, 1)?))).collect();
+        let pairs: Vec<_> = pairs.into_iter().filter(|p| by.get(&p.0).is_some_and(|c| emit::may_pack(c))).skip(k).step_by(n).collect();
+        // (Pairs looked at, those with too many components, of them those asked for words, and those made.)
+        let counts = Mutex::new(([0u64; 4], Vec::new()));
+        on_all_threads(&pairs, |&(mesh, pixel), refused| {
+            let translate = |hash: u64| by.get(&hash).and_then(|c| emit::translate(c).ok());
+            let (Some(first), Some(second)) = (translate(mesh), translate(pixel)) else { return };
+            let add = |i: usize| counts.lock().unwrap().0[i] += 1;
+            add(0);
+            let what = format!("mesh {mesh:016x} pixel {pixel:016x}");
+            let Some(read) = outputs_read(&first.dxil, Some(&second.dxil)) else { return };
+            let container = larp_shader::Container::parse(&first.dxil).unwrap();
+            let outputs = parse_dxbc_sig(container.part(larp_shader::FourCC::OSG1).unwrap().data).unwrap();
+            let system: u32 = outputs.iter().filter(|o| o.sys_val != 0).map(|o| o.mask.count_ones()).sum();
+            let floats = system + read.read.iter().map(|r| r.mask.count_ones()).sum::<u32>();
+            if words_wanted(floats, emit::most_vertices(&first.dxil).unwrap()) == 0 {
+                return;
+            }
+            add(1);
+            let none = |why: &str| counts.lock().unwrap().1.push(format!("{what}: {floats} components, {why}"));
+            let Some(ask) = halves_to_ask(&first.dxil, &second.dxil) else { return none("too few that may be halves") };
+            add(2);
+            let less = emit::translate_read_by(&by[&mesh], &ask).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let Some(stored) = halves_stored(&less.dxil, &ask) else { return none("too few halves") };
+            let reads = emit::translate_read_by(&by[&pixel], &stored).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for (made, was) in [(&less, &first), (&reads, &second)] {
+                assert!(bound_by(&HostShader { dxil: Vec::new(), ..made.clone() }, was), "{what}");
+                let why = refused(&made.dxil);
+                assert!(why.is_none() || why == refused(&was.dxil), "{what}: {why:?}");
+            }
+            let left = outputs_read(&less.dxil, Some(&reads.dxil)).unwrap_or_else(|| panic!("{what}: they do not fit"));
+            assert_eq!((left.unread, left.unstored), (0, 0), "{what}");
+            let now = system + left.read.iter().map(|r| r.mask.count_ones()).sum::<u32>();
+            assert!(now == 47 || now == 31, "{what}: {now} components");
+            if let Some(to) = &to {
+                std::fs::write(to.join(format!("{mesh:016x}-{pixel:016x}.mesh.dxil")), &less.dxil).unwrap();
+                std::fs::write(to.join(format!("{mesh:016x}-{pixel:016x}.pixel.dxil")), &reads.dxil).unwrap();
+            }
+            add(3);
+        });
+        let ([seen, many, asked, made], mut left) = counts.into_inner().unwrap();
+        left.sort();
+        println!("{}", left.join("\n"));
+        println!("{seen} pairs: {many} with too many components, {asked} asked for words, {made} have them");
+        assert!(made > 0);
+    }
+
+    /// The pairs that have a plan for what they hand on (`larp_shader::emit::meaning`) and are in [`LocalList`]: each is
+    /// made by it, both programs bind as before and fit each other, the first lets one more group run, and dxil.dll takes
+    /// them. With `LARP_DUMP_TO=<folder>` each pair is written there as `<mesh>-<pixel>.<stage>.dxil`.
+    #[test]
+    #[ignore = "reads a local list of the title's pipelines (LARP_KNOWN_PIPELINES=<its folder>)"]
+    fn the_local_list_packs_by_meaning() {
+        use larp_shader::emit::{self, HostShader};
+        let LocalList { programs: by, pipelines, .. } = LocalList::read();
+        let to = std::env::var_os("LARP_DUMP_TO").map(std::path::PathBuf::from);
+        let of = |stages: &[(u8, u64)], stage| stages.iter().find(|s| s.0 == stage).map(|s| s.1);
+        let pairs: std::collections::BTreeSet<(u64, u64)> =
+            pipelines.iter().filter_map(|stages| Some((of(stages, 7)?, of(stages, 1)?))).collect();
+        let plan = |p: &(u64, u64)| emit::meaning(by.get(&p.0)?, by.get(&p.1)?).map(|plan| (p.0, p.1, plan));
+        let pairs: Vec<_> = pairs.iter().filter_map(plan).collect();
+        let said = std::sync::Mutex::new(Vec::new());
+        on_all_threads(&pairs, |&(mesh, pixel, plan), refused| {
+            let what = format!("mesh {mesh:016x} pixel {pixel:016x}");
+            let translate = |hash: u64| emit::translate(&by[&hash]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (first, second) = (translate(mesh), translate(pixel));
+            let ask = meaning_to_ask(&first.dxil, &second.dxil, plan).unwrap_or_else(|| panic!("{what}: no list"));
+            let less = emit::translate_read_by(&by[&mesh], &ask).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let reads = emit::translate_read_by(&by[&pixel], &ask[ask.len() - 1..]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for (made, was) in [(&less, &first), (&reads, &second)] {
+                assert!(bound_by(&HostShader { dxil: Vec::new(), ..made.clone() }, was), "{what}");
+                let why = refused(&made.dxil);
+                assert!(why.is_none() || why == refused(&was.dxil), "{what}: {why:?}");
+            }
+            let left = outputs_read(&less.dxil, Some(&reads.dxil)).unwrap_or_else(|| panic!("{what}: they do not fit"));
+            assert_eq!((left.unread, left.unstored), (0, 0), "{what}");
+            let container = larp_shader::Container::parse(&first.dxil).unwrap();
+            let outputs = parse_dxbc_sig(container.part(larp_shader::FourCC::OSG1).unwrap().data).unwrap();
+            let system: u32 = outputs.iter().filter(|o| o.sys_val != 0).map(|o| o.mask.count_ones()).sum();
+            let count = |of: &[emit::ReadOutput]| system + of.iter().map(|r| r.mask.count_ones()).sum::<u32>();
+            let (was, now) = (count(&ask[..ask.len() - 1]), count(&left.read));
+            assert!([47, 31, 23].iter().any(|&most| now <= most && was > most), "{what}: {now} components for {was}");
+            if let Some(to) = &to {
+                std::fs::write(to.join(format!("{mesh:016x}-{pixel:016x}.mesh.dxil")), &less.dxil).unwrap();
+                std::fs::write(to.join(format!("{mesh:016x}-{pixel:016x}.pixel.dxil")), &reads.dxil).unwrap();
+            }
+            said.lock().unwrap().push(format!("{what}: {now} components for {was}"));
+        });
+        let mut said = said.into_inner().unwrap();
+        said.sort();
+        println!("{}", said.join("\n"));
+        assert!(!said.is_empty());
+    }
+
+    /// Writes the pairs `LARP_DUMP_PAIRS` names (`<mesh>:<pixel>`, by spaces) into the folder `LARP_DUMP_TO` both ways: by
+    /// their plan (`larp_shader::emit::meaning`) into `<n>-new`, and as they are without one, in halves or just with less
+    /// stored, into `<n>-old`. The files are named as `LARP_SHADER_AB` takes them, so a pair's two ways are timed in one place.
+    #[test]
+    #[ignore = "writes translations of a local list's pairs (LARP_KNOWN_PIPELINES, LARP_DUMP_PAIRS, LARP_DUMP_TO)"]
+    fn the_local_list_writes_pairs_both_ways() {
+        use larp_shader::emit::{self, ReadOutput};
+        let LocalList { programs: by, .. } = LocalList::read();
+        let to = std::path::PathBuf::from(std::env::var_os("LARP_DUMP_TO").expect("LARP_DUMP_TO names a folder"));
+        let pairs = std::env::var("LARP_DUMP_PAIRS").expect("LARP_DUMP_PAIRS names pairs");
+        for (n, pair) in pairs.split([' ', ',']).filter(|p| !p.is_empty()).enumerate() {
+            let [mesh, pixel] = pair.split_once(':').map(|(m, p)| [m, p].map(|h| u64::from_str_radix(h, 16).unwrap())).unwrap();
+            let [Some(vertices), Some(points)] = [mesh, pixel].map(|h| by.get(&h)) else {
+                println!("{pair}: not in the list");
+                continue;
+            };
+            let less = |ask: &[ReadOutput], of: &[u8]| emit::translate_read_by(of, ask).unwrap().dxil;
+            let [first, second] = [vertices, points].map(|c| emit::translate(c).unwrap().dxil);
+            let halves = || {
+                let ask = halves_to_ask(&first, &second)?;
+                let first = less(&ask, vertices);
+                let stored = halves_stored(&first, &ask)?;
+                Some([first, less(&stored, points)])
+            };
+            let stored = |read: &[ReadOutput]| [less(read, vertices), second.clone()];
+            let old = halves().unwrap_or_else(|| stored(&outputs_read(&first, Some(&second)).unwrap().read));
+            let plan = emit::meaning(vertices, points).and_then(|plan| meaning_to_ask(&first, &second, plan));
+            let new = plan.map(|ask| [less(&ask, vertices), less(&ask[ask.len() - 1..], points)]);
+            for (way, codes) in [("old", Some(old)), ("new", new)] {
+                let Some(codes) = codes else {
+                    println!("{pair}: no plan");
+                    continue;
+                };
+                let read = outputs_read(&codes[0], Some(&codes[1])).unwrap_or_else(|| panic!("{pair} {way}: they do not fit"));
+                let handed: u32 = read.read.iter().map(|r| r.mask.count_ones()).sum();
+                let to = to.join(format!("{}-{way}", n + 1));
+                std::fs::create_dir_all(&to).unwrap();
+                std::fs::write(to.join(format!("{mesh:016x}.mesh.dxil")), &codes[0]).unwrap();
+                std::fs::write(to.join(format!("{pixel:016x}.pixel.dxil")), &codes[1]).unwrap();
+                println!("{pair} {way}: {handed} components handed on, {} not read, {} not stored", read.unread, read.unstored);
+            }
+        }
+    }
+
     #[test]
     fn zero_gs_rect_vs_table_is_sorted() {
         assert!(ZERO_GS_RECT_VS.windows(2).all(|w| w[0] < w[1]));
@@ -2726,9 +3405,14 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         assert!(g.is_depth_tested_geometry());
 
+        // The tiled lighting is depth-tested too, but made of rectangles.
+        assert!(!g.paints_tiles());
+        g.topology.0 = RECTANGLES;
+        assert!(g.is_depth_tested_geometry() && g.paints_tiles());
+
         // Fullscreen lighting / post-process / UI with DepthEnable=false -> sync.
         g.depth.DepthEnable = false.into();
-        assert!(!g.is_depth_tested_geometry());
+        assert!(!g.is_depth_tested_geometry() && !g.paints_tiles());
     }
 
     fn push_input(g: &mut GraphicsState, name: &str, index: u32, format: DXGI_FORMAT, slot: u32, offset: u32) {

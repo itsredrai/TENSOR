@@ -66,11 +66,11 @@ pub(crate) struct Shader {
     /// Shades what the title's rays hit ([`shades_hits`]).
     resolve: bool,
     /// How seldom it runs (`crate::cadence`; 0: every frame).
-    cadence: u8,
+    pub(crate) cadence: u8,
     /// TENSOR: what is known of it for the copies between depth textures and
     /// their twins (`crate::twins`).
     pub(crate) twin: crate::twins::Program,
-    container: Vec<u8>,
+    container: created::Stored,
     /// Its parts in the stand-ins for traced light (`crate::ambient`, `crate::mirror`; from Darner).
     pub(crate) lighting: crate::ambient::Parts,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
@@ -99,7 +99,6 @@ static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [
@@ -108,6 +107,16 @@ pub(crate) fn kept() -> [u64; 4] {
         KEPT[2].load(Relaxed),
         KEPT[3].load(Relaxed),
     ]
+}
+
+/// TENSOR: for the memory line: the pipelines given a graphics state, and the states they share.
+pub(crate) fn states_given() -> [u64; 2] {
+    host::STATES_GIVEN.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// TENSOR: the bytes of the stored containers' file that are mapped and not copied ([`created::Stored`]).
+pub(crate) fn containers_mapped() -> u64 {
+    created::MAPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether translated DXIL blobs are shed once warmup finishes (default on;
@@ -167,6 +176,16 @@ pub(crate) fn shed_dxil() {
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+    shader_kept(stage, bytes, || created::Stored::Own(bytes.to_vec()))
+}
+
+/// [`shader`] of a container of an earlier run: one that is mapped is kept as it lies.
+fn shader_of(stage: &'static str, stored: &created::Stored) -> Arc<Shader> {
+    shader_kept(stage, stored, || stored.clone())
+}
+
+/// [`shader`], its bytes kept as `kept` gives them if the table has not got them.
+fn shader_kept(stage: &'static str, bytes: &[u8], kept: impl FnOnce() -> created::Stored) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
@@ -177,20 +196,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = full.to_hex()[..16].to_owned();
             crate::cardzones::note_name(&hash, bytes); // AURA: names in the `LARP_CARD_TIMES` report
-            Arc::new(Shader {
-                stage,
-                twin: crate::twins::program(stage, &hash),
-                hash,
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
-                resolve: shades_hits(bytes),
-                cadence: crate::cadence::rule(stage, bytes),
-                container: bytes.to_vec(),
-                lighting: crate::ambient::Parts::of(stage, bytes),
-                builder_spilled: OnceLock::new(),
-                translated: OnceLock::new(),
-                unreplaced: OnceLock::new(),
-                quad: OnceLock::new(),
-            })
+            Arc::new(Shader::of(stage, hash, kept()))
         })
         .clone()
 }
@@ -234,6 +240,29 @@ impl Translated {
 }
 
 impl Shader {
+    /// The program in `container`, not translated yet.
+    fn of(stage: &'static str, hash: String, container: created::Stored) -> Shader {
+        Shader {
+            stage,
+            twin: crate::twins::program(stage, &hash),
+            hash,
+            cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &container),
+            resolve: shades_hits(&container),
+            cadence: crate::cadence::rule(stage, &container),
+            lighting: crate::ambient::Parts::of(stage, &container),
+            container,
+            builder_spilled: OnceLock::new(),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+        }
+    }
+
+    /// TENSOR: the same program with translations of its own to come (`make::later`).
+    fn again(&self) -> Shader {
+        Shader::of(self.stage, self.hash.clone(), self.container.clone())
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -634,7 +663,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         resolve: false,
         cadence: 0,
         twin: crate::twins::Program::Other,
-        container: Vec::new(),
+        container: Vec::new().into(),
         lighting: crate::ambient::Parts::default(),
         builder_spilled: OnceLock::new(),
         translated,
@@ -1011,20 +1040,51 @@ fn shades_hits(container: &[u8]) -> bool {
     crate::cullfirst::program_name(container).is_some_and(|name| crate::cullfirst::bare(name) == "CS_RaytracingResolve")
 }
 
+/// Whether no ray of this run can hit anything: the walks are emulated (`soft_rt`) and answer a miss
+/// (`miss`), and none marches the grid of the scene (`voxels`). `miss` alone does not say so: the
+/// launcher sets it for the cards that trace too, whose rays do hit.
+fn every_ray_misses(soft_rt: bool, miss: bool, voxels: bool) -> bool {
+    soft_rt && miss && !voxels
+}
+
 /// TENSOR: whether `this` shades the hits of rays ([`shades_hits`]) in a run where every ray answers a
-/// miss (`larp_shader::soft_rt_miss`). The title records one indirect dispatch for each material all
+/// miss ([`every_ray_misses`]). The title records one indirect dispatch for each material all
 /// the same, some 900 a frame of 270 programs, every one without a group: 3.3-4.4 ms of a GTX 1650's
 /// frame for the switches between them. `LARP_EMPTY_RESOLVES=1` runs them.
 pub(crate) fn shades_no_hits(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| {
-        let on = larp_shader::soft_rt_miss()
-            && !larp_shader::soft_rt_voxels()
+        let on = every_ray_misses(larp_shader::soft_rt(), larp_shader::soft_rt_miss(), larp_shader::soft_rt_voxels())
             && !std::env::var("LARP_EMPTY_RESOLVES").is_ok_and(|v| v.trim() == "1");
         tracing::info!(on, "ray tracing: the dispatches that shade hits left out, as every ray misses (LARP_EMPTY_RESOLVES=1 runs them)");
         on
     });
     on && !this.is_null() && pipeline(this).shaders.iter().any(|shader| shader.resolve)
+}
+
+/// TENSOR: the part of the pipeline `this` in the title's shadows, by the names of its programs, each
+/// looked for once, at the first draw or dispatch that asks (`crate::list::tally`).
+pub(crate) fn shadow_part(this: This) -> Option<crate::list::tally::Shadows> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).shaders.iter().find_map(|shader| {
+        *shader.lighting.shadows.get_or_init(|| {
+            crate::cullfirst::program_name(&shader.container).and_then(crate::list::tally::Shadows::of)
+        })
+    })
+}
+
+/// TENSOR: the names of the programs of the pipeline `this`, for a line of the log; the hash of one
+/// without a name.
+pub(crate) fn program_names(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline".to_owned();
+    }
+    let names: Vec<&str> = (pipeline(this).shaders.iter())
+        .map(|shader| crate::cullfirst::program_name(&shader.container).unwrap_or(shader.hash.as_str()))
+        .collect();
+    names.join(" + ")
 }
 
 /// TENSOR: whether the compute pipeline `this` rests in the title's frame translated on this thread
@@ -1564,7 +1624,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, resolve: false, cadence: 0, twin: crate::twins::Program::Other, container: container.to_vec(), lighting: crate::ambient::Parts::default(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, resolve: false, cadence: 0, twin: crate::twins::Program::Other, container: container.to_vec().into(), lighting: crate::ambient::Parts::default(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
@@ -1572,6 +1632,15 @@ mod shed_tests {
             KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    #[test]
+    fn hits_go_unshaded_only_where_no_ray_can_hit() {
+        assert!(every_ray_misses(true, true, false));
+        // The launcher's "light" on a card that traces: its rays hit.
+        assert!(!every_ray_misses(false, true, false));
+        assert!(!every_ray_misses(true, true, true));
+        assert!(!every_ray_misses(true, false, false));
+    }
+
     #[test]
     fn shed_dxil_flag_parser_defaults_on_and_accepts_off_values() {
         assert!(shed_dxil_enabled_from(None));
@@ -1601,7 +1670,7 @@ mod shed_tests {
             Some(Arc::from(&[1u8, 2, 3, 4][..]))
         };
         assert_eq!(s.shed_dxil_if_safe_with(false, true, &reload), Some(4));
-        assert_eq!(s.container, b"fake-container-normal".to_vec(), "container must never be shed");
+        assert_eq!(&s.container[..], b"fake-container-normal", "container must never be shed");
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_none());
         assert_eq!(s.dxil_bytes_with(false, false, &reload).as_deref(), Some(&[1u8, 2, 3, 4][..]));
         assert!(s.translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
@@ -1611,7 +1680,7 @@ mod shed_tests {
             Some(Arc::from(&[5u8, 6, 7][..]))
         };
         assert_eq!(q.shed_dxil_if_safe_with(true, true, &reload_q), Some(3));
-        assert_eq!(q.container, b"fake-container-quad".to_vec(), "container must never be shed");
+        assert_eq!(&q.container[..], b"fake-container-quad", "container must never be shed");
         assert_eq!(q.dxil_bytes_with(true, false, &reload_q).as_deref(), Some(&[5u8, 6, 7][..]));
         assert!(q.quad_translated().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
     }

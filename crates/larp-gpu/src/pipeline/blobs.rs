@@ -516,6 +516,11 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// TENSOR: this thread asks only whether a pipeline has an entry ([`has_entry`]), and what was found.
+    static LOOKING: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
+    /// TENSOR: this thread makes a pipeline from its blob or not at all ([`from_its_blob`]), and whether there was
+    /// none that the host takes.
+    static ONLY_ITS_BLOB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// The last graphics or mesh pipeline name for the warm manifest
     /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -553,6 +558,30 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
+/// TENSOR: whether the graphics or mesh pipeline that `make` asks [`pipeline`] for on this thread has its entry on
+/// disk or queued for the writer ([`on_disk`]): it is described and, either way, not created. `None` if `make` came
+/// to none.
+pub(crate) fn has_entry<T>(make: impl FnOnce() -> Option<T>) -> Option<bool> {
+    LOOKING.set(Some(None));
+    let _ = make();
+    WARMING.set((false, false));
+    let _ = take_last_name();
+    LOOKING.take().flatten()
+}
+
+/// TENSOR: `make`'s result, where the graphics or mesh pipeline [`pipeline`] is asked for on this thread meanwhile is
+/// made from its blob or not at all; and whether it came to nothing for the want of one that the host takes (gone,
+/// damaged, or of another driver). `make` sees the creation fail then, and says nothing of it ([`passed_over`]).
+pub(crate) fn from_its_blob<T>(make: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
+    ONLY_ITS_BLOB.set(Some(false));
+    let made = make();
+    let without = ONLY_ITS_BLOB.take() == Some(true);
+    if without {
+        WARMING.set((WARMING.get().0, false));
+    }
+    (made, without)
+}
+
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
@@ -567,6 +596,11 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
         return false;
     }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    if LOOKING.get().is_some() {
+        LOOKING.set(Some(Some(on_disk(name))));
+        WARMING.set((true, true));
+        return true;
+    }
     if WARMING.get().0 && on_disk(name) {
         WARMING.set((true, true));
         return true;
@@ -820,6 +854,12 @@ pub(crate) fn pipeline(
             ("its blob damaged".to_owned(), true)
         }
     };
+    // TENSOR: its caller makes another one in its place ([`from_its_blob`]).
+    if ONLY_ITS_BLOB.get().is_some() {
+        ONLY_ITS_BLOB.set(Some(true));
+        WARMING.set((WARMING.get().0, true));
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+    }
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
@@ -1312,6 +1352,19 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pipeline_that_is_only_looked_for_is_never_made() {
+        // (No folder is configured: nothing is on disk.)
+        let look = || {
+            assert!(pass_over_if_on_disk("graphics", "name") && passed_over());
+            None::<()>
+        };
+        assert_eq!(has_entry(look), Some(false));
+        assert!(!passed_over() && take_last_name().is_none());
+        assert_eq!(has_entry(|| None::<()>), None, "it was not asked for");
+        assert!(!pass_over_if_on_disk("graphics", "name"), "the next is made");
+    }
 
     #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
