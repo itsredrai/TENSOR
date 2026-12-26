@@ -1,6 +1,6 @@
 {
   "name": "tensor-launcher",
-  "version": "1.8.1",
+  "version": "1.8.6",
   "private": true,
   "type": "module",
   "license": "GPL-3.0-or-later",

@@ -3954,7 +3954,7 @@ dependencies = [
 
 [[package]]
 name = "tensor-launcher"
-version = "1.8.1"
+version = "1.8.6"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
