@@ -45,6 +45,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -59,6 +60,11 @@ pub fn wanted() -> bool {
     // Title startup checks this before preparing either upscaler on the host device.
     crate::streamline::load_mfg_unlocker();
     crate::streamline::load_dlss_int8();
+    switched_on()
+}
+
+/// Unless `LARP_UPSCALER=off`.
+fn switched_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
 }
@@ -113,8 +119,8 @@ fn ready(upscaler: u32) -> bool {
     }
 }
 
-/// Whether `upscaler` answers in this run if it is asked for; if not, the title's own does
-/// (for the settings menu).
+/// Whether `upscaler` answers in this run if it is asked for; if not, [`LIGHT`] does where it can,
+/// else the title's own (for the settings menu).
 pub fn can_answer(upscaler: u32) -> bool {
     NOT_USED.get().is_none() && ready(upscaler)
 }
@@ -135,12 +141,20 @@ fn upscaler_of(taken: u64) -> u32 {
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// is ready, else FSR where it is, else the title's own; for one asked that is
+/// not ready the layer's own answers ([`status`] says why), which needs no
+/// files and costs a GTX 1650 about 1 ms where the title's own takes 3.
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    // (Where nothing of the title's is hooked, only its own can answer.)
+    let hooked = switched_on() && NOT_USED.get().is_none();
+    answering(ASKED_UPSCALER.load(Relaxed), hooked, ready)
+}
+
+fn answering(asked: u32, hooked: bool, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
+        _ if hooked && ready(LIGHT) => LIGHT,
         _ => OWN,
     }
 }
@@ -184,9 +198,20 @@ fn resolved_scale(scale: f32, console: Console, upscaler: u32, output: Option<(u
     scale
 }
 
+/// TENSOR, for the bench: while the switch is on, the title draws at `LARP_OTHER_SCALE` of the output in place of the
+/// mode's scale, so that two sizes can be looked at and timed at one place of one run.
+fn other_scale() -> Option<f32> {
+    static NOW: crate::live::Live = crate::live::Live::new("LARP_OTHER_SCALE_NOW", false);
+    static OTHER: OnceLock<Option<f32>> = OnceLock::new();
+    let other = *OTHER.get_or_init(|| {
+        std::env::var("LARP_OTHER_SCALE").ok().and_then(|v| v.trim().parse().ok()).filter(|v| (0.33..=1.0).contains(v))
+    });
+    other.filter(|_| NOW.on())
+}
+
 fn asked_for() -> u64 {
     let upscaler = asked_upscaler();
-    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    let scale = other_scale().unwrap_or_else(|| f32::from_bits(ASKED_SCALE.load(Relaxed)));
     let scale = resolved_scale(scale, crate::console::current(), upscaler, BUDGETED_OUTPUT.get().copied());
     u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
 }
@@ -293,11 +318,18 @@ pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+        crate::recycle::asked();
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
         unsafe { (request as *mut u8).write_volatile(1) };
     }
+}
+
+/// The title's frames begun and the draws run on the host so far, for the recorder of a build's
+/// profile (`apps/larp` `run.rs`): a frame of many draws shows the world.
+pub fn frames_and_draws() -> [u64; 2] {
+    [crate::frame::current(), crate::draw::drawn()]
 }
 
 /// The upscaler that answers as the title was last told, or as asked
@@ -336,6 +368,10 @@ pub(crate) fn render_ratio() -> Option<f32> {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     SIZES.store(0, Relaxed);
+    let first = TAKEN.load(Relaxed) == NOT_TAKEN;
+    if !first {
+        crate::changeline::begins();
+    }
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
@@ -343,6 +379,8 @@ pub fn resetting() {
     let was = TAKEN.swap(asked, Relaxed);
     // TENSOR: (At the first reset of a run the card is empty, and nothing is done.)
     crate::room::before_change();
+    crate::changeline::room_made();
+    crate::light::leaves(upscaler_of(asked) == LIGHT);
     if was != asked {
         RENDER_RATIO.store(0, Relaxed);
         tracing::info!(
@@ -383,6 +421,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         }
     }
     let render = scaled_size(width, height, scale, upscaler_of(selected));
+    crate::changeline::draws(render.0, render.1);
     if width > 0 {
         RENDER_RATIO.store((render.0 as f32 / width as f32).to_bits(), Relaxed);
     }
@@ -1302,6 +1341,7 @@ fn make_feature(
     list: *mut c_void,
     request: FeatureRequest,
 ) -> Option<Feature> {
+    let started = Instant::now();
     let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1398,6 +1438,10 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    if packed.is_none() {
+        // (Counted from the start of the request: a slow NGX call must not hide a quick fall-back.)
+        SR_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).created(started);
+    }
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -1461,6 +1505,8 @@ struct FeatureSlot {
     feature: Option<Arc<Feature>>,
     /// A refused creation is only retried with a different request.
     refused: Option<FeatureRequest>,
+    /// How long the feature has stood by for Ray Reconstruction.
+    idle: SrIdle,
 }
 
 fn ensure_feature(
@@ -1472,6 +1518,7 @@ fn ensure_feature(
     request: FeatureRequest,
 ) -> (Option<Arc<Feature>>, bool) {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    slot.idle = SrIdle::default();
     if slot.feature.as_ref().is_some_and(|f| {
         f.output == request.output
             && f.quality == request.quality
@@ -1502,14 +1549,118 @@ fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
     feature.is_some()
 }
 
-/// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
-/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default on; set `0`/`off`
-/// to free SR when RR runs). Prevents synchronous NGX feature re-creation
+/// Lets the Super Resolution feature of `slot` go if `release` says so of how long it has stood
+/// by, asked under the lock [`ensure_feature`] takes. Lists that were submitted hold their own share.
+fn release_after_rr(slot: &Mutex<FeatureSlot>, release: impl FnOnce(&mut SrIdle) -> bool) -> bool {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.feature.is_none() || !release(&mut slot.idle) {
+        return false;
+    }
+    let feature = slot.feature.take();
+    // Dropping the last share calls NGX and takes its lock.
+    drop(slot);
+    drop(feature);
+    true
+}
+
+fn sr_override(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the DLSS Super Resolution feature stays in card memory while DLSS Ray
+/// Reconstruction is active. It prevents synchronous NGX feature re-creation
 /// freezes on cutscenes and black fades that briefly drop back from RR to SR
-/// (credit: Xmarc / @recompdev).
-fn keep_sr_with_rr() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
+/// (credit: Xmarc / @recompdev), but on 8 GB cards the two together spilled.
+/// `LARP_DLSS_KEEP_SR=1`: always; `0`: gone at RR's first success; unset
+/// (`None`): by the card's memory ([`SrIdle::after_rr`]).
+fn keep_sr_with_rr() -> Option<bool> {
+    static KEEP: OnceLock<Option<bool>> = OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("LARP_DLSS_KEEP_SR").ok().and_then(|v| sr_override(&v)))
+}
+
+/// Whether SR may be let go by itself (AURA 1.1.6, with the next two): one that is needed again
+/// soon after stays for the rest of the run. The run's and not a context's, which a change of the
+/// settings replaces.
+enum SrBackoff {
+    Armed,
+    Released(Instant),
+    Disabled,
+}
+
+static SR_BACKOFF: Mutex<SrBackoff> = Mutex::new(SrBackoff::Armed);
+
+impl SrBackoff {
+    const RECREATE_WINDOW: Duration = Duration::from_secs(15);
+
+    fn created(&mut self, started: Instant) {
+        if let Self::Released(released) = *self
+            && let Some(elapsed) = started.checked_duration_since(released)
+        {
+            if elapsed < Self::RECREATE_WINDOW {
+                *self = Self::Disabled;
+                tracing::info!("DLSS: Super Resolution needed again soon after it was let go; it stays from here on");
+            } else {
+                *self = Self::Armed;
+            }
+        }
+    }
+
+    /// Whether it was let go so lately that making it ahead would only undo that.
+    fn lately(&self, now: Instant) -> bool {
+        matches!(*self, Self::Released(at) if now.saturating_duration_since(at) < Self::RECREATE_WINDOW)
+    }
+}
+
+/// How long Ray Reconstruction has run without a break beside a Super Resolution feature.
+#[derive(Default)]
+struct SrIdle {
+    last_rr: u64,
+    clean: u32,
+    since: Option<Instant>,
+}
+
+impl SrIdle {
+    /// RR succeeded at dispatch number `dispatch`: whether SR goes now. Brief fades can alternate
+    /// RR and SR (Xmarc / @recompdev), so both three seconds and consecutive successes are asked
+    /// for before the card's memory is (`room`).
+    fn after_rr(
+        &mut self,
+        dispatch: u64,
+        keep: Option<bool>,
+        now: Instant,
+        backoff: &Mutex<SrBackoff>,
+        room: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Some(keep) = keep {
+            return !keep;
+        }
+        if self.last_rr.checked_add(1) != Some(dispatch) {
+            *self = Self::default();
+        }
+        self.last_rr = dispatch;
+        self.clean = self.clean.saturating_add(1);
+        let since = *self.since.get_or_insert(now);
+        if self.clean < 4 || now.saturating_duration_since(since) < Duration::from_secs(3) {
+            return false;
+        }
+        // One that stays is looked at again after as long.
+        *self = Self::default();
+        let mut backoff = backoff.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*backoff, SrBackoff::Disabled) || room() {
+            return false;
+        }
+        *backoff = SrBackoff::Released(now);
+        true
+    }
+}
+
+/// Room for SR to stay beside RR: less than its making ahead takes ([`prewarm_room`]).
+fn keep_sr_room(budget: u64, used: u64) -> bool {
+    budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30
 }
 
 // A first frame rendered with RR can leave the SR slot empty until a
@@ -1520,7 +1671,8 @@ fn prewarm_room(budget: u64, used: u64) -> bool {
 }
 
 fn prewarm_sr() -> bool {
-    keep_sr_with_rr() && crate::enabled_by_default("LARP_RR_PREWARM_SR")
+    keep_sr_with_rr() != Some(false) && crate::enabled_by_default("LARP_RR_PREWARM_SR")
+        && !SR_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).lately(Instant::now())
         && crate::cardmem::figures().is_some_and(|m| prewarm_room(m.budget, m.used))
 }
 
@@ -1781,6 +1933,7 @@ fn dispatch_upscale(context: *mut *mut c_void, desc: *const u8) -> u32 {
                     vectors_scale: scale,
                     jitter,
                     reset,
+                    anew: None,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1875,8 +2028,15 @@ fn dispatch_upscale(context: *mut *mut c_void, desc: *const u8) -> u32 {
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
                 if succeeded(result) {
-                    if !keep_sr_with_rr() {
-                        release_idle(&ctx.feature);
+                    let keep = keep_sr_with_rr();
+                    if keep != Some(true)
+                        && release_after_rr(&ctx.feature, |idle| {
+                            // (Where the system gives no figures, it stays.)
+                            let room = || crate::cardmem::figures().is_none_or(|m| keep_sr_room(m.budget, m.used));
+                            idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, room)
+                        })
+                    {
+                        tracing::info!("DLSS: Super Resolution let go while Ray Reconstruction runs (LARP_DLSS_KEEP_SR=1: it stays)");
                     } else if made && dispatch == 1 && prewarm_sr() {
                         let sr = FeatureRequest { packed: None, ..request };
                         let (standby, created) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, sr);
@@ -1970,6 +2130,7 @@ fn dispatch_upscale(context: *mut *mut c_void, desc: *const u8) -> u32 {
                     vectors_scale: scale,
                     jitter,
                     reset,
+                    anew: None,
                     planes,
                     fov,
                     depth_inverted,
@@ -2043,6 +2204,28 @@ mod tests {
         Console, DLSS, FSR, LIGHT, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn the_layers_own_answers_for_one_that_is_not_there() {
+        use super::{DEFAULT, answering};
+        let all = |_: u32| true;
+        for asked in [OWN, DLSS, FSR, XESS, LIGHT] {
+            assert_eq!(answering(asked, true, all), asked);
+        }
+        assert_eq!(answering(DEFAULT, true, all), DLSS);
+        // No DLSS on this card, no files for the others.
+        let few = |u: u32| matches!(u, OWN | LIGHT);
+        for asked in [DLSS, FSR, XESS, LIGHT] {
+            assert_eq!(answering(asked, true, few), LIGHT);
+        }
+        // The title's own only where it is asked for, or by default with neither of the two there.
+        assert_eq!(answering(OWN, true, few), OWN);
+        assert_eq!(answering(DEFAULT, true, few), OWN);
+        // Given up in this run, or the title's calls not hooked: the title's own.
+        assert_eq!(answering(LIGHT, true, |u| u == OWN), OWN);
+        assert_eq!(answering(DLSS, true, |u| u == OWN), OWN);
+        assert_eq!(answering(DLSS, false, few), OWN);
+    }
 
     #[test]
     fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {
@@ -2132,6 +2315,60 @@ mod tests {
         assert!(!super::prewarm_room(11 << 30, 10 << 30));
         assert!(!super::prewarm_room(11 << 30, 12 << 30));
         assert!(super::prewarm_room(11 << 30, 9 << 30));
+    }
+
+    #[test]
+    fn super_resolution_goes_after_three_seconds_of_ray_reconstruction_on_small_cards() {
+        use super::{Duration, Instant, Mutex, SrBackoff, SrIdle, keep_sr_room};
+        const GB: u64 = 1 << 30;
+        // Nothing under 10 GB, and a GB to spare above it.
+        for (budget, used, stays) in [(7, 5, false), (10, 9, true), (11, 10, true), (11, 11, false), (11, 12, false)] {
+            assert_eq!(keep_sr_room(budget * GB, used * GB), stays, "{used} of {budget}");
+        }
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let backoff = Mutex::new(SrBackoff::Armed);
+        let mut idle = SrIdle::default();
+        for (dispatch, ms, goes) in [
+            (1, 0, false),
+            (2, 1500, false),
+            // A break: the seconds count anew.
+            (4, 3100, false),
+            (5, 3200, false),
+            (6, 4000, false),
+            (7, 6000, false),
+            (8, 6100, true),
+        ] {
+            assert_eq!(idle.after_rr(dispatch, None, at(ms), &backoff, || false), goes, "dispatch {dispatch}");
+        }
+        // Three seconds in too few frames say nothing, and with room it stays.
+        let mut idle = SrIdle::default();
+        assert!(!idle.after_rr(1, None, at(0), &backoff, || false));
+        assert!(!idle.after_rr(2, None, at(9000), &backoff, || false));
+        assert!(!idle.after_rr(3, None, at(9100), &backoff, || false));
+        assert!(!idle.after_rr(4, None, at(9200), &backoff, || true));
+        // The switch decides at once.
+        assert!(idle.after_rr(9, Some(false), at(0), &backoff, || true));
+        assert!(!idle.after_rr(9, Some(true), at(60_000), &backoff, || false));
+    }
+
+    #[test]
+    fn super_resolution_needed_again_soon_stays() {
+        use super::{Duration, Instant, SrBackoff, sr_override};
+        let start = Instant::now();
+        let after = |s: u64| {
+            let mut backoff = SrBackoff::Released(start);
+            backoff.created(start + Duration::from_secs(s));
+            backoff
+        };
+        assert!(matches!(after(14), SrBackoff::Disabled));
+        assert!(matches!(after(15), SrBackoff::Armed));
+        assert!(SrBackoff::Released(start).lately(start + Duration::from_secs(14)));
+        assert!(!SrBackoff::Released(start).lately(start + Duration::from_secs(15)));
+        assert!(!SrBackoff::Armed.lately(start));
+        for (value, keep) in [("1", Some(true)), (" On ", Some(true)), ("0", Some(false)), ("off", Some(false)), ("", None)] {
+            assert_eq!(sr_override(value), keep, "{value:?}");
+        }
     }
 
     #[test]

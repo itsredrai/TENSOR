@@ -365,8 +365,15 @@ pub(crate) fn with_resources(
     }
 }
 
-/// The frame's depth, motion vectors and camera, for the frame generated at its present.
-pub(crate) fn tell_frame_generation(list: &crate::host::HostList, title_list: This, title: &DispatchUpscale, ctx_flags: u32) {
+/// The frame's depth, motion vectors and camera, for the frame generated at its present. `anew`: whether the frames before
+/// do not count, if the upscaler has asked.
+pub(crate) fn tell_frame_generation(
+    list: &crate::host::HostList,
+    title_list: This,
+    title: &DispatchUpscale,
+    ctx_flags: u32,
+    anew: Option<bool>,
+) {
     crate::dlssfg::dispatched(
         list,
         title_list,
@@ -378,6 +385,7 @@ pub(crate) fn tell_frame_generation(list: &crate::host::HostList, title_list: Th
             vectors_scale: title.vectors_scale,
             jitter: title.jitter,
             reset: title.reset != 0,
+            anew,
             planes: title.planes,
             fov: title.fov,
             depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -450,7 +458,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
-        tell_frame_generation(list, title_list, &title, ctx_flags);
+        tell_frame_generation(list, title_list, &title, ctx_flags, None);
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);

@@ -158,14 +158,22 @@ pub fn status() -> String {
             String::new()
         };
     }
+    // (First: where there is none, nothing is let go in slow frames either.)
+    if wanted != Mode::Off as u8
+        && let Some(Err(why)) = API.get()
+    {
+        return format!("Not there: {why}.");
+    }
+    if let_go(wanted, slow_frames(), crate::dlssfg::dlss_wanted()) {
+        return "Let go for as long as the frame rate is low.".to_owned();
+    }
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
-    match API.get() {
-        Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
-        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
-        _ => String::new(),
+    if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) {
+        return "The driver refused the mode.".to_owned();
     }
+    String::new()
 }
 
 /// `LARP_REFLEX_WITH_XEFG=1` overrides the automatic pause of NVAPI Reflex while
@@ -191,6 +199,7 @@ enum Backend {
 ///   mismatched DXGI present counts (#224).
 /// - While NVIDIA DLSS Frame Generation through Streamline is enabled, promote
 ///   `Off` to `On` because DLSS-G requires Reflex.
+/// - While the frames are slow, the mode is let go ([`let_go`]).
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
     if crate::xefg::on() && !reflex_with_xefg() {
@@ -206,11 +215,19 @@ fn wanted_now() -> u8 {
     }
     if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
         Mode::On as u8
-    } else if wanted == Mode::On as u8 && slow_frames() && !crate::dlssfg::dlss_wanted() {
+    } else if let_go(wanted, slow_frames(), crate::dlssfg::dlss_wanted()) {
         Mode::Off as u8
     } else {
         wanted
     }
+}
+
+/// Whether slow frames let the mode go: `On`, and `Boost` too, which has the same sleep (it was
+/// left out, and the launcher starts everybody with it). The boost goes with the sleep: Streamline
+/// has it only on top of the mode, and a card that limits the frame holds its clock by itself.
+/// NVIDIA's frame generator needs the mode whatever the frame rate.
+fn let_go(wanted: u8, slow: bool, dlss_frames: bool) -> bool {
+    wanted != Mode::Off as u8 && slow && !dlss_frames
 }
 
 /// AURA: the presents' interval, averaged (microseconds, 1/16 of each new one), and whether the
@@ -224,11 +241,10 @@ const SLOW_ENTER_US: u64 = 28_000;
 /// ... and taken again above this one (22 ms, about 45 a second).
 const SLOW_LEAVE_US: u64 = 22_000;
 
-/// AURA: whether the low latency mode ("on", not "boost") is let go for now because the frames
-/// are slow. With the card the bottleneck at 15-20 frames a second, the driver's sleep started
-/// each tick as late as the card could take its frame, and no frame stood ready in the queue: a
-/// tick or a submission's preparation taking 10-30 ms longer than the last was a present that
-/// much late. One session's 1215 frames over 70 ms (at a 60 ms median) had 29 ms of that sleep
+/// AURA: whether the low latency mode is let go for now because the frames are slow. With the card
+/// the bottleneck at 15-20 frames a second, the driver's sleep started each tick as late as the
+/// card could take its frame, and no frame stood ready in the queue: a tick or a submission's
+/// preparation taking 10-30 ms longer than the last was a present that much late. One session's 1215 frames over 70 ms (at a 60 ms median) had 29 ms of that sleep
 /// on average. Without it a frame waits in the queue and takes such a spike up; the latency
 /// costs one frame more, at a frame rate where the picture's evenness is what is seen.
 /// `LARP_REFLEX_SLOW=keep` keeps the mode on whatever the frame rate.
@@ -258,16 +274,32 @@ fn note_present() {
     let slow = SLOW.load(Relaxed);
     let now_slow = if slow { ema > SLOW_LEAVE_US } else { ema > SLOW_ENTER_US };
     if now_slow != slow {
+        // (Off before and after where NVAPI is not there, as on another maker's card.)
+        let mode = || if matches!(API.get(), Some(Err(_))) { Mode::Off as u8 } else { wanted_now() };
+        let was = mode();
         SLOW.store(now_slow, Relaxed);
-        tracing::info!(
-            ms = format_args!("{:.1}", ema as f64 / 1e3),
-            "Reflex: {}",
-            if now_slow {
-                "frames slow (under ~36 a second): the low latency sleep let go, a frame may wait in the queue"
-            } else {
-                "frames fast again (over ~45 a second): the low latency sleep taken again"
-            }
-        );
+        let is = mode();
+        tracing::info!(ms = format_args!("{:.1}", ema as f64 / 1e3), "Reflex: {}", turned(now_slow, was, is));
+    }
+}
+
+/// What a turn of [`SLOW`] does, for the log: the mode before it and after it ([`wanted_now`]), which
+/// are the same where the mode is off or not there, kept (`LARP_REFLEX_SLOW=keep`), paused or DLSS-G's.
+fn turned(slow: bool, was: u8, is: u8) -> &'static str {
+    const OFF: u8 = Mode::Off as u8;
+    const BOOST: u8 = Mode::Boost as u8;
+    match (slow, was, is) {
+        (true, BOOST, OFF) => {
+            "frames slow (under ~36 a second): the low latency sleep and the boost let go, a frame may wait in the queue"
+        }
+        (true, _, OFF) if was != OFF => {
+            "frames slow (under ~36 a second): the low latency sleep let go, a frame may wait in the queue"
+        }
+        (true, _, OFF) => "frames slow (under ~36 a second); the low latency mode is off as it was",
+        (true, ..) => "frames slow (under ~36 a second); the low latency sleep stays on",
+        (false, OFF, BOOST) => "frames fast again (over ~45 a second): the low latency sleep and the boost taken again",
+        (false, OFF, _) if is != OFF => "frames fast again (over ~45 a second): the low latency sleep taken again",
+        (false, ..) => "frames fast again (over ~45 a second); the low latency mode is as it was",
     }
 }
 
@@ -617,4 +649,32 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODES: [u8; 3] = [Mode::Off as u8, Mode::On as u8, Mode::Boost as u8];
+
+    #[test]
+    fn slow_frames_let_the_sleep_go_with_boost_as_with_on() {
+        for (mode, goes) in MODES.into_iter().zip([false, true, true]) {
+            assert_eq!(let_go(mode, true, false), goes);
+            // Fast frames, or NVIDIA's frame generator, keep it.
+            assert!(!let_go(mode, false, false));
+            assert!(!let_go(mode, true, true));
+        }
+    }
+
+    #[test]
+    fn the_log_says_let_go_only_of_what_went() {
+        let [off, on, boost] = MODES;
+        for (was, is, goes) in [(off, off, false), (on, off, true), (boost, off, true), (on, on, false), (boost, boost, false)] {
+            assert_eq!(turned(true, was, is).contains("let go"), goes, "{was} to {is}");
+            assert_eq!(turned(false, is, was).contains("taken again"), goes, "{is} to {was}");
+            assert_eq!(turned(true, was, is).contains("boost let go"), goes && was == boost);
+            assert_eq!(turned(false, is, was).contains("boost taken again"), goes && was == boost);
+        }
+    }
 }
