@@ -8,11 +8,22 @@
 // pixels' normals and positions between lanes one component at a time, and writes the choice of the place out three times.
 // Here a pixel is a thread with branches of its own, and what neighbours need goes through group memory at one barrier.
 // As on the console the small pictures must be exactly half the size: else the 5 x 5 leaves the 8 x 8 window.
+//
+// With JUMPS_WAIT 1 (71883e40620a567b, loaded in its place where the card traces no rays) one thing is not the console's: far
+// paint believes a jump of its reflection only once it has lasted (`LATE`). There what a ray does not find on the screen it
+// finds in the scene; here it gets an estimate, brighter or darker than the road.
+#ifndef JUMPS_WAIT
+#define JUMPS_WAIT 0
+#endif
 #include "screen_views.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; }; // ud[1].x table 0, .y table 1; ud[2].z this dispatch's first group
 
 Texture2D<uint4> utex(uint e) { Texture2D<uint4> r = ResourceDescriptorHeap[min(e, NULL_SLOT)]; return r; }
+
+#define LATE 0.9f // of the past, for the three frames in which a jump is not believed
+#define LATE_FROM 9.0f // metres: the own car, whose mirror is looked at, stays as it was
+#define LATE_LEAST 0.02f // of the brightest
 
 groupshared float win_y[64], win_co[64], win_cg[64], win_x_at[64], win_y_at[64]; // by columns: column * 8 + row
 groupshared float3 quad_n[64], quad_p[64];
@@ -294,6 +305,7 @@ void main(uint3 gid : SV_GroupID, uint i : SV_GroupIndex)
             }
         }
 
+        uint waited = 0u;
         float3 result = mean;
         float wide = mul_leg(shown, spread.x);
         int age = 1;
@@ -310,8 +322,14 @@ void main(uint3 gid : SV_GroupID, uint i : SV_GroupIndex)
             const float keep = saturate(mul_leg(-outlier, 1.0f / mul_leg(two - one, spread.x)) + 1.0f);
             const int frames = min(cap, int(1u << (uint(age - 1) & 31u)));
             const float most = traced ? 1.0f - 1.0f / float(frames) : 0.98000002f;
-            const float share = max(0.25f, mul_leg(keep, most));
-            if (frame.Load(b + 0xa0u) != 0u)
+            // The rays of an even panel all go the same way: from one frame to the next they find something else, or nothing, all
+            // at once, and then hardly anything of the past was left: far cars flashed for a frame or two.
+            const bool jumps = JUMPS_WAIT && lin > LATE_FROM && 0.0f < outlier && shown * abs(old.x - mean.x) > LATE_LEAST;
+            waited = (word >> 7u) & 3u;
+            const bool held = jumps && waited < 3u;
+            waited = jumps ? min(waited + 1u, 3u) : 0u;
+            const float share = max(held ? LATE : 0.25f, mul_leg(keep, most));
+            if (frame.Load(b + 0xa0u) != 0u && !held)
             {
                 const float2 widths = asfloat(frame.Load2(b + 0x88u));
                 const float ey = mad(float(at.y) + 0.5f, size.w, -uv.y), ex = mad(size.z, float(at.x) + 0.5f, -uv.x);
@@ -342,7 +360,7 @@ void main(uint3 gid : SV_GroupID, uint i : SV_GroupIndex)
             RWTexture2D<float4> out_colour = ResourceDescriptorHeap[min(list_word(t1, packed ? 0x240u : 0x200u), NULL_SLOT)];
             out_colour[uint2(p)] = value;
             RWTexture2D<float4> out_word = ResourceDescriptorHeap[min(list_word(t1, 0x220u), NULL_SLOT)];
-            out_word[uint2(p)] = asfloat(min(7u, uint(age)) << 10u | kind << 13u | uint(127.0f * saturate(wide))).xxxx;
+            out_word[uint2(p)] = asfloat(min(7u, uint(age)) << 10u | kind << 13u | waited << 7u | uint(127.0f * saturate(wide))).xxxx;
         }
         if (!skipped && asfloat(frame.Load(b + 0x284u)) < mul_leg(saturate(200.0f * (surface.w - 0.0099999998f)), wide)) changed = 1u;
     }

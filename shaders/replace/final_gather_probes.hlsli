@@ -8,6 +8,28 @@
 //   goes on to its next cell while another lane is still at the layers of its own;
 // - with HARMONICS_ONCE_A_WAVE 1 the 56 bytes of a probe's harmonics are read by one lane and handed to all that want them.
 // The arithmetic, its order, and so the random choice of the probes are those of the programs before.
+//
+// With HELD_LIGHT 1 (2dc364df5d3278b9 and 940c2635dc1312f5, loaded in place of the two with `LARP_HELD_LIGHT` where no ray
+// finds anything) the light of the probes is not read up to HELD_TO away: there the layer's estimate of the diffuse light
+// holds it to the estimate's own luma and then takes the greater of the two (`raise` in crates/larp-gpu/src/ambient.rs), so
+// that all it could add was its tint. Farther off it is read: shaded towers showed the sky's blue in it (3 to 4 of 255).
+// The probe drawn stays everywhere, for the reflections, the marks of the pixel and the half-size light.
+#ifndef HELD_LIGHT
+#define HELD_LIGHT 0
+#endif
+#ifndef HELD_TO
+#define HELD_TO 60.0f
+#endif
+#if HELD_LIGHT
+#define LIGHT_READ(linearZ) ((linearZ) > HELD_TO)
+#define LIGHT_SHARE(linearZ) saturate(((linearZ) - HELD_TO) * 0.05f) // all of it from 20 behind HELD_TO on: no line on a wall
+#else
+#define LIGHT_READ(linearZ) true
+#define LIGHT_SHARE(linearZ) 1.0f
+#endif
+#ifndef SLOTS_KEPT
+#define SLOTS_KEPT(linearZ) LIGHT_READ(linearZ) // whether the four probes are noted: who reads their light needs them
+#endif
 
 #ifndef LARP_FINAL_GATHER_PROBES_INCLUDED
 #define LARP_FINAL_GATHER_PROBES_INCLUDED
@@ -113,7 +135,7 @@ Picked pick_probes(ByteAddressBuffer probes, uint base, int maxLayers, uint grid
                 if (p.weight.y < minW) { minSlot = 1u; minW = p.weight.y; }
                 if (p.weight.z < minW) { minSlot = 2u; minW = p.weight.z; }
                 if (p.weight.w < minW) { minSlot = 3u; minW = p.weight.w; }
-                if (exp2(log2(u) / w) > minW)
+                if (SLOTS_KEPT(linearZ) && exp2(log2(u) / w) > minW)
                 {
                     p.idx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probe, p.idx);
                     p.weight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w, p.weight);

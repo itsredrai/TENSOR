@@ -3,7 +3,7 @@
 
 // How a compute program reaches the views of the title's two tables, and the console's operations where HLSL's own
 // differ, as the translation has them (larp-shader emit/lower.rs). For bad01f53f53248e5 and, through
-// tiled_shadow_lanes.hlsli, 804b342cb4b9d1e9 and ab5455fc6abb804f.
+// tiled_shadow_lanes.hlsli, 804b342cb4b9d1e9.
 
 #include "view_heap_layout.hlsli"
 

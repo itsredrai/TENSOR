@@ -8,10 +8,19 @@ place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLAC
 names another. The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
-  "shader translated"). Two files here have a hash of no program, `adc5c689b0552cc3` and `89a622617919c92b`: each is
-  a second form of the program before it (`RETURNED_FOLIAGE` in `shader_replace.rs`).
+  "shader translated"). Some files here have a hash of no program, `adc5c689b0552cc3`, `89a622617919c92b`,
+  `2dc364df5d3278b9` and `940c2635dc1312f5`: each is a second form of the program before it
+  (`RETURNED_FOLIAGE` and `HELD` in `shader_replace.rs`).
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
+- `<mesh hash>-<pixel hash>.mesh.hlsl` and `….pixel.hlsl`: a pair, the code of the two programs in the pipelines that
+  have both, where they hand the values over in a form of their own (fewer components, so that more groups of the first
+  run at a time: `792314eae4f7da77-7bdefdfde461f6e3`, `house_points.hlsli`). Elsewhere each runs as ever. Both files are
+  needed, neither program may have a replacement of its own, the host needs a GeForce with barycentrics, and
+  `LARP_MESH_PAIRS=0` leaves the pairs out (`pair` in `shader_replace.rs`, `codes_of_pair` in `pipeline/host.rs`). A
+  pair whose signatures do not fit each other is not used, and the log says so.
+- `b48d48f8304e5bd3` (compute) is used only with the neutral gather of the primary cache, for whose depths of 0 it is
+  written, and not with `LARP_MISS_PROGRAMS=0` (`PROBE_MISS` in `shader_replace.rs`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
 ## The one rule: you replace the code, not the interface

@@ -1,10 +1,9 @@
 #ifndef LARP_TILED_SHADOW_LANES_INCLUDED
 #define LARP_TILED_SHADOW_LANES_INCLUDED
 
-// What two tiled shadow programs written from the console's listing share: 804b342cb4b9d1e9
-// (CS_ShadowRenderTiledMiscCB) and ab5455fc6abb804f (CS_ShadowRenderTiledCascadesAlpha). The samplers, how a view is
-// reached from a word of the tables' lists read once, and the console's operations as the translation does them. What
-// the programs do and how their code was made is said in their own files.
+// For 804b342cb4b9d1e9 (CS_ShadowRenderTiledMiscCB), a tiled shadow program written from the console's listing: the
+// samplers, how a view is reached from a word of the tables' lists read once, and the console's operations as the
+// translation does them. What the program does and how its code was made is said in its own file.
 
 #include "tiled_views.hlsli"
 

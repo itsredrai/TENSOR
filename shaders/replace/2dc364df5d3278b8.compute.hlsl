@@ -398,7 +398,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     shB.b8 = mad(shDir.z * shDir.z, 0.743123889f, -0.247707963f) * z2;
 
     // 6. Unified L2 SH evaluation across top-4 probes (plus single-probe fallback if sum == 0).
-    const float3 light = probes_light(shBuf, shBase, picked, shB, gridW, gridH);
+    float3 light = 0.0f;
+    [branch]
+    if (LIGHT_READ(linearZ))
+    {
+        light = probes_light(shBuf, shBase, picked, shB, gridW, gridH) * LIGHT_SHARE(linearZ);
+    }
 
     float3 diffIrr = (light * INV_PI) * expCur.x;
 

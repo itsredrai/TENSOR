@@ -324,7 +324,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
         float accNormalConf = 0.0f;
 
-        if (normalRejParam > 0.0f)
+        // TENSOR: from the start of a run to the first change of a graphics setting the title holds 0 in normalRejParam,
+        // and its program then finds no confidence in any past: the light of every frame stood alone, and far walls seen
+        // at a slant flashed white and black with the one place the frame's gather happened to hit. The past counts at 0 too.
+        // At 0 it keeps no directions of the past either: their picture is empty and says the same one everywhere, and with it
+        // all glass and metal that leans upward (frames, rails and bumpers of cars) lost its past. So none are compared then.
         {
             float4 ex = mad(gPrevNormX, 2.0f, -1.0f);
             float4 ey = mad(gPrevNormY, 2.0f, -1.0f);
@@ -334,12 +338,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 oy = ey + select(ey >= 0.0f, -t, t);
             float4 invL = rsqrt(ox * ox + oy * oy + nz * nz);
             float4 ndot = (ox * N.x + oy * N.y + nz * N.z) * invL;
-            disocc = select(ndot < 0.75f, 1.0f, disocc);
+            const bool kept = normalRejParam > 0.0f;
+            disocc = select(and(ndot < 0.75f, kept), 1.0f, disocc);
 
-            float normalMotionScale = normalRejParam * normalMotionTerm;
+            float normalMotionScale = max(normalRejParam, 0.0f) * normalMotionTerm;
             float4 nConf = select(tapValid, saturate(100.0f * ((0.00999999978f - normalMotionScale) + ndot)), 0.0f);
             float maxNConf = max(max(nConf.x, nConf.y), max(nConf.z, nConf.w));
-            accNormalConf = select((surfaceClass - 1u) < 2u, maxNConf, select(any(tapValid), 1.0f, 0.0f));
+            accNormalConf = select((surfaceClass - 1u) < 2u && kept, maxNConf, select(any(tapValid), 1.0f, 0.0f));
         }
 
         float2 f = frac(prevPixF);

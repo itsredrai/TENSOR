@@ -2,10 +2,11 @@
 #define LARP_GATHER_CLASSIFIED_INCLUDED
 
 // CS_Gather_Classified_<n>: the march through air, fog and clouds, one ray for a pixel of the small target, for the tiles
-// (8 x 4 pixels, one group each) that the classification put on list n. Five programs of one source:
+// (8 x 4 pixels, one group each) that the classification put on list n. Six programs of one source:
 //   8bbcbda6008eaa37  n = 2    CLOUDS      776d835da5ffa646  n = 18   CLOUDS: the same code, another list
 //   c7feccae4e01e454  n = 0                84eafa50504bc9ef  n = 16           the same code, another list
 //   bc6ca78d5425c179  n = 1    LIGHTS: also the volumes of fog that stand in the world
+//   915ed81ea580a276  n = 3    CLOUDS and LIGHTS
 //
 // What it gains over the translation: that one tests the factors of every product for 0 (the console's 0 * anything = 0),
 // 340 to 500 products a program, because the programs hold compares of a number's class. Here only the products where a
@@ -504,6 +505,9 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID)
                                     fog_add = (fog_add - fog_scat) * w; loss_add = (loss_add - loss) * w;
                                     a = (a - float3(sum_lit, haze, tint)) * w; c4 = (c4 - float4(back, grain_lo, grain_hi, wave_t)) * w; m = (m - sum) * w;
                                     scat = keep * scat; thin = keep * thin;
+#if CLOUDS
+                                    cloud_scat = keep * cloud_scat;
+#endif
                                 }
                                 fog_scat = fog_scat + fog_add; loss = loss + loss_add;
                                 sum_lit = sum_lit + a.x; haze = haze + a.y; tint = tint + a.z;
@@ -680,10 +684,15 @@ void main(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID)
                 P float3 colour_here = F3(vol, 0x450u);
                 P float half_shade = mad(0.5f, 1.0f - shade_all, shade_all);
 #if CLOUDS
+                P float3 turned = 1.0f;
+#if LIGHTS
+                turned = mad(sun_other, other, 1.0f);
+                colour_here = colour_here * turned;
+#endif
                 sun_here = colour_here * sun_here;
                 sun_part = (strong * ((sun_lit * shade_all) * sun_here)) * mad(s, a, base);
                 sun_all = warm.w * sun_here;
-                sky_raw = warm.xyz * (((open * fog_phase) * sun_lit) * sky_all);
+                sky_raw = warm.xyz * ((((open * fog_phase) * sun_lit) * turned) * sky_all);
                 sky_part = sky_raw * half_shade;
 #else
                 sun_part = (strong * ((colour_here * shade_all) * sun_here)) * mad(s, a, base) + warm.xyz * ((half_shade * fog_phase) * sky_all);
