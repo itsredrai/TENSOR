@@ -30,21 +30,34 @@
 //! 3 seconds after those left 360 to 470 MB outside for good (a frame of 53 ms for one of 46). So it lasts long enough
 //! for the most, and tries again soon where nothing came.
 //!
+//! **What is in view** (`LARP_HEAPS_IN_VIEW`, off). Three quarters of the heaps hold nothing the frame reads: streets
+//! behind the camera, and those left some seconds ago. The system takes any heap of the class, but those are what it takes:
+//! in 25 minutes of driving 40 to 290 MB of them lay outside, and the frames read 0 to 16 MB of it. With the switch the
+//! heaps the draws of the last frames read are of the higher class too, after those above, for half a minute after the
+//! last look that found them read. Nothing gets faster by it, also not the road's program, which reads up to twelve
+//! pictures of the ground at every pixel and takes three times as long at times: its pictures lie on the card then too.
+//!
 //! `LARP_HEAPS_BY_USE=0` (a live switch) leaves every heap at its pool's priority. The bench's
 //! `LARP_HEAPS_TURNED` does the opposite of what is good: those heaps go first and all others stay, so a
 //! slow start can be had whenever one is wanted.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Release}};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MINIMUM};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESIDENCY_PRIORITY_NORMAL, ID3D12Heap,
+};
+use windows::core::Interface;
 
 use crate::live::Live;
 use crate::texheap::Held;
 
 static ON: Live = Live::new("LARP_HEAPS_BY_USE", true);
+/// Off: it brings nothing (module comment), and heaps only in view would share the class, and the bound, of those every
+/// pixel reads.
+static IN_VIEW: Live = Live::new("LARP_HEAPS_IN_VIEW", false);
 static TURNED: Live = Live::new("LARP_HEAPS_TURNED", false);
 static FILL: Live = Live::new("LARP_CARD_FILL", true);
 static LARGE: Live = Live::new("LARP_CARD_FILL_LARGE", true);
@@ -53,6 +66,8 @@ static LARGE: Live = Live::new("LARP_CARD_FILL_LARGE", true);
 const EVERY: Duration = Duration::from_secs(3);
 /// The looks a heap stays after the last that found it read (three minutes).
 const STAYS: u64 = 60;
+/// The same for a heap that only draws of a part of the target read (half a minute): the street is another by then.
+const VIEW_STAYS: u64 = 10;
 /// The most heaps raised at a look: one that lay in the PC's memory comes back in one piece, and a frame
 /// waits for it.
 const RAISED: usize = 4;
@@ -87,6 +102,16 @@ pub(crate) fn filling() -> bool {
     FILLING.load(Acquire)
 }
 
+/// Room was made on the card while the picture stands still (`crate::room` `Still`): the next look may begin a [`Fill`].
+static SOON: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn fill_soon() {
+    SOON.store(true, Release);
+    if let Some(thread) = THREAD.get() {
+        thread.unpark();
+    }
+}
+
 /// Ends a [`Fill`] that is on, and waits, not for long, until the heaps have their own priorities again.
 pub(crate) fn stop_filling() {
     if !filling() {
@@ -113,14 +138,91 @@ pub(crate) fn stop_filling() {
 /// meanwhile, and depths out of use: the system may move those at any time, so the figure before is asked for each heap.
 /// Those of high priority are left alone; it ends where [`stop_filling`] asks for it.
 fn lying_outside(host: &crate::host::Host, held: &[Held]) -> Vec<Held> {
+    let mut outside = Vec::new();
+    for h in held.iter().filter(|h| (h.priority as u32) < FILLED) {
+        if STOP.load(Acquire) {
+            break;
+        }
+        if lies_outside(host, h) {
+            outside.push(*h);
+        }
+    }
+    outside
+}
+
+fn lies_outside(host: &crate::host::Host, h: &Held) -> bool {
+    let of = |priority| crate::texheap::prioritize(host, h.heap, D3D12_RESIDENCY_PRIORITY(priority));
+    let own = || {
+        of(h.priority);
+    };
+    lies(host, || of(D3D12_RESIDENCY_PRIORITY_MINIMUM.0), own)
+}
+
+/// As [`lying_outside`], of all heaps, by number, where `out` is what of each class lies there: those of `before` are asked
+/// about first, and none any more once those found are all there is. (One that lies there takes 0.04 ms to tell, one on the card
+/// half a millisecond, and there are 150 of them.) None while the card is filled: they are of other classes then; nor while
+/// room is made: they are let go of then, all of them.
+pub(crate) fn pools_outside(host: &crate::host::Host, out: crate::room::Outside, before: &HashSet<u64>) -> Option<HashSet<u64>> {
+    let mut held = crate::texheap::held();
+    held.sort_by_key(|h| !before.contains(&h.heap));
+    let mut outside = HashSet::new();
+    let ended = first_of(&held, [out.low, out.normal], |h| {
+        let none_made = crate::room::none_made();
+        let found = none_made.is_some() && !filling() && lies_outside(host, h);
+        if found {
+            outside.insert(h.heap);
+        }
+        (found, none_made.is_none() || filling())
+    });
+    (!ended).then_some(outside)
+}
+
+/// Asks `lies` about each of `held` until those that do are `left` bytes, of the low class and of the ordinary one. True: it
+/// ended before, by the second answer.
+fn first_of(held: &[Held], mut left: [u64; 2], mut lies: impl FnMut(&Held) -> (bool, bool)) -> bool {
+    for h in held.iter().filter(|h| (h.priority as u32) < FILLED) {
+        let left = &mut left[usize::from(h.priority as u32 >= D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32)];
+        if *left == 0 {
+            continue;
+        }
+        let (lies, ended) = lies(h);
+        if ended {
+            return true;
+        }
+        *left = left.saturating_sub(if lies { h.size } else { 0 });
+    }
+    false
+}
+
+/// As [`lying_outside`], of `heaps`, each of one texture and of the ordinary priority (`crate::texheap::own_holding`): the
+/// addresses of those that do. All are asked about at once first: mostly none does.
+pub(crate) fn own_outside(host: &crate::host::Host, heaps: &[ID3D12Heap]) -> HashSet<usize> {
+    let of = |heaps: &[ID3D12Heap], class| heaps.iter().fold(true, |all, heap| crate::hostmem::set_class(host, heap, class) && all);
+    let lie = |heaps: &[ID3D12Heap]| {
+        let own = || {
+            of(heaps, D3D12_RESIDENCY_PRIORITY_NORMAL);
+        };
+        lies(host, || of(heaps, D3D12_RESIDENCY_PRIORITY_MINIMUM), own)
+    };
+    if heaps.is_empty() || !lie(heaps) {
+        return HashSet::new();
+    }
+    heaps.iter().filter(|heap| lie(std::slice::from_ref(heap))).map(|heap| heap.as_raw() as usize).collect()
+}
+
+/// Whether what `lowest` gives the lowest priority lies in the PC's memory; `own` gives it its own again.
+fn lies(host: &crate::host::Host, lowest: impl FnOnce() -> bool, own: impl FnOnce()) -> bool {
+    /// One asks at a time: what another gives that class for a moment would be the answer.
+    static ASKS: Mutex<()> = Mutex::new(());
     /// So long is waited for the figure, and for it to be as before.
     const SHOWS: Duration = Duration::from_micros(500);
     const GONE: Duration = Duration::from_millis(5);
-    let lowest = || crate::room::lowest_outside(host).unwrap_or(0);
+    let _one = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    let figure = || crate::room::lowest_outside(host).unwrap_or(0);
     let until = |most: Duration, is: &dyn Fn(u64) -> bool| {
         let asked = Instant::now();
         loop {
-            if is(lowest()) {
+            if is(figure()) {
                 return true;
             }
             if asked.elapsed() >= most {
@@ -129,23 +231,13 @@ fn lying_outside(host: &crate::host::Host, held: &[Held]) -> Vec<Held> {
             std::hint::spin_loop();
         }
     };
-    let mut outside = Vec::new();
-    for h in held.iter().filter(|h| (h.priority as u32) < FILLED) {
-        if STOP.load(Acquire) {
-            break;
-        }
-        let before = lowest();
-        if !crate::texheap::prioritize(host, h.heap, D3D12_RESIDENCY_PRIORITY_MINIMUM) {
-            continue;
-        }
-        let lies = until(SHOWS, &|now| now > before);
-        crate::texheap::prioritize(host, h.heap, D3D12_RESIDENCY_PRIORITY(h.priority));
-        if lies {
-            outside.push(*h);
-            until(GONE, &|now| now <= before);
-        }
+    let before = figure();
+    let lies = lowest() && until(SHOWS, &|now| now > before);
+    own();
+    if lies {
+        until(GONE, &|now| now <= before);
     }
-    outside
+    lies
 }
 
 /// Of the heaps that lie outside those that come in, `room` bytes at most: the largest first, of like ones those that hold
@@ -250,7 +342,7 @@ impl Fill {
         (self.from, self.least) = (bytes, bytes);
     }
 
-    /// The upscaler's mode was changed: at the next look that finds reason to.
+    /// The upscaler's mode was changed, or room was made ([`fill_soon`]): at the next look that finds reason to.
     fn soon(&mut self) {
         *self = Fill { seen: Self::SEEN - 1, again: Self::AGAIN, ..Fill::default() };
     }
@@ -266,12 +358,14 @@ struct Read {
 
 impl Read {
     /// One look: `held` are the heaps there are, `wide` those that a program for every pixel read since the
-    /// last look; those kept get the priority `stays` (none: none is kept), the others `rest` or their
-    /// pool's, those of `fill` that of [`filled`]. The heaps whose priority changes, those that fall first.
+    /// last look, `view` those the draws of the last frames read; those kept get the priority `stays` (none: none
+    /// is kept), the others `rest` or their pool's, those of `fill` that of [`filled`]. The heaps whose priority
+    /// changes, those that fall first.
     fn step(
         &mut self,
         held: &[Held],
         wide: &[u64],
+        view: &[u64],
         stays: Option<D3D12_RESIDENCY_PRIORITY>,
         rest: Option<D3D12_RESIDENCY_PRIORITY>,
         fill: &HashSet<u64>,
@@ -280,6 +374,11 @@ impl Read {
         let look = self.look;
         for &heap in wide {
             self.last.insert(heap, look);
+        }
+        // (As if a program for every pixel had read them a while ago: they go sooner, and rise after those.)
+        for &heap in view {
+            let last = self.last.entry(heap).or_default();
+            *last = (*last).max((look + VIEW_STAYS).saturating_sub(STAYS));
         }
         self.last.retain(|_, last| *last + STAYS >= look);
         let (mut falls, mut rises, mut kept) = (Vec::new(), Vec::new(), 0u64);
@@ -357,6 +456,25 @@ fn pools_of<'a>(heaps: impl Iterator<Item = &'a Held>) -> String {
     of.collect::<Vec<_>>().join(", ")
 }
 
+/// For the bench: whether each line of the log is followed by one about what lies outside (`LARP_HEAPS_OUTSIDE=1`).
+fn outside_said() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAPS_OUTSIDE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Waits for `wait`, or until `told`. A parked thread wakes now and then by itself, on some starts several times a second:
+/// what is counted in looks here is time (ten of them took 9 seconds where 30 were meant).
+fn rest(wait: Duration, told: impl Fn() -> bool) {
+    let until = Instant::now() + wait;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || told() {
+            return;
+        }
+        std::thread::park_timeout(left);
+    }
+}
+
 fn looks() {
     let _ = THREAD.set(std::thread::current());
     let mut read = Read::default();
@@ -371,8 +489,9 @@ fn looks() {
     let mut waited = 0;
     let least = std::env::var("LARP_CARD_FILL_FREE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(Fill::FREE, |mb| mb << 20);
     loop {
-        // (Woken by [`stop_filling`].)
-        std::thread::park_timeout(if fill.on.is_some() || changing { FILLS } else { EVERY });
+        // (Woken by [`stop_filling`] and [`fill_soon`].)
+        let on = fill.on.is_some();
+        rest(if on || changing { FILLS } else { EVERY }, || if on { STOP.load(Acquire) } else { !changing && SOON.load(Acquire) });
         let Some(host) = crate::host::host() else { continue };
         let was = fill.on.is_some();
         let now;
@@ -384,14 +503,19 @@ fn looks() {
         if !was && std::mem::replace(&mut changes, now) != now {
             fill.soon();
         }
+        if !was && SOON.swap(false, Acquire) {
+            fill.soon();
+        }
         let may = FILL.on() && ON.on() && !TURNED.on() && crate::room::for_this_card() && !STOP.swap(false, Acquire);
         let figures = if may { room_for_more(host) } else { None };
         let [outside, needed, free] = figures.unwrap_or_default();
         // (What every frame needs comes back first: the system took 412 MB of textures of the same class ahead of two
         // targets of 17 MB, and a frame took 90 to 105 ms until it had. By itself such memory is back in 3 seconds.)
-        let first = !was && needed >= Fill::COMES && waited < FIRST;
+        // (Where it does not, room is made for it, and until it had its time the textures wait: they took that room, too, and
+        // 64 MB of targets stayed outside for minutes.)
+        let first = !was && needed >= Fill::COMES && (waited < FIRST || crate::room::high_first());
         waited = match needed >= Fill::COMES && !was {
-            true => waited + u32::from(first),
+            true => (waited + u32::from(first)).min(FIRST),
             false => 0,
         };
         let on = !first && fill.step(if was { needed } else { outside }, free, least);
@@ -430,13 +554,14 @@ fn looks() {
             );
         }
         let said = read.look % SAID_EVERY == 1;
+        let in_view = IN_VIEW.on();
         // By heap, the textures read and whether by a program for every pixel.
         let mut found: HashMap<u64, bool> = HashMap::new();
         let (mut textures, mut wide_textures) = (0u32, 0u32);
         crate::descriptor::stage::each_texture(|texture, wide| {
             textures += 1;
             wide_textures += u32::from(wide);
-            if (wide || said)
+            if (wide || in_view || said)
                 && let Some(heap) = crate::texheap::heap_of(texture)
             {
                 *found.entry(heap).or_default() |= wide;
@@ -444,11 +569,12 @@ fn looks() {
         });
         let held = crate::texheap::held();
         let wide: Vec<u64> = found.iter().filter(|(_, wide)| **wide).map(|(heap, _)| *heap).collect();
+        let view: Vec<u64> = found.iter().filter(|(_, wide)| in_view && !**wide).map(|(heap, _)| *heap).collect();
         let turned = TURNED.on();
         let stays = ON.on().then_some(if turned { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH });
         let rest = (ON.on() && turned).then_some(D3D12_RESIDENCY_PRIORITY_HIGH);
         let mut refused = 0;
-        for (heap, priority) in read.step(&held, &wide, stays, rest, &coming) {
+        for (heap, priority) in read.step(&held, &wide, &view, stays, rest, &coming) {
             refused += u32::from(!crate::texheap::prioritize(host, heap, D3D12_RESIDENCY_PRIORITY(priority)));
         }
         if !on {
@@ -470,6 +596,22 @@ fn looks() {
                  every pixel read lately, and those kept on the card for it"
             );
         }
+        if said && !on && outside_said() {
+            let lies = lying_outside(host, &held);
+            let seen: Vec<&Held> = lies.iter().filter(|h| found.contains_key(&h.heap)).collect();
+            let [holds, drawn, road] = crate::pictures::drawn_in(lies.iter().map(|h| h.heap));
+            tracing::info!(
+                outside_mb = lies.iter().map(|h| h.size).sum::<u64>() >> 20,
+                holds_mb = holds >> 20,
+                drawn_mb = drawn >> 20,
+                road_mb = road >> 20,
+                read_mb = seen.iter().map(|h| h.size).sum::<u64>() >> 20,
+                pools = %pools_of(lies.iter()),
+                read_pools = %pools_of(seen.into_iter()),
+                "heaps by use: the streamed textures' heaps of low priority in the PC's memory; the textures in them, those of \
+                 these that were drawn with lately, and by the road (picked by number); the heaps the last frames read by views"
+            );
+        }
     }
 }
 
@@ -481,12 +623,16 @@ mod tests {
     const HIGH: Option<D3D12_RESIDENCY_PRIORITY> = Some(D3D12_RESIDENCY_PRIORITY_HIGH);
 
     fn heaps(n: u64) -> Vec<Held> {
-        (1..=n).map(|heap| Held { heap, taken: 4 << 20, size: 8 << 20, pool: 0, priority: LOW, own: LOW, unused: 0 }).collect()
+        (1..=n).map(|heap| Held { heap, taken: 4 << 20, size: 8 << 20, pool: 0, priority: LOW, own: LOW, closed: 0 }).collect()
     }
 
     /// The step's changes, done to `held`.
     fn step(read: &mut Read, held: &mut [Held], wide: &[u64], stays: Option<D3D12_RESIDENCY_PRIORITY>) -> usize {
-        let changes = read.step(held, wide, stays, None, &HashSet::new());
+        step_with(read, held, wide, &[], stays)
+    }
+
+    fn step_with(read: &mut Read, held: &mut [Held], wide: &[u64], view: &[u64], stays: Option<D3D12_RESIDENCY_PRIORITY>) -> usize {
+        let changes = read.step(held, wide, view, stays, None, &HashSet::new());
         for (heap, priority) in &changes {
             held.iter_mut().find(|h| h.heap == *heap).expect("a heap there is").priority = *priority;
         }
@@ -495,6 +641,28 @@ mod tests {
 
     fn kept(held: &[Held]) -> Vec<u64> {
         held.iter().filter(|h| h.priority == D3D12_RESIDENCY_PRIORITY_HIGH.0).map(|h| h.heap).collect()
+    }
+
+    #[test]
+    fn a_rest_lasts_its_time_unless_it_is_told_to_end() {
+        // (Every park ends at once.)
+        let me = std::thread::current();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let waker = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                while !done.load(Acquire) {
+                    me.unpark();
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let begun = Instant::now();
+        rest(Duration::from_millis(30), || false);
+        assert!(begun.elapsed() >= Duration::from_millis(30));
+        done.store(true, Release);
+        waker.join().expect("the waker ends");
+        rest(Duration::from_secs(3600), || true);
     }
 
     #[test]
@@ -511,6 +679,27 @@ mod tests {
         // The switch off: none is kept.
         assert_eq!(step(&mut read, &mut held, &[3], None), 1);
         assert_eq!(kept(&held), []);
+    }
+
+    #[test]
+    fn heaps_in_view_rise_after_those_and_go_sooner() {
+        let (mut read, mut held) = (Read::default(), heaps(20));
+        assert_eq!(step_with(&mut read, &mut held, &[1, 2, 3], &[4, 5, 6], HIGH), RAISED);
+        assert!([1, 2, 3].iter().all(|heap| kept(&held).contains(heap)));
+        assert_eq!(step_with(&mut read, &mut held, &[1, 2, 3], &[4, 5, 6], HIGH), 2);
+        assert_eq!(kept(&held), [1, 2, 3, 4, 5, 6]);
+        for _ in 0..=STAYS {
+            step(&mut read, &mut held, &[1], HIGH);
+        }
+        assert_eq!(kept(&held), [1], "nothing read the others since");
+        // (No sooner than after so many looks do they go sooner.) Half a minute for one, three for the other.
+        step_with(&mut read, &mut held, &[1, 2], &[2, 7], HIGH);
+        for _ in 0..VIEW_STAYS {
+            step(&mut read, &mut held, &[1], HIGH);
+            assert_eq!(kept(&held), [1, 2, 7]);
+        }
+        step(&mut read, &mut held, &[1], HIGH);
+        assert_eq!(kept(&held), [1, 2]);
     }
 
     #[test]
@@ -566,10 +755,10 @@ mod tests {
         let mut held = held;
         step(&mut read, &mut held, &[1, 2], HIGH);
         let all: HashSet<u64> = held.iter().map(|h| h.heap).collect();
-        let rises = read.step(&held, &[], HIGH, None, &all);
+        let rises = read.step(&held, &[], &[], HIGH, None, &all);
         assert_eq!(rises.len(), 98, "all the others at once, past the most that is kept");
         // Only those that are to come in.
-        assert_eq!(read.step(&held, &[], HIGH, None, &HashSet::from([1, 50, 60])).len(), 2);
+        assert_eq!(read.step(&held, &[], &[], HIGH, None, &HashSet::from([1, 50, 60])).len(), 2);
         assert!(rises.iter().all(|r| is_filled(r.1)), "and below what else is of high priority");
         // Of two pools the one that goes last by itself does so then too.
         assert!(is_filled(filled(LOW)) && is_filled(filled(0x6000_0000)) && filled(LOW) < filled(0x6000_0000));
@@ -582,7 +771,7 @@ mod tests {
         let (mut read, mut held) = (Read::default(), heaps(20));
         let wide: Vec<u64> = (1..=10).collect();
         let at = |held: &[Held], of: &dyn Fn(i32) -> bool| held.iter().filter(|h| of(h.priority)).count();
-        for (heap, priority) in read.step(&held, &wide, HIGH, None, &all) {
+        for (heap, priority) in read.step(&held, &wide, &[], HIGH, None, &all) {
             held.iter_mut().find(|h| h.heap == heap).expect("a heap there is").priority = priority;
         }
         assert_eq!((kept(&held).len(), at(&held, &is_filled), at(&held, &|p| p == LOW)), (4, 16, 0));
@@ -590,7 +779,7 @@ mod tests {
         assert_eq!((kept(&held).len(), at(&held, &is_filled), at(&held, &|p| p == LOW)), (8, 0, 12));
         let (mut read, mut held) = (Read::default(), heaps(100));
         step(&mut read, &mut held, &[1, 2], HIGH);
-        for (heap, priority) in read.step(&held, &[], HIGH, None, &all) {
+        for (heap, priority) in read.step(&held, &[], &[], HIGH, None, &all) {
             held.iter_mut().find(|h| h.heap == heap).expect("a heap there is").priority = priority;
         }
         assert_eq!(step(&mut read, &mut held, &[], HIGH), 98);
@@ -598,8 +787,30 @@ mod tests {
     }
 
     #[test]
+    fn no_more_heaps_are_asked_about_than_it_takes() {
+        const NORMAL: i32 = 0x7800_0000;
+        let mut held = heaps(6);
+        held[2].priority = NORMAL;
+        held[5].priority = D3D12_RESIDENCY_PRIORITY_HIGH.0;
+        let asked = |left: [u64; 2], lie: &[u64]| {
+            let mut asked = Vec::new();
+            let ended = first_of(&held, left.map(|mb| mb << 20), |h| {
+                asked.push(h.heap);
+                (lie.contains(&h.heap), false)
+            });
+            assert!(!ended);
+            asked
+        };
+        assert_eq!(asked([0, 0], &[]), []);
+        assert_eq!(asked([16, 0], &[1, 2, 4]), [1, 2], "the two are all of that class");
+        assert_eq!(asked([16, 8], &[1, 3, 4]), [1, 2, 3, 4]);
+        assert_eq!(asked([24, 0], &[4]), [1, 2, 4, 5], "others of that class are no textures' heaps");
+        assert!(first_of(&held, [1, 1], |_| (false, true)));
+    }
+
+    #[test]
     fn what_comes_in_finds_room() {
-        let held = |heap, size: u64, taken: u64, own| Held { heap, taken: taken << 20, size: size << 20, pool: 0, priority: own, own, unused: 0 };
+        let held = |heap, size: u64, taken: u64, own| Held { heap, taken: taken << 20, size: size << 20, pool: 0, priority: own, own, closed: 0 };
         const NORMAL: i32 = 0x7800_0000;
         let outside = vec![held(1, 16, 16, LOW), held(2, 8, 3, LOW), held(3, 8, 7, LOW), held(4, 4, 1, NORMAL), held(5, 4, 4, NORMAL)];
         let comes = |room: u64| {

@@ -1149,6 +1149,23 @@ private:
     D3D12MA_RW_MUTEX* m_pMutex;
 };
 
+// larp: the other way round: lets a RW mutex the thread holds for writing go in constructor and takes it back in
+// destructor (at the end of scope).
+struct MutexUnlockWrite
+{
+    D3D12MA_CLASS_NO_COPY(MutexUnlockWrite);
+public:
+    MutexUnlockWrite(D3D12MA_RW_MUTEX& mutex, bool useMutex)
+        : m_pMutex(useMutex ? &mutex : NULL)
+    {
+        if (m_pMutex) m_pMutex->UnlockWrite();
+    }
+    ~MutexUnlockWrite() { if (m_pMutex) m_pMutex->LockWrite(); }
+
+private:
+    D3D12MA_RW_MUTEX* m_pMutex;
+};
+
 #if D3D12MA_DEBUG_GLOBAL_MUTEX
     static D3D12MA_MUTEX g_DebugGlobalMutex;
     #define D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK MutexLock debugGlobalMutexLock(g_DebugGlobalMutex, true);
@@ -5517,6 +5534,8 @@ class NormalBlock : public MemoryBlock
 {
 public:
     BlockMetadata* m_pMetadata;
+    // larp: LarpCloseHeaps. Written with the BlockVector's m_Mutex held.
+    std::atomic<bool> m_LarpClosed{false};
 
     NormalBlock(
         AllocatorPimpl* allocator,
@@ -5845,6 +5864,8 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    // larp: LarpCloseHeaps.
+    void LarpClose(ID3D12Heap* const* heaps, size_t count);
 
     HRESULT CreateResource(
         UINT64 size,
@@ -5878,6 +5899,9 @@ private:
     hysteresis to avoid pessimistic case of alternating creation and destruction
     of a ID3D12Heap. */
     bool m_HasEmptyBlock;
+    // larp: held by the one thread that adds a block for an allocation with m_Mutex let go meanwhile
+    // (g_LarpGrowUnlocked). Always taken before m_Mutex.
+    D3D12MA_MUTEX m_GrowMutex;
     D3D12MA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
     Vector<NormalBlock*> m_Blocks;
@@ -5898,11 +5922,15 @@ private:
     void IncrementallySortBlocks();
     void SortByFreeSize();
 
+    // larp: to be used only while m_Mutex is locked for writing. With `letGo`, which wants m_GrowMutex too, it is
+    // unlocked while a heap is made. `closedToo`: where no other block has room, one of the closed ones is taken.
     HRESULT AllocatePage(
         UINT64 size,
         UINT64 alignment,
         const ALLOCATION_DESC& allocDesc,
-        Allocation** pAllocation);
+        Allocation** pAllocation,
+        bool letGo = false,
+        bool closedToo = true);
 
     HRESULT AllocateFromBlock(
         NormalBlock* pBlock,
@@ -5923,7 +5951,8 @@ private:
 
     HRESULT CreateBlock(
         UINT64 blockSize,
-        size_t* pNewBlockIndex);
+        size_t* pNewBlockIndex,
+        bool letGo = false);
 };
 #endif // _D3D12MA_BLOCK_VECTOR
 
@@ -8615,6 +8644,10 @@ void CommittedAllocationList::Unregister(Allocation* alloc)
 #endif // _D3D12MA_COMMITTED_ALLOCATION_LIST_FUNCTIONS
 
 #ifndef _D3D12MA_BLOCK_VECTOR_FUNCTIONS
+// larp: a pool's heap is made with the pool's m_Mutex let go (`larp_d3d12ma_create`, LARP_TEXHEAP_GROW_UNLOCKED);
+// false: with it held, as released.
+std::atomic<bool> g_LarpGrowUnlocked{true};
+
 BlockVector::BlockVector(
     AllocatorPimpl* hAllocator,
     const D3D12_HEAP_PROPERTIES& heapProps,
@@ -8683,6 +8716,18 @@ HRESULT BlockVector::Allocate(
     size_t allocIndex;
     HRESULT hr = S_OK;
 
+    // larp: the system takes 5 to 48 ms to make a heap on a card over its budget, now and then hundreds. Made with
+    // m_Mutex held, every thread that wants a piece of this pool, or gives one back, waits for it, those the blocks
+    // have room for too. So the blocks there are are searched first, and only a thread that finds no room there goes
+    // on to make one (below).
+    const bool growUnlocked = g_LarpGrowUnlocked.load(std::memory_order_relaxed);
+    ALLOCATION_DESC firstDesc = allocDesc;
+    if (growUnlocked)
+        firstDesc.Flags = static_cast<ALLOCATION_FLAGS>(allocDesc.Flags | ALLOCATION_FLAG_NEVER_ALLOCATE);
+    bool grow = false;
+    // larp: where one may be made, the closed ones are for the thread that could not (LarpCloseHeaps).
+    const bool closedToo = !growUnlocked || (allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) != 0;
+
     {
         MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
         for (allocIndex = 0; allocIndex < allocationCount; ++allocIndex)
@@ -8690,8 +8735,37 @@ HRESULT BlockVector::Allocate(
             hr = AllocatePage(
                 size,
                 alignment,
+                firstDesc,
+                pAllocations + allocIndex,
+                false,
+                closedToo);
+            if (FAILED(hr))
+            {
+                break;
+            }
+        }
+        // larp: not where AllocatePage would make none either: that thread has nothing to wait for.
+        grow = FAILED(hr) && growUnlocked &&
+            (allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) == 0 &&
+            size + D3D12MA_DEBUG_MARGIN <= m_PreferredBlockSize &&
+            m_Blocks.size() < m_MaxBlockCount;
+    }
+
+    // larp: one thread at a time makes a block, and searches those there are again before it does: the ones that
+    // waited here find room in the block of the one before them. m_Blocks grows under m_GrowMutex alone, so it stays
+    // under m_MaxBlockCount though m_Mutex is let go in between.
+    if (grow)
+    {
+        MutexLock growLock(m_GrowMutex, m_hAllocator->UseMutex());
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        for (; allocIndex < allocationCount; ++allocIndex)
+        {
+            hr = AllocatePage(
+                size,
+                alignment,
                 allocDesc,
-                pAllocations + allocIndex);
+                pAllocations + allocIndex,
+                true);
             if (FAILED(hr))
             {
                 break;
@@ -8738,7 +8812,8 @@ void BlockVector::Free(Allocation* hAllocation)
         if (pBlock->m_pMetadata->IsEmpty())
         {
             // Already has empty Allocation. We don't want to have two, so delete this one.
-            if ((m_HasEmptyBlock || budgetExceeded) &&
+            // larp: nor one that is closed.
+            if ((m_HasEmptyBlock || budgetExceeded || pBlock->m_LarpClosed.load(std::memory_order_relaxed)) &&
                 blockCount > m_MinBlockCount)
             {
                 pBlockToDelete = pBlock;
@@ -8932,7 +9007,9 @@ HRESULT BlockVector::AllocatePage(
     UINT64 size,
     UINT64 alignment,
     const ALLOCATION_DESC& allocDesc,
-    Allocation** pAllocation)
+    Allocation** pAllocation,
+    bool letGo,
+    bool closedToo)
 {
     // Early reject: requested allocation size is larger that maximum block size for this block vector.
     if (size + D3D12MA_DEBUG_MARGIN > m_PreferredBlockSize)
@@ -8940,14 +9017,17 @@ HRESULT BlockVector::AllocatePage(
         return E_OUTOFMEMORY;
     }
 
-        UINT64 freeMemory = UINT64_MAX;
+    const bool canExceedFreeMemory = (allocDesc.Flags & ALLOCATION_FLAG_WITHIN_BUDGET) == 0;
+
+    // larp: only for an allocation that is held to it. After 30 allocations and frees this asks the system, here
+    // with m_Mutex held.
+    UINT64 freeMemory = UINT64_MAX;
+    if (!canExceedFreeMemory)
     {
         Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
         freeMemory = (budget.UsageBytes < budget.BudgetBytes) ? (budget.BudgetBytes - budget.UsageBytes) : 0;
     }
-
-    const bool canExceedFreeMemory = (allocDesc.Flags & ALLOCATION_FLAG_WITHIN_BUDGET) == 0;
 
     const bool canCreateNewBlock =
         ((allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) == 0) &&
@@ -8960,6 +9040,9 @@ HRESULT BlockVector::AllocatePage(
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
+            // larp: the closed ones come last (below).
+            if (pCurrBlock->m_LarpClosed.load(std::memory_order_relaxed))
+                continue;
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,
@@ -9005,7 +9088,7 @@ HRESULT BlockVector::AllocatePage(
         HRESULT hr = E_OUTOFMEMORY;
         if (newBlockSize <= freeMemory || canExceedFreeMemory)
         {
-            hr = CreateBlock(newBlockSize, &newBlockIndex);
+            hr = CreateBlock(newBlockSize, &newBlockIndex, letGo);
         }
         // Allocation of this size failed? Try 1/2, 1/4, 1/8 of m_PreferredBlockSize.
         if (!m_ExplicitBlockSize)
@@ -9022,7 +9105,7 @@ HRESULT BlockVector::AllocatePage(
                 ++newBlockSizeShift;
                 if (newBlockSize <= freeMemory || canExceedFreeMemory)
                 {
-                    hr = CreateBlock(newBlockSize, &newBlockIndex);
+                    hr = CreateBlock(newBlockSize, &newBlockIndex, letGo);
                 }
             }
         }
@@ -9032,6 +9115,9 @@ HRESULT BlockVector::AllocatePage(
             NormalBlock* const pBlock = m_Blocks[newBlockIndex];
             D3D12MA_ASSERT(pBlock->m_pMetadata->GetSize() >= size);
 
+            // larp: another block may have become empty while m_Mutex was let go. The first allocation in this one
+            // clears m_HasEmptyBlock, and that one would never be given back.
+            const bool otherEmptyBlock = letGo && m_HasEmptyBlock;
             hr = AllocateFromBlock(
                 pBlock,
                 size,
@@ -9042,6 +9128,8 @@ HRESULT BlockVector::AllocatePage(
                 pAllocation);
             if (SUCCEEDED(hr))
             {
+                if (otherEmptyBlock)
+                    m_HasEmptyBlock = true;
                 return hr;
             }
             else
@@ -9052,7 +9140,39 @@ HRESULT BlockVector::AllocatePage(
         }
     }
 
+    // larp: 3. The closed ones, where there was room nowhere else and no other could be made (LarpCloseHeaps).
+    for (size_t blockIndex = 0; closedToo && blockIndex < m_Blocks.size(); ++blockIndex)
+    {
+        NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
+        if (!pCurrBlock->m_LarpClosed.load(std::memory_order_relaxed))
+            continue;
+        const HRESULT hr = AllocateFromBlock(
+            pCurrBlock,
+            size,
+            alignment,
+            allocDesc.Flags,
+            allocDesc.pPrivateData,
+            allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK,
+            pAllocation);
+        if (SUCCEEDED(hr))
+        {
+            return hr;
+        }
+    }
+
     return E_OUTOFMEMORY;
+}
+
+// larp: LarpCloseHeaps.
+void BlockVector::LarpClose(ID3D12Heap* const* heaps, size_t count)
+{
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* const pBlock = m_Blocks[i];
+        const bool closed = std::find(heaps, heaps + count, pBlock->GetHeap()) != heaps + count;
+        pBlock->m_LarpClosed.store(closed, std::memory_order_relaxed);
+    }
 }
 
 HRESULT BlockVector::AllocateFromBlock(
@@ -9105,7 +9225,8 @@ HRESULT BlockVector::CommitAllocationRequest(
 
 HRESULT BlockVector::CreateBlock(
     UINT64 blockSize,
-    size_t* pNewBlockIndex)
+    size_t* pNewBlockIndex,
+    bool letGo)
 {
     NormalBlock* const pBlock = D3D12MA_NEW(m_hAllocator->GetAllocs(), NormalBlock)(
         m_hAllocator,
@@ -9114,14 +9235,19 @@ HRESULT BlockVector::CreateBlock(
         m_HeapFlags,
         blockSize,
         m_NextBlockId++);
-    HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
+    HRESULT hr;
+    {
+        // larp: nobody else knows the block before it is in m_Blocks.
+        MutexUnlockWrite unlocked(m_Mutex, letGo && m_hAllocator->UseMutex());
+        hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
+        if (SUCCEEDED(hr))
+            m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
+    }
     if (FAILED(hr))
     {
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
         return hr;
     }
-
-    m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
 
     m_Blocks.push_back(pBlock);
     if (pNewBlockIndex != NULL)
@@ -10223,6 +10349,18 @@ Pool::~Pool()
     m_Pimpl->GetAllocator()->UnregisterPool(this, m_Pimpl->GetDesc().HeapProperties.Type);
 
     D3D12MA_DELETE(m_Pimpl->GetAllocator()->GetAllocs(), m_Pimpl);
+}
+
+// larp: see the header.
+void LarpCloseHeaps(Pool* pool, ID3D12Heap* const* heaps, size_t count)
+{
+    pool->m_Pimpl->GetBlockVector()->LarpClose(heaps, count);
+}
+
+bool LarpInClosedHeap(const Allocation* allocation)
+{
+    return allocation->m_PackedData.GetType() == Allocation::TYPE_PLACED &&
+        allocation->m_Placed.block->m_LarpClosed.load(std::memory_order_relaxed);
 }
 #endif // _D3D12MA_POOL_FUNCTIONS
 

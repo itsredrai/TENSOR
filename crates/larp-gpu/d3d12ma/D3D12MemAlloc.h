@@ -600,6 +600,7 @@ private:
     friend class BlockMetadata_Linear;
     friend class DefragmentationContextPimpl;
     friend struct CommittedAllocationListItemTraits;
+    friend bool LarpInClosedHeap(const Allocation* allocation); // larp
     template<typename T> friend void D3D12MA_DELETE(const ALLOCATION_CALLBACKS&, T*);
     template<typename T> friend class PoolAllocator;
 
@@ -1055,6 +1056,7 @@ protected:
 private:
     friend class Allocator;
     friend class AllocatorPimpl;
+    friend void LarpCloseHeaps(Pool* pool, ID3D12Heap* const* heaps, size_t count); // larp
     template<typename T> friend void D3D12MA_DELETE(const ALLOCATION_CALLBACKS&, T*);
 
     PoolPimpl* m_Pimpl;
@@ -1064,6 +1066,12 @@ private:
 
     D3D12MA_CLASS_NO_COPY(Pool)
 };
+
+// larp: of the pool's heaps those in `heaps` are closed, all others open (again). Nothing more is placed in a closed one while
+// another has room or may be made, and one left empty goes back to the system.
+void LarpCloseHeaps(Pool* pool, ID3D12Heap* const* heaps, size_t count);
+// larp: whether the allocation lies in a closed heap.
+bool LarpInClosedHeap(const Allocation* allocation);
 
 
 /// \brief Bit flags to be used with ALLOCATOR_DESC::Flags.

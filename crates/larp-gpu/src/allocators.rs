@@ -28,7 +28,9 @@
 //! instead of reset, and a new one made in its place ([`tidy`]): the driver
 //! keeps the memory and gives it to whichever allocator grows next, and all
 //! of them together hold about what the frames in flight recorded. A list
-//! that is to lie idle leaves its allocator for that ([`Lease::leave`]).
+//! that is to lie idle leaves such an allocator ([`Lease::leave`]). Only on
+//! a card that is short of memory, or of what the processor sees of it
+//! ([`short`]).
 //!
 //! TENSOR: with all of them kept they still come to hold more for as long as
 //! the game is played, by the rare heavy frames: the driver's small pieces on
@@ -163,8 +165,10 @@ impl Lease {
     /// until the last of the lists it took is used again, seconds later or
     /// never, and end on the thread that records that list.
     pub(crate) fn leave(self, list: &ID3D12GraphicsCommandList) {
-        // (Where every allocator is kept for good the list may stay on it, and where one is made anew for its age, on
-        // one that is not near its end: a list idle for longer than the rest of it keeps one let go of till its next use.)
+        // (Where none is let go of for what it holds the list may stay, and where one is made anew for its age, on one that is
+        // not near its end: a list idle for longer than the rest of it keeps one let go of till its next use. With a limit it
+        // always leaves: one that holds little now is taken again, holds too much and is let go of, and the list would keep it
+        // all the same. In a drive of 15 minutes the driver held 457 MB of the card so, and 348 where every list left.)
         let near = old(self.pooled.since.load(Relaxed), clock(), lives() / 4 * 3);
         if (limit() == 0 && !near) || self.recording.load(Relaxed) {
             return;
@@ -233,15 +237,24 @@ static NOTHING: [Mutex<Option<Arc<Pooled>>>; 3] = [const { Mutex::new(None) }; 3
 /// to 31,000 and twelve; above 512 31,000 to 48,000 and five.
 const KEPT_MOST: u32 = 384;
 
+/// The switch for the bench, live: off, every one is kept.
+static LIMITED: crate::live::Live = crate::live::Live::new("LARP_ALLOCATORS_LIMITED", true);
+
 /// TENSOR: the number of commands `LARP_SMALL_ALLOCATORS` names, [`KEPT_MOST`]
-/// for `1` or `on`; 0 (not set, `0` or `off`): every allocator is kept. Off by
-/// default: an allocator's memory is nearly all the PC's, not the card's (438 of
-/// the driver's 1 MB pieces against 41 in one snapshot), and making new ones is
-/// steady work for the kernel.
+/// for `1` or `on` and, where it is not set, on a card that is [`short`]; 0
+/// (`0` or `off`, and on the other cards): every allocator is kept. In two
+/// drives of a quarter of an hour, the same way, the driver held 351 MB of a
+/// GTX 1650's memory with it, no more from the sixth minute on, and 440
+/// without, more with every minute; of its pieces the processor sees 5 of
+/// 64 KB for 1,188.
 fn limit() -> u32 {
     static LIMIT: OnceLock<u32> = OnceLock::new();
+    if !LIMITED.on() {
+        return 0;
+    }
     *LIMIT.get_or_init(|| {
-        let limit = limit_of(std::env::var("LARP_SMALL_ALLOCATORS").ok().as_deref());
+        let short = crate::host::host().is_none_or(|h| short(h.adapter_memory(), h.card_mapped_supported()));
+        let limit = limit_of(std::env::var("LARP_SMALL_ALLOCATORS").ok().as_deref(), short);
         tracing::info!(
             limit,
             "command allocators: one that held more commands than this is let go, not kept (LARP_SMALL_ALLOCATORS; 0: all are kept)"
@@ -250,10 +263,17 @@ fn limit() -> u32 {
     })
 }
 
-fn limit_of(asked: Option<&str>) -> u32 {
+/// Whether what the allocators hold is missed on a card with `memory` bytes of its own: there is little of it, or the
+/// processor sees 256 MB of it alone (`!whole`: no resizable BAR), in which the driver's pieces take the place of what
+/// is written there in every frame.
+fn short(memory: u64, whole: bool) -> bool {
+    memory < 7 << 30 || !whole
+}
+
+fn limit_of(asked: Option<&str>, short: bool) -> u32 {
     match asked.map(str::trim) {
-        None => 0,
-        Some(v) if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") => 0,
+        None | Some("") => if short { KEPT_MOST } else { 0 },
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => 0,
         Some(v) => v.parse::<u32>().ok().filter(|&n| n > 1).unwrap_or(KEPT_MOST),
     }
 }
@@ -398,7 +418,7 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::{Fill, KEPT_MOST, drain_preserving_capacity, limit_of, old, too_much};
+    use super::{Fill, KEPT_MOST, drain_preserving_capacity, limit_of, old, short, too_much};
 
     #[test]
     fn an_allocator_holds_the_most_that_was_in_it_at_once() {
@@ -433,13 +453,19 @@ mod tests {
 
     #[test]
     fn the_switch_is_on_off_or_a_number_of_commands() {
-        for v in ["1", "on"] {
-            assert_eq!(limit_of(Some(v)), KEPT_MOST, "{v:?}");
+        for card in [true, false] {
+            for v in [Some("1"), Some("on")] {
+                assert_eq!(limit_of(v, card), KEPT_MOST, "{v:?}");
+            }
+            for v in [Some("0"), Some(" 0 "), Some("off"), Some("OFF")] {
+                assert_eq!(limit_of(v, card), 0, "{v:?}");
+            }
+            assert_eq!(limit_of(Some("128 "), card), 128);
         }
-        for v in [None, Some(""), Some("0"), Some(" 0 "), Some("off"), Some("OFF")] {
-            assert_eq!(limit_of(v), 0, "{v:?}");
-        }
-        assert_eq!(limit_of(Some("128 ")), 128);
+        // Not set: by the card.
+        assert_eq!([None, Some("")].map(|v| [true, false].map(|card| limit_of(v, card))), [[KEPT_MOST, 0]; 2]);
+        // A small one, one whose memory the processor sees 256 MB of, and one that is neither.
+        assert!(short(4 << 30, true) && short(8 << 30, false) && !short(8 << 30, true));
     }
 
     #[test]
