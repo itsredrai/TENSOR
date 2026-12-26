@@ -18,7 +18,7 @@ const BUILD_DIR: &str = "TENSOR Engine";
 const VERSION: &str = "TENSOR.txt";
 const SHADERS: &str = "shader-replace";
 pub const EXE: &str = "tensor.exe";
-/// Its name up to 1.8.0, and that of the player's own AURA.
+/// Its name up to 1.8.0, and that of the player's own AURA. In our folder it is a second name of [`EXE`]'s file.
 const OLD_EXE: &str = "aura.exe";
 pub const MISSING: &str = "The TENSOR engine is missing. Put its folder \"TENSOR Engine\" beside the launcher.";
 
@@ -104,7 +104,7 @@ fn renew(base: &Path, config: &mut Config, build: Option<(PathBuf, String)>) -> 
     if !ours(config) || elsewhere {
         return Ok(());
     }
-    let old = place.join(OLD_EXE).is_file();
+    let old = !place.join(EXE).is_file();
     let exe = prepare(base, config, build)?;
     if old || exe != config.paths.larp_exe {
         config.paths.larp_exe = exe;
@@ -128,6 +128,7 @@ fn prepare(base: &Path, config: &Config, build: Option<(PathBuf, String)>) -> Re
             return Ok(old);
         }
         ensure!(exe.is_file(), MISSING);
+        name_twice(&to);
         return Ok(exe);
     };
     if !to.is_dir() {
@@ -144,13 +145,20 @@ fn prepare(base: &Path, config: &Config, build: Option<(PathBuf, String)>) -> Re
     } else if !exe.is_file() || !to.join(SHADERS).is_dir() || version(&to).as_deref() != Some(&new) {
         overlay(&from, &to)?;
     }
-    // The old one goes, here and in a package that has both: the updater of 1.8.0 takes none without it.
-    for dir in [&to, &from] {
-        if dir.join(EXE).is_file() {
-            let _ = fs::remove_file(dir.join(OLD_EXE));
-        }
+    // A package may have both: the updater of 1.8.0 takes none without the old one.
+    if from.join(EXE).is_file() {
+        let _ = fs::remove_file(from.join(OLD_EXE));
     }
+    name_twice(&to);
     Ok(exe)
+}
+
+/// The engine in `dir` answers to its old name too, for whoever goes back to 1.8.0: that one looks for aura.exe alone and
+/// copies its own engine over it. As both names are one file, tensor.exe, which the configuration names by then, is 1.8.0's
+/// as well. Where a file cannot have two names there is only the new one: two files would go apart.
+fn name_twice(dir: &Path) {
+    let _ = fs::remove_file(dir.join(OLD_EXE));
+    let _ = fs::hard_link(dir.join(EXE), dir.join(OLD_EXE));
 }
 
 /// Our build over the folder. The version goes last: an interrupted copy is made again.
@@ -236,7 +244,7 @@ mod tests {
     fn assert_new(root: &Path) {
         assert_eq!((read(root, EXE), read(root, VERSION)), ("1.8.1".into(), "1.8.1\n".into()));
         assert!(root.join("shader-replace/new.dxil").exists() && !root.join("shader-replace/old.dxil").exists());
-        assert!(!root.join(OLD_EXE).exists());
+        assert_eq!(read(root, OLD_EXE), "1.8.1");
         assert_eq!((read(root, "mods/my.asi"), read(root, "OptiScaler.ini")), ("mod".into(), "mine".into()));
     }
 
@@ -296,6 +304,30 @@ mod tests {
         assert_eq!(page, config);
     }
 
+    /// 1.8.0 copies its engine over aura.exe and starts what the configuration names.
+    #[test]
+    fn whoever_goes_back_to_1_8_0_gets_its_engine_and_can_come_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, from) = (temp.path().join("base"), temp.path().join("TENSOR Engine"));
+        let theirs = temp.path().join("1.8.0/aura.exe");
+        put(temp.path(), &[("1.8.0/aura.exe", "1.8.0")]);
+        let mut config = of_1_8_0(&base);
+        let root = place(&base);
+        for _ in 0..2 {
+            renew(&base, &mut config, new_build(&from)).unwrap();
+            assert_new(&root);
+            fs::copy(&theirs, root.join(OLD_EXE)).unwrap();
+            put(&root, &[(VERSION, "1.8.0\n")]);
+            assert_eq!(fs::read_to_string(&config.paths.larp_exe).unwrap(), "1.8.0");
+        }
+        // An engine that is as new as the package: nothing is copied, and the configuration is not written again.
+        renew(&base, &mut config, new_build(&from)).unwrap();
+        fs::remove_file(base.join("launcher-config.json")).unwrap();
+        renew(&base, &mut config, new_build(&from)).unwrap();
+        assert!(!base.join("launcher-config.json").exists());
+        assert_new(&root);
+    }
+
     #[test]
     fn an_update_broken_off_is_made_again() {
         type Break = fn(&Path);
@@ -335,7 +367,7 @@ mod tests {
             renew(&base, &mut config, build_in(&from)).unwrap();
             assert_eq!(config.paths.larp_exe, place(&base).join(EXE));
             assert_eq!((read(&place(&base), EXE), read(&place(&base), VERSION)), ("an older one".into(), "1.8.0\n".into()));
-            assert!(!place(&base).join(OLD_EXE).exists() && from.join(OLD_EXE).exists());
+            assert!(read(&place(&base), OLD_EXE) == "an older one" && from.join(OLD_EXE).exists());
             put(&place(&base), &[(EXE, "1.8.1"), (VERSION, "1.8.1\n")]);
         }
     }
@@ -347,10 +379,10 @@ mod tests {
         for _ in 0..2 {
             renew(temp.path(), &mut config, None).unwrap();
             assert_eq!(config.paths.larp_exe, place(temp.path()).join(EXE));
-            assert_eq!(read(&place(temp.path()), EXE), "1.8.0");
-            assert!(!place(temp.path()).join(OLD_EXE).exists());
+            assert_eq!((read(&place(temp.path()), EXE), read(&place(temp.path()), OLD_EXE)), ("1.8.0".into(), "1.8.0".into()));
         }
         fs::remove_file(&config.paths.larp_exe).unwrap();
+        fs::remove_file(place(temp.path()).join(OLD_EXE)).unwrap();
         assert_eq!(renew(temp.path(), &mut config, None).unwrap_err().to_string(), MISSING);
         assert_eq!(runtime_dir(&config.paths.larp_exe).unwrap_err().to_string(), MISSING);
         // Not copied to the end, under either name.

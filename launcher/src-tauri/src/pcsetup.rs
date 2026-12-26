@@ -670,15 +670,22 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
         .find(|p| p.is_dir())
 }
 
-/// Match the shader filenames packaged by scripts/build-release.ps1.
+/// Match the shader filenames packaged by scripts/build-release.ps1: one program's, or those of a mesh program and a pixel
+/// program that are drawn together.
 pub(crate) fn release_shader_name(name: &str) -> bool {
+    let is_hash = |h: &str| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit());
     let mut parts = name.split('.');
     let hash = parts.next().unwrap_or_default();
-    hash.len() == 16
-        && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && matches!(parts.next(), Some("compute" | "pixel" | "vertex" | "mesh"))
-        && matches!(parts.next(), Some("dxil" | "views" | "interface"))
-        && parts.next().is_none()
+    let (stage, kind) = (parts.next(), parts.next());
+    parts.next().is_none()
+        && match hash.split_once('-') {
+            Some((mesh, pixel)) => is_hash(mesh) && is_hash(pixel) && matches!(stage, Some("mesh" | "pixel")) && kind == Some("dxil"),
+            None => {
+                is_hash(hash)
+                    && matches!(stage, Some("compute" | "pixel" | "vertex" | "mesh"))
+                    && matches!(kind, Some("dxil" | "views" | "interface"))
+            }
+        }
 }
 
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
@@ -1369,6 +1376,22 @@ mod tests {
         assert!(vodka.join(TITLE).join("saves").join("0009000000000001").is_dir());
         let backups = fs::read_dir(vodka.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
         assert_eq!(backups, 1);
+    }
+
+    #[test]
+    fn a_shader_file_is_for_one_program_or_for_two_drawn_together() {
+        for name in ["a53a7977fe762268.compute.dxil", "a53a7977fe762268.mesh.views", "792314eae4f7da77-7bdefdfde461f6e3.pixel.dxil"] {
+            assert!(release_shader_name(name), "{name}");
+        }
+        for name in [
+            "792314eae4f7da77-7bdefdfde461f6e3.compute.dxil",
+            "792314eae4f7da77-7bdefdfde461f6e3.mesh.views",
+            "792314eae4f7da77-7bdefdfd.mesh.dxil",
+            "a53a7977fe762268.compute.dxil.bak",
+            "custom.dxil",
+        ] {
+            assert!(!release_shader_name(name), "{name}");
+        }
     }
 
     #[test]

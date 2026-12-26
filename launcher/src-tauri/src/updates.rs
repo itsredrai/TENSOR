@@ -25,6 +25,8 @@ const KEY: &str = "7d6987b1029dc6dc00b4e70ce98640f9635808bdcb42c176e4360de5843bb
 /// What the archive of a release holds, named as beside the launcher.
 const LAUNCHER: &str = "TENSOR Launcher.exe";
 const ENGINE: &str = "TENSOR Engine";
+/// The guide beside them. The archives of 1.8.0 and later have one.
+const GUIDE: &str = "README_RU.txt";
 const MOST: u64 = 512 * 1024 * 1024;
 
 static INSTALLED: Mutex<Option<String>> = Mutex::new(None);
@@ -165,7 +167,7 @@ fn unpack(file: File, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The new launcher and engine in the place of those at `exe`: both of them or neither.
+/// The new launcher and engine in the place of those at `exe`: both of them or neither. The guide follows them.
 fn swap(exe: &Path, new: &Path) -> Result<()> {
     let old = |path: &Path| {
         let mut name = path.as_os_str().to_owned();
@@ -199,6 +201,9 @@ fn swap(exe: &Path, new: &Path) -> Result<()> {
                 fs::rename(old(place), place).with_context(|| format!("Restore {}", old(place).display()))?;
             }
         }
+    } else {
+        // (An archive without one leaves the one that is there, and one that cannot be replaced stops nothing.)
+        let _ = fs::rename(new.join(GUIDE), exe.with_file_name(GUIDE));
     }
     result
 }
@@ -239,17 +244,25 @@ mod tests {
         let read = |name: &str| fs::read_to_string(temp.path().join(name)).unwrap();
         put("home/My TENSOR.exe", "1");
         put("home/TENSOR Engine/aura.exe", "1");
+        put("home/README_RU.txt", "1");
         let exe = temp.path().join("home/My TENSOR.exe");
         // Without its engine nothing changes.
         put("half/TENSOR Launcher.exe", "2");
+        put("half/README_RU.txt", "2");
         assert!(swap(&exe, &temp.path().join("half")).is_err());
         assert_eq!((read("home/My TENSOR.exe"), read("home/TENSOR Engine/aura.exe")), ("1".into(), "1".into()));
+        assert_eq!(read("home/README_RU.txt"), "1");
         for version in ["2", "3"] {
             put("new/TENSOR Launcher.exe", version);
             put("new/TENSOR Engine/tensor.exe", version);
+            // Of the last archive the guide is left out.
+            if version == "2" {
+                put("new/README_RU.txt", version);
+            }
             swap(&exe, &temp.path().join("new")).unwrap();
             assert_eq!((read("home/My TENSOR.exe"), read("home/TENSOR Engine/tensor.exe")), (version.into(), version.into()));
             assert!(!temp.path().join("home/TENSOR Engine/aura.exe").exists());
+            assert_eq!(read("home/README_RU.txt"), "2");
         }
         assert_eq!((read("home/My TENSOR.exe.old"), read("home/TENSOR Engine.old/tensor.exe")), ("2".into(), "2".into()));
     }
