@@ -114,6 +114,13 @@ pub(crate) enum Program {
     /// `CS_DepthCopy`: whole slices of one texture into another
     /// ([`depth_copies`]).
     Copy,
+    /// `CS_DepthUpscale` (`crate::depthshown`).
+    Upscale,
+    /// A pixel or compute program that stands behind that one and looks at no
+    /// depth texture: the dither over the finished picture, the blur's copies,
+    /// the minimap and the interface but for those of its programs that hide
+    /// what they draw behind the scene.
+    Plain,
 }
 
 /// The program of `stage` with hash `hash` (`crate::pipeline::Shader`). By
@@ -125,6 +132,33 @@ pub(crate) fn program(stage: &str, hash: &str) -> Program {
         // CS_BatchCullPreSkinnedMeshlets_ParaboloidShadows.
         ("compute", "9146291b38ea9ce1" | "764ca63daec9c616" | "87bf9e3f2bf2f052") => Program::Blind,
         ("compute", "ec982aaadc623a49") => Program::Copy,
+        ("compute", "53bf43a0abccda0e") => Program::Upscale,
+        // ComputeLuxCompressionInfoSmooth.
+        ("compute", "3fe821a8916a4564") => Program::Plain,
+        // PS_CopyDithering, PS_BlitColour, PS_BlitDiffuse, PS_PassthroughCopy,
+        // PS_GaussianPyramidAnalysis, PS_GaussianPyramidSynthesis, PS_Clear.
+        (
+            "pixel",
+            "b30b0ce52e51bc0c" | "edc1cad8ffb79bc9" | "1092022f53279ee7" | "8653e7e2dc1e88dc" | "dfa53500ff122e4e"
+            | "488bc9fa457323b5" | "06295fb1d1aefb78",
+        ) => Program::Plain,
+        // PS_MapBGSheen, PS_MinimapDraw, PS_MinimapWaterDraw,
+        // PS_OutlinesRender, PS_DrawMask, PS_DrawRoundedMask,
+        // PS_DrawRoundedBorder.
+        (
+            "pixel",
+            "9c089a8d8d276cb7" | "af0cbb33fc5c402f" | "61d47169dce53a3b" | "a81ef4e3589ae3fa" | "4e0caf64565aac67"
+            | "2b8d09f065b4908f" | "8048618c97ebcf51",
+        ) => Program::Plain,
+        // The interface's: FVertexCxformEAlpha (two), FTexTGCxformEAlpha,
+        // FTexTGCxformEAlphaDither, FSolid, the two with a gradient's mask,
+        // FVertexEAlpha (two), FTexTGEAlpha, FTexTGEAlphaDither, FText (two).
+        (
+            "pixel",
+            "e370f602fa0db9b2" | "02c6cf86ca283ce1" | "46447d58f4954cd1" | "a1f23b1756077215" | "d6cb1d3aba5b7971"
+            | "872592596b3651f0" | "ef39b3d17eb0a1ec" | "013b71326830b11b" | "a820d0c3bdb59905" | "82ba5eae46a856a4"
+            | "de80067ca859ebbf" | "fb0b42420f99e5e7" | "59488c88b69f7bc5",
+        ) => Program::Plain,
         _ => Program::Other,
     }
 }
@@ -417,7 +451,12 @@ mod tests {
         assert_eq!(program("compute", "764ca63daec9c616"), Program::Blind);
         assert_eq!(program("compute", "87bf9e3f2bf2f052"), Program::Blind);
         assert_eq!(program("pixel", "ec982aaadc623a49"), Program::Other);
-        assert_eq!(program("compute", "53bf43a0abccda0e"), Program::Other);
+        assert_eq!(program("compute", "53bf43a0abccda0e"), Program::Upscale);
+        assert_eq!(program("pixel", "b30b0ce52e51bc0c"), Program::Plain);
+        assert_eq!(program("vertex", "b30b0ce52e51bc0c"), Program::Other);
+        // A marker hidden behind the scene reads that depth.
+        assert_eq!(program("pixel", "91cbe89832eb575b"), Program::Other);
+        assert_eq!(program("compute", "71883e40620a567a"), Program::Other);
     }
 
     /// The title's shadow map of a lamp: 256 x 256, three slices.
