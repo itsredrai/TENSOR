@@ -8,10 +8,13 @@
 //! [`crate::lightfg`], and [`crate::lightshow`] says when.
 //!
 //! Without an older plane (the first frame, a cut, another size), with an HDR window (the plane is not blended as it is
-//! there) and until the programs are made nothing is recorded here, and the plane is drawn by [`crate::planes`].
+//! there) and until the programs and the textures are made, both on threads of their own, nothing is recorded here, and the
+//! plane is drawn by [`crate::planes`].
 //!
 //! `LARP_LIGHTOVER=0` leaves it out; `LARP_LIGHTOVER_HLSL=<file>` takes the programs from a file and again whenever it
-//! changes, for the bench.
+//! changes, for the bench. `LARP_LIGHTOVER_WIDE=0` and `LARP_LIGHTOVER_CELLS=0`, at any time, take the first forms of the search
+//! and of the choice behind it again ([`WIDE`], [`CELLS`]), `LARP_LIGHTOVER_SQUARES=0` draws over the whole window
+//! ([`SQUARES`]).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -25,8 +28,22 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::dlssfg::Over;
 use crate::host::{Host, transition};
 use crate::light::{read_view, written_view};
+use crate::lightshow::ahead::{self, Order};
 
 const SOURCE: &str = include_str!("lightover.hlsl");
+
+/// `LARP_LIGHTOVER_WIDE=0` searches as it was first written, with one thread for a tile. A map that turns is some 200 tiles:
+/// 4 groups for the whole card, whose threads wait for one read after the other. The program with 64 threads for a tile finds
+/// the same to the bit.
+static WIDE: crate::live::Live = crate::live::Live::new("LARP_LIGHTOVER_WIDE", true);
+
+/// `LARP_LIGHTOVER_CELLS=0` has each cell choose its way as it was first written, with one thread for every cell there is. Some
+/// 700 of them have changed under that map; the programs with 64 threads for each of those alone find the same to the bit.
+static CELLS: crate::live::Live = crate::live::Live::new("LARP_LIGHTOVER_CELLS", true);
+
+/// `LARP_LIGHTOVER_SQUARES=0` draws the interface with one triangle over the whole window, and the title's own as
+/// [`crate::planes`] does. Most of it is empty: the vertex program leaves out the squares of 64 x 64 px nothing stands in.
+static SQUARES: crate::live::Live = crate::live::Live::new("LARP_LIGHTOVER_SQUARES", true);
 
 /// The sizes of the textures: the window's, its cells of 8 x 8 px, its tiles of 2 x 2 cells, whole tiles in 4 x 4 and in
 /// 2 x 2 parts, and the votes for the ways things go.
@@ -40,11 +57,14 @@ enum Size {
     Votes,
 }
 
-/// How many groups a pass runs in: one for each tile, for each 64 of the tiles listed, for 8 x 8 cells, for each cell.
+/// How many groups a pass runs in: one for each tile, for each 64 of the tiles listed, for each of those, for each cell of
+/// those, for 8 x 8 cells, for each cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Groups {
     Tiles,
     Listed,
+    EachListed,
+    ListedCells,
     ManyCells,
     Cells,
 }
@@ -74,7 +94,7 @@ struct Pass {
     /// t0, t1, ... and u0, u1, ...
     reads: &'static [Of],
     writes: &'static [Of],
-    /// Set to 0 ahead of the pass; a texture of whole numbers.
+    /// Set to 0 ahead of the pass, the list of the tiles to [`NO_TILE`]; a texture of whole numbers.
     clears: &'static [Of],
 }
 
@@ -140,7 +160,7 @@ const PASSES: [Pass; 7] = [
             Of::Own(CAME),
             Of::Own(WENT),
         ],
-        clears: &[Of::Own(SUMS)],
+        clears: &[Of::Own(SUMS), Of::Own(LIST)],
     },
     Pass {
         program: 1,
@@ -197,6 +217,50 @@ const PASSES: [Pass; 7] = [
     },
 ];
 
+/// What may stand in place of the second of them to the fifth, with 64 threads for a tile ([`WIDE`]) and for a cell
+/// ([`CELLS`]). The latter go by the list, and leave alone what the former wrote for every other cell: 0.
+static WIDE_PASSES: [Pass; 4] = [
+    Pass { program: FIRST_WIDE, groups: Groups::EachListed, ..PASSES[1] },
+    Pass {
+        program: FIRST_WIDE + 1,
+        groups: Groups::ListedCells,
+        reads: &[Of::Own(NOW), Of::OwnBefore(NOW), Of::Own(CELL), Of::Own(SUMS), Of::Own(FOUND), Of::Own(LIST)],
+        clears: PASSES[2].writes,
+        ..PASSES[2]
+    },
+    Pass {
+        program: FIRST_WIDE + 2,
+        groups: Groups::ListedCells,
+        reads: &[Of::Own(NOW), Of::OwnBefore(NOW), Of::Own(CELL), Of::Own(SUMS), Of::Own(FIRST), Of::Own(CLAIMS), Of::Own(LIST)],
+        clears: PASSES[3].writes,
+        ..PASSES[3]
+    },
+    Pass {
+        program: FIRST_WIDE + 2,
+        groups: Groups::ListedCells,
+        reads: &[Of::Own(NOW), Of::OwnBefore(NOW), Of::Own(CELL), Of::Own(SUMS), Of::Own(SECOND), Of::Own(CLAIMS), Of::Own(LIST)],
+        clears: PASSES[4].writes,
+        ..PASSES[4]
+    },
+];
+
+/// The passes of a pair, with the search and the choice behind it in one form or the other.
+fn passes(wide: bool, cells: bool) -> impl Iterator<Item = &'static Pass> {
+    PASSES.iter().enumerate().map(move |(number, pass)| match number {
+        1 if wide => &WIDE_PASSES[0],
+        2..=4 if cells => &WIDE_PASSES[number - 1],
+        _ => pass,
+    })
+}
+
+/// Whether anything can ask for the compute program of that number: a pass as the launch has them, or, where levers move the
+/// switches, any pass. (Of the 7 s the compiler has with all of them the first forms are more than two.)
+fn needed(program: usize, wide: bool, cells: bool, levers: bool) -> bool {
+    let forms = [(wide, cells), (!wide, !cells)];
+    let asked = forms.iter().take(if levers { 2 } else { 1 });
+    asked.flat_map(|&(wide, cells)| passes(wide, cells)).chain([&THROW]).any(|pass| pass.program == program)
+}
+
 /// Ahead of each picture's draw.
 const THROW: Pass = Pass {
     program: 6,
@@ -219,17 +283,41 @@ const DRAWN: [Of; 8] = [
 ];
 const TEXEL: usize = 7;
 const CORNER: usize = 8;
-/// The compute programs ahead of them.
-const COMPUTED: usize = 7;
+/// The compute programs stand ahead of them, and behind them those for [`WIDE_PASSES`].
+const FIRST_WIDE: usize = 9;
+const WIDE_ONES: usize = 3;
+/// The corners of the squares of the window that hold anything, and the pixel program that shows the newer plane as it is.
+const SQUARE: usize = 12;
+const PLAIN: usize = 13;
+/// The one that shows a picture as it is, not blended.
+const PICTURE: usize = 14;
+/// The side of a square, in pixels.
+const SQUARE_SIDE: u32 = 64;
 
-/// Tiles searched for a pair, as `lightover.hlsl` has it, 64 to a group.
+/// How the plane is drawn: over the whole window or by squares, on its way between two frames or, by squares, as it is. The
+/// last draws those squares of a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Draw {
+    Whole,
+    Squares,
+    AsItIs,
+    Picture,
+}
+
+impl Draw {
+    const ALL: [Draw; 4] = [Draw::Whole, Draw::Squares, Draw::AsItIs, Draw::Picture];
+}
+
+/// Tiles searched for a pair, as `lightover.hlsl` has it.
 const MOST_TILES: u32 = 768;
+/// What stands in the list behind the last of them.
+const NO_TILE: u32 = u32::MAX;
 
 /// The views of a pass: as many as the pass with the most reads and writes.
 const READ: u32 = 9;
 const WRITTEN: u32 = 8;
 const TABLE: u32 = READ + WRITTEN;
-/// Passes and draws whose views last until their lists have run: a pair has up to 17 of them.
+/// Passes and draws whose views last until their lists have run: a pair has up to 20 of them.
 const RING: u32 = 512;
 
 /// The constants of the programs, as `lightover.hlsl` names them.
@@ -248,6 +336,7 @@ const _: () = assert!(CONSTANTS == 8);
 
 /// [`Given::flags`].
 const NOTHING_BEFORE: u32 = 1;
+const AS_IT_IS: u32 = 2;
 
 /// `share`: how far the picture to make is on the way from the newer frame to the older.
 fn given(window: [u32; 2], share: f32, flags: u32) -> Given {
@@ -266,11 +355,17 @@ fn side_of(size: Size, window: [u32; 2]) -> [u32; 2] {
     }
 }
 
+fn squares_of(window: [u32; 2]) -> u32 {
+    window.map(|side| side.div_ceil(SQUARE_SIDE)).iter().product()
+}
+
 fn groups_of(groups: Groups, window: [u32; 2]) -> [u32; 2] {
     let cells = side_of(Size::Cells, window);
     match groups {
         Groups::Tiles => side_of(Size::Tiles, window),
         Groups::Listed => [MOST_TILES / 64, 1],
+        Groups::EachListed => [MOST_TILES, 1],
+        Groups::ListedCells => [MOST_TILES * 4, 1],
         Groups::ManyCells => cells.map(|side| side.div_ceil(8)),
         Groups::Cells => cells,
     }
@@ -307,11 +402,15 @@ struct Programs {
 
 /// The programs of one source.
 struct All {
-    computed: Vec<ID3D12PipelineState>,
+    /// By their numbers, those that are [`needed`].
+    computed: Vec<Option<ID3D12PipelineState>>,
     texel: Vec<u8>,
     corner: Vec<u8>,
-    /// The draw for each format of the window's buffers (`None`: the host refused).
-    drawn: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+    square: Vec<u8>,
+    plain: Vec<u8>,
+    picture: Vec<u8>,
+    /// The draws for each format of the window's buffers (`None`: the host refused).
+    drawn: Mutex<Vec<(i32, Draw, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -360,7 +459,10 @@ fn programs(format: DXGI_FORMAT) -> Option<&'static Programs> {
             let Some(host) = crate::host::host() else { return };
             let made = match Programs::new(&host.device) {
                 Ok(programs) => {
-                    let _ = programs.all(&host.device).drawn(&host.device, &programs.root, format);
+                    let all = programs.all(&host.device);
+                    for draw in Draw::ALL {
+                        let _ = all.drawn(&host.device, &programs.root, format, draw);
+                    }
                     tracing::info!("TENSOR frame generation: the interface moves with its pictures");
                     Some(programs)
                 }
@@ -381,8 +483,8 @@ fn programs(format: DXGI_FORMAT) -> Option<&'static Programs> {
 fn compile(source: &str, program: usize) -> windows::core::Result<Vec<u8>> {
     use windows::core::s;
     let target = match program {
-        TEXEL => s!("ps_5_1"),
-        CORNER => s!("vs_5_1"),
+        TEXEL | PLAIN | PICTURE => s!("ps_5_1"),
+        CORNER | SQUARE => s!("vs_5_1"),
         _ => s!("cs_5_1"),
     };
     crate::host::compile(&format!("#define PASS {program}\n{source}"), s!("main"), target)
@@ -405,23 +507,35 @@ impl All {
                 })
             }
         };
+        let levers = crate::cadence::levers_wanted();
         Ok(Arc::new(All {
-            computed: (0..COMPUTED).map(one).collect::<windows::core::Result<_>>()?,
+            computed: (0..FIRST_WIDE + WIDE_ONES)
+                .map(|program| needed(program, WIDE.on(), CELLS.on(), levers).then(|| one(program)).transpose())
+                .collect::<windows::core::Result<_>>()?,
             texel: compile(source, TEXEL)?,
             corner: compile(source, CORNER)?,
+            square: compile(source, SQUARE)?,
+            plain: compile(source, PLAIN)?,
+            picture: compile(source, PICTURE)?,
             drawn: Mutex::default(),
         }))
     }
 
-    /// The pipeline that draws into a target of `format`, blended as [`crate::planes`] blends a plane.
-    fn drawn(&self, device: &ID3D12Device, root: &ID3D12RootSignature, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    /// The pipeline that draws into a target of `format`, a plane blended as [`crate::planes`] blends it.
+    fn drawn(&self, device: &ID3D12Device, root: &ID3D12RootSignature, format: DXGI_FORMAT, draw: Draw) -> Option<ID3D12PipelineState> {
         let mut drawn = self.drawn.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, pipeline)) = drawn.iter().find(|d| d.0 == format.0) {
+        if let Some((_, _, pipeline)) = drawn.iter().find(|d| (d.0, d.1) == (format.0, draw)) {
             return pipeline.clone();
         }
+        let (corner, texel) = match draw {
+            Draw::Whole => (&self.corner, &self.texel),
+            Draw::Squares => (&self.square, &self.texel),
+            Draw::AsItIs => (&self.square, &self.plain),
+            Draw::Picture => (&self.square, &self.picture),
+        };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(),
+            BlendEnable: (draw != Draw::Picture).into(),
             SrcBlend: D3D12_BLEND_ONE,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
@@ -438,8 +552,8 @@ impl All {
         let made = unsafe {
             device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(root),
-                VS: code(&self.corner),
-                PS: code(&self.texel),
+                VS: code(corner),
+                PS: code(texel),
                 BlendState: blending,
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
@@ -462,7 +576,7 @@ impl All {
                 None
             }
         };
-        drawn.push((format.0, pipeline.clone()));
+        drawn.push((format.0, draw, pipeline.clone()));
         pipeline
     }
 }
@@ -629,6 +743,8 @@ impl Programs {
         given: &Given,
         states: &mut States<'a>,
     ) {
+        // (There is one for each pass that can be asked for.)
+        let Some(Some(pipeline)) = all.computed.get(pass.program) else { return };
         let of = |of: &Of| match *of {
             Of::Plane => Some(plane),
             Of::Own(at) | Of::OwnBefore(at) => textures.own(*of, turn).map(|t| (t, OWN[at].format)),
@@ -649,14 +765,66 @@ impl Programs {
             for &of in pass.clears {
                 let (Some(texture), Some(place)) = (textures.own(of, turn), pass.writes.iter().position(|w| *w == of)) else { continue };
                 let slot = table + READ + place as u32;
-                list.ClearUnorderedAccessViewUint(self.on_card(slot), self.on_processor(&self.clear, slot), texture, &[0; 4], &[]);
+                let to = if of == Of::Own(LIST) { [NO_TILE; 4] } else { [0; 4] };
+                list.ClearUnorderedAccessViewUint(self.on_card(slot), self.on_processor(&self.clear, slot), texture, &to, &[]);
                 list.ResourceBarrier(&[behind_write(texture)]);
             }
-            list.SetPipelineState(&all.computed[pass.program]);
+            list.SetPipelineState(pipeline);
             list.SetComputeRoot32BitConstants(0, CONSTANTS, std::ptr::from_ref(given).cast(), 0);
             list.SetComputeRootDescriptorTable(1, self.on_card(table));
             let [x, y] = groups_of(pass.groups, textures.window);
             list.Dispatch(x, y, 1);
+        }
+    }
+
+    /// Records the draw `pipeline` makes of `first`, which stands where the programs have the plane, into all of `back`, or into
+    /// the squares of it that hold anything by `kept`; its programs read `given`.
+    ///
+    /// # Safety
+    /// An open list, with `back` a render target in it; `first`, readable by pixel programs, and `kept` live until it has run.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        pipeline: &ID3D12PipelineState,
+        first: (&ID3D12Resource, DXGI_FORMAT),
+        kept: &Kept,
+        given: &Given,
+        by_squares: bool,
+    ) {
+        let reads: Vec<_> = DRAWN
+            .iter()
+            .filter_map(|&of| match of {
+                Of::Plane => Some(first),
+                Of::Own(at) | Of::OwnBefore(at) => kept.textures.own(of, kept.turn).map(|t| (t, OWN[at].format)),
+            })
+            .collect();
+        let target = host.rtv(0, Some(back), None);
+        let size = given.shown;
+        // SAFETY: the caller's open list and live textures; our heaps, root signature and pipelines live for the process.
+        unsafe {
+            let table = self.table(&host.device, &reads, &[]);
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetGraphicsRootSignature(&self.root);
+            list.SetPipelineState(pipeline);
+            list.SetGraphicsRoot32BitConstants(0, CONSTANTS, std::ptr::from_ref(given).cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, self.on_card(table));
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: size[0] as f32,
+                Height: size[1] as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+            // (A triangle, or a strip of two for each square.)
+            let (topology, corners, squares) = if by_squares { (5, 4, squares_of(size)) } else { (4, 3, 1) };
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(topology));
+            list.DrawInstanced(corners, squares, 0, 0);
         }
     }
 }
@@ -754,6 +922,35 @@ fn behind_write(texture: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Those for the window's size, made on the generator's own thread.
+static MADE: Mutex<Order<[u32; 2], Textures>> = Mutex::new(Order::new());
+
+/// Has the textures for `window` made, if they are not there and there will be programs for them.
+pub(crate) fn ahead(window: [u32; 2]) {
+    if !wanted() || crate::hdr::hdr_active() || matches!(PROGRAMS.get(), Some(None)) {
+        return;
+    }
+    ahead::ask(&MADE, window, "the interface's textures", move || {
+        let host = crate::host::host().ok_or("there is no card")?;
+        let began = std::time::Instant::now();
+        let made = Textures::new(&host.device, window).map_err(|e| e.to_string())?;
+        tracing::info!(
+            kb = bytes(window) >> 10,
+            ms = began.elapsed().as_millis() as u64,
+            "TENSOR frame generation: the interface's textures are made"
+        );
+        Ok(made)
+    });
+}
+
+/// The generator went off: textures that nobody took are let go of.
+pub(crate) fn forget() {
+    let ready = MADE.lock().unwrap_or_else(PoisonError::into_inner).forget();
+    if let Some(ready) = ready {
+        ahead::let_go(vec![Box::new(ready)]);
+    }
+}
+
 /// The plane of the last frame it was kept of, for the next one. A list that was recorded from one names its textures: a
 /// clone stays until the card is through with it.
 #[derive(Clone)]
@@ -798,25 +995,22 @@ pub(crate) fn keep(
     let compared = follows && was.as_ref().is_some_and(|was| was.of == of);
     let (textures, turn) = match was {
         Some(was) => (was.textures, was.turn + 1),
-        None => match Textures::new(&host.device, window) {
-            Ok(made) => {
-                tracing::info!(kb = bytes(window) >> 10, "TENSOR frame generation: the interface's textures are made");
-                (Arc::new(made), 0)
-            }
-            Err(e) => {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!("TENSOR frame generation: the interface's textures were not made ({e})"));
+        None => {
+            let made = MADE.lock().unwrap_or_else(PoisonError::into_inner).take(window);
+            let Some(made) = made else {
+                ahead(window);
                 return;
-            }
-        },
+            };
+            (Arc::new(made), 0)
+        }
     };
-    let (given, passes) = if compared { (given(window, 0.0, 0), PASSES.len()) } else { (given(window, 0.0, NOTHING_BEFORE), 1) };
+    let (given, most) = if compared { (given(window, 0.0, 0), PASSES.len()) } else { (given(window, 0.0, NOTHING_BEFORE), 1) };
     let all = programs.all(&host.device);
     let plane = (&plane.texture, *viewed);
     let mut states = States(Vec::new());
     // SAFETY: the caller's open list; the caller keeps the plane and a clone of `kept` until it has run.
     unsafe {
-        for pass in PASSES.iter().take(passes) {
+        for pass in passes(WIDE.on(), CELLS.on()).take(most) {
             programs.record(&host.device, list, &all, pass, &textures, plane, turn, &given, &mut states);
         }
         list.ResourceBarrier(&states.rest());
@@ -825,9 +1019,9 @@ pub(crate) fn keep(
     *kept = Some(Kept { textures, turn, of, compared });
 }
 
-/// Records into `list` the draw of `plane`, the one [`keep`] was given for `kept`, over all of `back` as it is `share` of the
-/// way back to the frame before; the rest as [`crate::planes::record`] has it, which draws it where this returns false:
-/// nothing was recorded then.
+/// Records into `list` the draw of `plane`, the one [`keep`] was given last with `kept`, over all of `back` as it is that share
+/// of the way back to the frame before, or as it is where there is none; the rest as [`crate::planes::record`] has it, which
+/// draws it where this returns false: nothing was recorded then.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     host: &Host,
@@ -837,48 +1031,82 @@ pub(crate) fn record(
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
-    between: Option<(&Kept, f32)>,
+    kept: Option<(&Kept, Option<f32>)>,
 ) -> bool {
-    let Some((kept, share)) = between.filter(|(kept, _)| kept.compared && kept.textures.window == size) else { return false };
+    let Some((kept, share)) = kept.filter(|(kept, _)| kept.textures.window == size) else { return false };
+    let share = share.filter(|_| kept.compared);
+    let draw = match (share, SQUARES.on()) {
+        (Some(_), true) => Draw::Squares,
+        (Some(_), false) => Draw::Whole,
+        (None, true) if kept.is_of(plane, viewed) => Draw::AsItIs,
+        _ => return false,
+    };
     let Some(Some(programs)) = PROGRAMS.get() else { return false };
     let device = &host.device;
     let all = programs.all(device);
-    let Some(pipeline) = all.drawn(device, &programs.root, format) else { return false };
-    let (textures, turn) = (&*kept.textures, kept.turn);
-    let given = given(size, share, 0);
-    let mut states = States(Vec::new());
-    let reads: Vec<_> = DRAWN
-        .iter()
-        .filter_map(|&of| match of {
-            Of::Plane => Some((plane, viewed)),
-            Of::Own(at) | Of::OwnBefore(at) => textures.own(of, turn).map(|t| (t, OWN[at].format)),
-        })
-        .collect();
-    let target = host.rtv(0, Some(back), None);
+    let Some(pipeline) = all.drawn(device, &programs.root, format, draw) else { return false };
+    let given = given(size, share.unwrap_or(0.0), if share.is_none() { AS_IT_IS } else { 0 });
+    let plane = (plane, viewed);
     // SAFETY: an open list; the caller keeps the plane and a clone of `kept` until it has run; our own objects live as long
     // as the process.
     unsafe {
-        programs.record(device, list, &all, &THROW, textures, (plane, viewed), turn, &given, &mut states);
-        list.ResourceBarrier(&states.rest());
-        let table = programs.table(device, &reads, &[]);
-        list.SetGraphicsRootSignature(&programs.root);
-        list.SetPipelineState(&pipeline);
-        list.SetGraphicsRoot32BitConstants(0, CONSTANTS, (&raw const given).cast(), 0);
-        list.SetGraphicsRootDescriptorTable(1, programs.on_card(table));
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-        list.DrawInstanced(3, 1, 0, 0);
+        if share.is_some() {
+            let mut states = States(Vec::new());
+            programs.record(device, list, &all, &THROW, &kept.textures, plane, kept.turn, &given, &mut states);
+            list.ResourceBarrier(&states.rest());
+        }
+        programs.draw(host, list, back, &pipeline, plane, kept, &given, draw != Draw::Whole);
     }
     true
+}
+
+impl Kept {
+    /// Whether what its cells hold is known of `plane`: of the one that was kept last, and of no other.
+    fn is_of(&self, plane: &ID3D12Resource, viewed: DXGI_FORMAT) -> bool {
+        // SAFETY: a plain query of a live texture.
+        let desc = unsafe { plane.GetDesc() };
+        self.of == Some(([desc.Width as u32, desc.Height], viewed))
+    }
+}
+
+/// The squares of the window in which the interface of a pair's newer frame holds anything: a picture of the window's size can
+/// be drawn in them alone. Whoever has this can draw.
+pub(crate) struct Squares<'a> {
+    kept: &'a Kept,
+    window: [u32; 2],
+    pipeline: ID3D12PipelineState,
+}
+
+/// Those of `over`, the planes [`keep`] was given last with `kept`, in a window of `window` and `format`. None where that is
+/// not all there is over the picture, or its programs are not there.
+pub(crate) fn squares<'a>(host: &Host, kept: &'a Kept, over: &[Over], window: [u32; 2], format: DXGI_FORMAT) -> Option<Squares<'a>> {
+    let [(plane, viewed)] = over else { return None };
+    if kept.textures.window != window || !kept.is_of(&plane.texture, *viewed) {
+        return None;
+    }
+    let programs = PROGRAMS.get()?.as_ref()?;
+    let pipeline = programs.all(&host.device).drawn(&host.device, &programs.root, format, Draw::Picture)?;
+    Some(Squares { kept, window, pipeline })
+}
+
+impl Squares<'_> {
+    /// Records into `list` those of `picture`, which is read in `format`, over those of `back`.
+    ///
+    /// # Safety
+    /// An open list, with `back` a render target in it; `picture`, of the window's size and readable by pixel programs, and a
+    /// clone of what was kept live until it has run.
+    pub(crate) unsafe fn record(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        (picture, format): (&ID3D12Resource, DXGI_FORMAT),
+    ) {
+        let Some(Some(programs)) = PROGRAMS.get() else { return };
+        let given = given(self.window, 0.0, AS_IT_IS);
+        // SAFETY: as the caller promises; our own objects live as long as the process.
+        unsafe { programs.draw(host, list, back, &self.pipeline, (picture, format), self.kept, &given, true) };
+    }
 }
 
 #[cfg(test)]
@@ -887,9 +1115,10 @@ mod tests {
 
     #[test]
     fn the_programs_compile() {
-        for program in 0..=CORNER {
+        for program in 0..=PICTURE {
             let code = compile(SOURCE, program).unwrap_or_else(|e| panic!("program {program}: {e}"));
             assert!(code.len() > 500, "program {program}: {} bytes", code.len());
+            assert!(!crate::lightfg::two_ways_out(&code), "program {program}");
         }
     }
 
@@ -897,33 +1126,50 @@ mod tests {
     /// pass fits the views there are, and only what a pass writes is cleared for it.
     #[test]
     fn the_table_holds_together() {
-        let mut written = Vec::new();
-        let read = |of: &Of, written: &[usize], number: usize| match of {
-            Of::Own(at) => assert!(written.contains(at), "pass {number} reads {at} before it is written"),
-            Of::OwnBefore(at) => assert!(OWN[*at].turns, "pass {number}: nothing is kept of {at}"),
-            Of::Plane => {}
-        };
-        for (number, pass) in PASSES.iter().chain([&THROW]).enumerate() {
-            assert!(pass.reads.len() <= READ as usize && pass.writes.len() <= WRITTEN as usize, "pass {number}");
-            assert!(pass.program < COMPUTED);
-            for of in pass.reads {
-                assert!(!pass.writes.contains(of), "pass {number} reads what it writes: {of:?}");
-                read(of, &written, number);
+        for (wide, cells) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut written = Vec::new();
+            let read = |of: &Of, written: &[usize], number: usize| match of {
+                Of::Own(at) => assert!(written.contains(at), "pass {number} reads {at} before it is written"),
+                Of::OwnBefore(at) => assert!(OWN[*at].turns, "pass {number}: nothing is kept of {at}"),
+                Of::Plane => {}
+            };
+            for (number, pass) in passes(wide, cells).chain([&THROW]).enumerate() {
+                assert!(pass.reads.len() <= READ as usize && pass.writes.len() <= WRITTEN as usize, "pass {number}");
+                assert!(pass.program < TEXEL || (FIRST_WIDE..FIRST_WIDE + WIDE_ONES).contains(&pass.program));
+                for of in pass.reads {
+                    assert!(!pass.writes.contains(of), "pass {number} reads what it writes: {of:?}");
+                    read(of, &written, number);
+                }
+                for of in pass.writes {
+                    let Of::Own(at) = of else { panic!("pass {number} writes {of:?}") };
+                    written.push(*at);
+                }
+                for of in pass.clears {
+                    assert!(pass.writes.contains(of), "pass {number} clears what it does not write");
+                    assert!(matches!(of, Of::Own(at) if matches!(OWN[*at].format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32G32B32A32_UINT)));
+                }
             }
-            for of in pass.writes {
-                let Of::Own(at) = of else { panic!("pass {number} writes {of:?}") };
-                written.push(*at);
-            }
-            for of in pass.clears {
-                assert!(pass.writes.contains(of), "pass {number} clears what it does not write");
-                assert!(matches!(of, Of::Own(at) if matches!(OWN[*at].format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32G32B32A32_UINT)));
-            }
+            assert!(DRAWN.len() <= READ as usize);
+            DRAWN.iter().for_each(|of| read(of, &written, TEXEL));
+            assert!((0..OWN.len()).all(|at| written.contains(&at)));
+            // What is kept for the next pair is written by the pass every frame has.
+            assert!((0..OWN.len()).all(|at| !OWN[at].turns || PASSES[0].writes.contains(&Of::Own(at))));
         }
-        assert!(DRAWN.len() <= READ as usize);
-        DRAWN.iter().for_each(|of| read(of, &written, TEXEL));
-        assert!((0..OWN.len()).all(|at| written.contains(&at)));
-        // What is kept for the next pair is written by the pass every frame has.
-        assert!((0..OWN.len()).all(|at| !OWN[at].turns || PASSES[0].writes.contains(&Of::Own(at))));
+    }
+
+    /// No pass goes without its program, whatever the switches say, and none is made for nothing.
+    #[test]
+    fn every_pass_finds_its_program() {
+        let made = |wide, cells, levers| -> Vec<usize> {
+            (0..FIRST_WIDE + WIDE_ONES).filter(|&program| needed(program, wide, cells, levers)).collect()
+        };
+        assert_eq!(made(true, true, false), [0, 4, 5, 6, 9, 10, 11]);
+        assert_eq!(made(false, false, false), [0, 1, 2, 3, 4, 5, 6]);
+        for (wide, cells) in [(false, false), (true, false), (false, true), (true, true)] {
+            let [alone, levers] = [made(wide, cells, false), made(wide, cells, true)];
+            assert!(passes(wide, cells).chain([&THROW]).all(|pass| alone.contains(&pass.program)));
+            assert_eq!(levers, [0, 1, 2, 3, 4, 5, 6, 9, 10, 11]);
+        }
     }
 
     /// Each program names as many textures as its line of the table.
@@ -936,20 +1182,57 @@ mod tests {
             let (_, part) = source.rsplit_once(&format!("\n#if PASS == {program}\n")).unwrap_or_else(|| panic!("no part for program {program}"));
             part.split("[numthreads").next().unwrap_or(part).to_owned()
         };
-        for pass in PASSES.iter().chain([&THROW]).filter(|pass| !matches!(pass.program, 2 | 3)) {
+        for pass in PASSES.iter().chain([&THROW]).filter(|pass| !matches!(pass.program, 1..=3)) {
             let part = part(pass.program);
             assert_eq!(count(&part, 't'), pass.reads.len(), "program {} reads", pass.program);
             assert_eq!(count(&part, 'u'), pass.writes.len(), "program {} writes", pass.program);
         }
-        let (_, shared) = source.split_once("\n#if PASS == 2 || PASS == 3\n").expect("the part of programs 2 and 3");
-        let (both, rest) = shared.split_once("\n#if PASS == 2\n").expect("what the second binds alone");
-        let (second, rest) = rest.split_once("\n#else\n").expect("what the third binds alone");
-        let (third, _) = rest.split_once("\n#endif\n").expect("its end");
-        for (pass, own) in [(&PASSES[2], second), (&PASSES[3], third), (&PASSES[4], third)] {
-            assert_eq!(count(both, 't') + count(own, 't'), pass.reads.len(), "program {} reads", pass.program);
+        // (The two that search name theirs in one place, and none of their own.)
+        let (_, shared) = source.split_once("\n#if PASS == 1 || PASS == 9\n").expect("the part of programs 1 and 9");
+        let (both, _) = shared.split_once("\n#if PASS == 1\n").expect("what the first has alone");
+        for pass in [&PASSES[1], &WIDE_PASSES[0]] {
+            let own = part(pass.program);
+            assert_eq!(count(both, 't') + count(&own, 't'), pass.reads.len(), "program {} reads", pass.program);
+            assert_eq!(count(both, 'u') + count(&own, 'u'), pass.writes.len(), "program {} writes", pass.program);
+        }
+        // (Of the four that choose two and two bind the same, and one of each the list as its last.)
+        let either = |of: &str, first: &str| {
+            let (_, of) = of.split_once(first).unwrap_or_else(|| panic!("no part {first}"));
+            let (one, rest) = of.split_once("\n#else\n").expect("the other half");
+            (one.to_owned(), rest.split_once("\n#endif\n").expect("its end").0.to_owned())
+        };
+        let (_, shared) = source.split_once("\n#if PASS == 2 || PASS == 3 || PASS == 10 || PASS == 11\n").expect("the part of the four");
+        let (both, _) = shared.split_once("\n#if PASS == 2 || PASS == 10\n").expect("what the four bind");
+        let (second, third) = either(shared, "\n#if PASS == 2 || PASS == 10\n");
+        let (_, listed) = source.split_once("\n#if PASS == 10 || PASS == 11\n").expect("the part of programs 10 and 11");
+        let (tenth, eleventh) = either(listed, "\n#if PASS == 10\n");
+        for (pass, own, list) in [
+            (&PASSES[2], &second, None),
+            (&PASSES[3], &third, None),
+            (&PASSES[4], &third, None),
+            (&WIDE_PASSES[1], &second, Some(&tenth)),
+            (&WIDE_PASSES[2], &third, Some(&eleventh)),
+            (&WIDE_PASSES[3], &third, Some(&eleventh)),
+        ] {
+            let more = usize::from(list.is_some());
+            assert_eq!(count(both, 't') + count(own, 't') + more, pass.reads.len(), "program {} reads", pass.program);
             assert_eq!(count(both, 'u') + count(own, 'u'), pass.writes.len(), "program {} writes", pass.program);
+            if let Some(list) = list {
+                assert!(list.contains(&format!("t_list : register(t{})", pass.reads.len() - 1)), "program {}: its list", pass.program);
+                assert_eq!(pass.reads.last(), Some(&Of::Own(LIST)));
+            }
         }
         assert_eq!(count(part(TEXEL).split("float4 main(").next().unwrap_or_default(), 't'), DRAWN.len());
+        // (The others that draw take theirs from the same table.)
+        for (program, name, of) in [
+            (SQUARE, "t_cell", Of::Own(CELL)),
+            (SQUARE, "t_high", Of::Own(HIGH)),
+            (PLAIN, "t_plane", Of::Plane),
+            (PICTURE, "t_picture", Of::Plane),
+        ] {
+            let at = DRAWN.iter().position(|drawn| *drawn == of).expect("it is drawn from");
+            assert!(part(program).contains(&format!("{name} : register(t{at})")), "program {program}: {name}");
+        }
     }
 
     /// The numbers the programs name themselves.
@@ -961,6 +1244,9 @@ mod tests {
         };
         assert_eq!(number("MOST_TILES"), MOST_TILES.to_string());
         assert_eq!(number("NOTHING_BEFORE"), format!("{NOTHING_BEFORE}u"));
+        assert_eq!(number("AS_IT_IS"), format!("{AS_IT_IS}u"));
+        assert_eq!(number("NO_TILE"), format!("{NO_TILE:#x}u"));
+        assert!(SOURCE.contains(&format!("(g_shown.x + {}) / {SQUARE_SIDE}", SQUARE_SIDE - 1)));
         assert_eq!(MOST_TILES % 64, 0);
     }
 
@@ -974,6 +1260,9 @@ mod tests {
         assert_eq!(groups_of(Groups::Tiles, [1920, 1080]), [120, 68]);
         assert_eq!(groups_of(Groups::ManyCells, [1920, 1080]), [30, 17]);
         assert_eq!(groups_of(Groups::Listed, [1920, 1080]), [12, 1]);
+        assert_eq!(groups_of(Groups::EachListed, [1920, 1080]), [768, 1]);
+        assert_eq!(groups_of(Groups::ListedCells, [1920, 1080]), [3072, 1]);
+        assert_eq!([squares_of([1920, 1080]), squares_of([64, 65])], [30 * 17, 2]);
     }
 
     /// The goal: at most 24 MB in a window of 1920x1080.

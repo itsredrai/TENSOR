@@ -1,6 +1,7 @@
 //! TENSOR's frame generation on the card, without the title: the passes on a picture that moves, and the pictures shown in a
 //! small window through [`crate::host::Host::present`], as the title's are. Run by hand, with nothing else on the card:
 //! `LARP_DISPLAY_MODE=windowed cargo test -p larp-gpu --lib lightshow::hardware -- --ignored --nocapture --test-threads 1`.
+//! With `LARP_TEST_EACH` over 1 `LARP_LIGHT_ALL=1` as well: a screen of 60 Hz has room for one at the pace of this title.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use crate::host::{Host, transition};
-use crate::lightfg::{self, MADE_REST, PAST_REST, Textures, Told};
+use crate::lightfg::{self, MADE_REST, PAST_REST, Textures, Told, Which};
 use crate::resource::HostTexture;
 
 const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
@@ -186,51 +187,165 @@ const WHITE: [f32; 4] = [1.0; 4];
 #[test]
 #[ignore = "requires a D3D12 device"]
 fn the_picture_made_is_half_way() {
-    made_at(&[0.5], false, DRAWN);
-    made_at(&[0.5], true, DRAWN);
-    // On a grid of fewer pixels than the title draws.
-    made_at(&[0.5], false, [862, 480]);
-    made_at(&[0.5], true, [862, 480]);
+    for which in [Which::Together, Which::Lean, Which::Before] {
+        // (And on a grid of fewer pixels than the title draws.)
+        for (camera, grid) in [(false, DRAWN), (true, DRAWN), (false, [862, 480]), (true, [862, 480])] {
+            made_at(which, &[0.5], camera, grid, false, false);
+        }
+    }
+}
+
+/// A picture made in the texture it waits in is the one made in the passes' own, to the bit.
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn a_picture_can_be_made_where_it_waits() {
+    let shares = [0.75, 0.5, 0.25];
+    for which in [Which::Together, Which::Lean] {
+        // (By those that make all at once: one after the other, and all at once.)
+        let [one, two] = [false, true].map(|in_place| made_at(which, &shares, true, DRAWN, false, in_place));
+        assert_eq!(one.len(), 2 * shares.len());
+        assert!(one == two, "{which:?}: the pictures are not the same");
+    }
+}
+
+/// The first pass in a list ahead of the others', as it is recorded where the title dispatches its upscaler, makes the same
+/// pictures to the bit as all in one.
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn the_first_pass_may_run_in_another_list() {
+    for (camera, grid) in [(false, DRAWN), (true, DRAWN), (true, [862, 480])] {
+        let shares = [2.0 / 3.0, 1.0 / 3.0];
+        for which in [Which::Together, Which::Lean] {
+            let [one, two] = [false, true].map(|apart| made_at(which, &shares, camera, grid, apart, which == Which::Together));
+            assert_eq!(one.len(), 2 * shares.len());
+            assert!(one == two, "{which:?}, camera {camera}, grid {grid:?}: the pictures are not the same");
+        }
+    }
 }
 
 /// Of two pictures the first is two thirds of the way back, the second one third: made one behind the other in one list.
 #[test]
 #[ignore = "requires a D3D12 device"]
 fn the_two_pictures_made_are_a_third_apart() {
-    made_at(&[2.0 / 3.0, 1.0 / 3.0], false, DRAWN);
-    made_at(&[2.0 / 3.0, 1.0 / 3.0], true, DRAWN);
+    for which in [Which::Together, Which::Lean, Which::Before] {
+        made_at(which, &[2.0 / 3.0, 1.0 / 3.0], false, DRAWN, false, false);
+        made_at(which, &[2.0 / 3.0, 1.0 / 3.0], true, DRAWN, false, false);
+    }
+    // And as many as go into one frame of the title's, at once.
+    made_at(Which::Together, &[1, 2, 3, 4, 5].map(|n| (6 - n) as f32 / 6.0), true, [862, 480], false, true);
+}
+
+/// Where another number of pictures wants another set of textures, the one in use goes on until that is there.
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn a_set_goes_on_until_the_next_is_there() {
+    let picture = ([1920, 1080], DXGI_FORMAT_R8G8B8A8_UNORM);
+    let began = Instant::now();
+    let wait = || {
+        assert!(began.elapsed() < Duration::from_secs(60), "it does not come");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    while lightfg::which() != Which::Together || lightfg::ready().is_none() {
+        wait();
+    }
+    let asked = |each| super::ahead_of(Some(DRAWN), picture, picture.0, false, each);
+    let now = || super::set_of(super::key_of(DRAWN, picture), true);
+    asked(5);
+    let first = loop {
+        match now() {
+            Some(set) => break set,
+            None => wait(),
+        }
+    };
+    assert_eq!(first.textures.at_once, Which::Together.at_once(5));
+    let mut set = first.clone();
+    for each in [1, 5, 2, 1, 3] {
+        // (The thread that makes them has something else to do for a while.)
+        super::ahead::run(Box::new(|| std::thread::sleep(Duration::from_millis(50))));
+        asked(each);
+        let mut went_on = 0;
+        let next = loop {
+            let there = now().expect("nothing makes the pictures meanwhile");
+            if there.textures.at_once == Which::Together.at_once(each) {
+                break there;
+            }
+            assert!(Arc::ptr_eq(&there, &set), "another one than was in use");
+            went_on += 1;
+            wait();
+        };
+        eprintln!("{each} to a frame: {} at once, the set before was taken {went_on} times until then", next.textures.at_once);
+        assert!(went_on > 0);
+        set = next;
+    }
+    // And back before the thread came to it: the one in use is the one asked for.
+    super::ahead::run(Box::new(|| std::thread::sleep(Duration::from_millis(20))));
+    asked(1);
+    asked(3);
+    assert!(now().is_some_and(|there| Arc::ptr_eq(&there, &set)));
+    super::forget();
+    assert!(now().is_none());
 }
 
 /// Where the bar is in the pictures made at `shares` of the way: the title's vectors tell of it alone, or its camera too.
-fn made_at(shares: &[f32], camera: bool, grid: [u32; 2]) {
+/// `apart`: the first pass runs in a list ahead of the others'. `in_place`: the pictures are made in a texture such as they
+/// wait in. A line of each picture made.
+fn made_at(which: Which, shares: &[f32], camera: bool, grid: [u32; 2], apart: bool, in_place: bool) -> Vec<Vec<u8>> {
     let host = crate::host::host().unwrap();
-    while lightfg::ready().is_none() {
+    while lightfg::programs(which).is_none() {
         std::thread::sleep(Duration::from_millis(5));
     }
-    lightfg::ready().unwrap().unwrap();
+    assert!(lightfg::programs(which).unwrap().is_ok());
     let mut title = Title::new(host);
     let shown = [1920, 1080];
     let (depth, vectors) = (texture(host, DRAWN, DXGI_FORMAT_R32_FLOAT), texture(host, DRAWN, DXGI_FORMAT_R16G16_FLOAT));
     let pictures = [texture(host, shown, DXGI_FORMAT_R8G8B8A8_UNORM), texture(host, shown, DXGI_FORMAT_R8G8B8A8_UNORM)];
-    let ours = Textures::new(&host.device, grid, shown, DXGI_FORMAT_R8G8B8A8_UNORM, 0).unwrap();
+    let at_once = if in_place { which.at_once(shares.len() as u32) } else { 1 };
+    let ours = Textures::new(&host.device, which, grid, shown, DXGI_FORMAT_R8G8B8A8_UNORM, at_once).unwrap();
+    let waiting: Vec<_> =
+        (0..at_once).map(|_| lightfg::waiting(&host.device, shown, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap()).collect();
+    let places: Vec<&ID3D12Resource> = if in_place { waiting.iter().collect() } else { vec![&ours.made] };
+    let rest = if in_place { D3D12_RESOURCE_STATE_COMMON } else { MADE_REST };
     // A line of each picture made.
     let read = Lines::new(host, shares.len());
     let clock = super::Clock::new(&host.device, host.graphics_queue()).unwrap();
+    let mut made = Vec::new();
     for frame in 0..3u32 {
-        title.frame(0, |title, list| {
-            let picture = &pictures[frame as usize % 2];
+        let (picture, turn) = (&pictures[frame as usize % 2], frame as usize);
+        let told = |frame| Told { view: camera.then(|| view(frame)), ..told(shown) };
+        let (now, was) = (told(frame), (frame > 0).then(|| told(frame - 1)));
+        let both = Some((&depth, &vectors));
+        let draw = |title: &Title, list: &ID3D12GraphicsCommandList| {
             title.fill(list, &depth, [0.05 / AWAY; 4], None);
             title.fill(list, &vectors, [-(STEP as f32) / 1920.0, 0.0, 0.0, 0.0], None);
             title.fill(list, picture, GREY, Some(([(600 + STEP * frame) as i32, 200], WHITE)));
+        };
+        if apart {
+            title.frame(0, |title, list| {
+                draw(title, list);
+                assert!(lightfg::record(&host.device, list, &ours, both, None, &now, was.as_ref(), &[0.0], turn, false, &[&ours.made]));
+            });
+        }
+        title.frame(0, |title, list| {
+            if !apart {
+                draw(title, list);
+            }
+            let both = both.filter(|_| !apart);
             if frame > 0 {
                 clock.mark(list, 0, false);
             }
-            let told = |frame| Told { view: camera.then(|| view(frame)), ..told(shown) };
-            let (now, was) = (told(frame), (frame > 0).then(|| told(frame - 1)));
-            for (number, &share) in shares.iter().enumerate() {
-                let (turn, again) = (frame as usize, number > 0);
-                assert!(lightfg::record(&host.device, list, &ours, &depth, &vectors, picture, &now, was.as_ref(), share, turn, again));
-                read.copy(list, number, &ours.made, MADE_REST, 540);
+            for (at, shares) in shares.chunks(at_once).enumerate() {
+                let (picture, was, into) = (Some(picture), was.as_ref(), &places[..shares.len()]);
+                // SAFETY (of both): an open list; the textures in the state they were left in.
+                if in_place {
+                    into.iter().for_each(|into| unsafe { list.ResourceBarrier(&[transition(into, rest, MADE_REST)]) });
+                }
+                assert!(lightfg::record(&host.device, list, &ours, both, picture, &now, was, shares, turn, at > 0, into));
+                for (number, into) in into.iter().enumerate() {
+                    read.copy(list, at * at_once + number, into, MADE_REST, 540);
+                }
+                if in_place {
+                    into.iter().for_each(|into| unsafe { list.ResourceBarrier(&[transition(into, MADE_REST, rest)]) });
+                }
             }
             if frame > 0 {
                 clock.mark(list, 0, true);
@@ -246,8 +361,9 @@ fn made_at(shares: &[f32], camera: bool, grid: [u32; 2]) {
         if frame == 0 {
             continue;
         }
-        eprintln!("frame {frame}, camera {camera}, grid {grid:?}: the passes {:.3} ms", clock.took(0).unwrap() / 1e3);
-        for (line, share) in read.lines().iter().zip(shares) {
+        eprintln!("{which:?}: frame {frame}, camera {camera}, grid {grid:?}: the passes {:.3} ms", clock.took(0).unwrap() / 1e3);
+        let lines = read.lines();
+        for (line, share) in lines.iter().zip(shares) {
             let bright = |x: usize| line[x * 4] > 153;
             let left = (0..1920).find(|&x| bright(x)).expect("no bar in the picture made");
             let right = (0..1920).rfind(|&x| bright(x)).unwrap();
@@ -256,7 +372,9 @@ fn made_at(shares: &[f32], camera: bool, grid: [u32; 2]) {
             assert!((left as i64 - there).abs() <= 1, "from {left}, not {there}");
             assert!((right as i64 - (there + 199)).abs() <= 1, "to {right}, not {}", there + 199);
         }
+        made.extend(lines);
     }
+    made
 }
 
 /// Lines of pictures 1920 wide with four bytes to a pixel, read back.
@@ -336,7 +454,7 @@ impl Lines {
 }
 
 /// The interface between two frames: a marker that goes to the right and down is drawn on its way, a line of the display
-/// that stays is drawn where it is, and nothing else is drawn.
+/// that stays is drawn where it is, and nothing else is drawn. On the title's own frame the marker is where the title has it.
 #[test]
 #[ignore = "requires a D3D12 device"]
 fn a_marker_is_on_its_way_between_two_frames() {
@@ -346,7 +464,7 @@ fn a_marker_is_on_its_way_between_two_frames() {
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let planes = [0; 3].map(|_| Arc::new(HostTexture::for_test(texture(host, shown, format))));
     let back = texture(host, shown, format);
-    let shares = [0.75f32, 0.25];
+    let shares = [Some(0.75f32), Some(0.25), None];
     let read = Lines::new(host, shares.len() * 2);
     let clock = super::Clock::new(&host.device, host.graphics_queue()).unwrap();
     const GOES: [i32; 2] = [14, 6];
@@ -358,6 +476,8 @@ fn a_marker_is_on_its_way_between_two_frames() {
         let plane = &planes[frame as usize % 3];
         let [x, y] = [0, 1].map(|side| [600, 500][side] + GOES[side] * (frame % 40));
         let mut drawn = Vec::new();
+        // (Where it begins again at the left, or was not kept yet, there is no way.)
+        let on_the_way = kept.is_some() && frame % 40 != 0;
         title.frame(0, |title, list| {
             title.fill(list, &plane.texture, [0.0; 4], None);
             title.boxes(list, &plane.texture, &[([x, y, 40, 40], [1.0, 0.6, 0.0, 1.0]), ([100, 100, 300, 24], WHITE)]);
@@ -375,7 +495,7 @@ fn a_marker_is_on_its_way_between_two_frames() {
                 drawn.push(crate::lightover::record(host, list, &back, shown, format, &plane.texture, format, between));
                 // SAFETY: as above.
                 unsafe { list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, COMMON)]) };
-                let on_its_way = y as f32 + 20.0 - GOES[1] as f32 * share;
+                let on_its_way = y as f32 + 20.0 - GOES[1] as f32 * share.unwrap_or(0.0);
                 read.copy(list, number * 2, &back, COMMON, on_its_way as u32);
                 read.copy(list, number * 2 + 1, &back, COMMON, 110);
             }
@@ -385,14 +505,14 @@ fn a_marker_is_on_its_way_between_two_frames() {
         // SAFETY: a plain query.
         unsafe { host.device.GetDeviceRemovedReason() }.expect("the device was removed");
         frame += 1;
-        if drawn != [true; 2] {
+        if !on_the_way || drawn != [true; 3] {
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
         compared += 1;
         let [draws, kept] = [0, 1].map(|slot| clock.took(slot).unwrap() / 1e3);
-        eprintln!("frame {frame}: what moved found in {kept:.3} ms, two draws of the interface {draws:.3} ms");
-        for (lines, share) in read.lines().chunks(2).zip(shares) {
+        eprintln!("frame {frame}: what moved found in {kept:.3} ms, three draws of the interface {draws:.3} ms");
+        for (lines, share) in read.lines().chunks(2).zip(shares.map(|share| share.unwrap_or(0.0))) {
             let ends = |line: &[u8], lit: &dyn Fn(&[u8]) -> bool| {
                 let lit: Vec<usize> = (0..1920).filter(|&x| lit(&line[x * 4..][..4])).collect();
                 (lit.first().copied().unwrap_or(0) as i32, lit.last().copied().unwrap_or(0) as i32, lit.len() as i32)
@@ -498,7 +618,8 @@ fn it_shows_the_title_s_frames() {
     }
     eprintln!("on {:.0} ms after it was asked for", asked.elapsed().as_secs_f64() * 1e3);
     assert!(on(), "it did not go on: {}", crate::dlssfg::status());
-    run(4, 0, true, copies);
+    // (Its textures are made on a thread of their own meanwhile, those that wait one behind the other.)
+    run(16, 0, true, copies);
     say("going on", (Duration::ZERO, Duration::ZERO));
     let [generated, presented, ..] = say("on", run(400, 0, true, copies));
     assert!(generated >= of_them(400, 2) && presented >= of_them(400, 2) + 400 - 2, "{generated} {presented}");

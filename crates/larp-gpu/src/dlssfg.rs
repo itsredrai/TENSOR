@@ -23,7 +23,8 @@
 //! - its depth and motion vectors, which the title names in its upscaler
 //!   dispatch and may write again before its present: [`dispatched`] copies
 //!   them, in the title's list where the dispatch stands, into textures of
-//!   ours;
+//!   ours (for TENSOR's own alone it runs that one's first pass there, and
+//!   keeps only what comes of it, [`crate::lightshow::first`]);
 //! - its camera, read from the title's viewport record at the same point
 //!   (through what `apps/larp` set with [`set_camera_source`]);
 //! - its final picture, which is what the title presents: [`present`].
@@ -337,7 +338,7 @@ pub fn status() -> String {
         match generator {
             Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
             Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
-            Generator::Light => format!("TENSOR generates {count} to each frame ({}x).", count + 1),
+            Generator::Light => format!("TENSOR generates as many as the screen shows, up to {count} to each frame ({}x).", count + 1),
         }
     };
     if asked > most {
@@ -417,6 +418,18 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 /// upscaler dispatch. Without one only TENSOR's own generates frames.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+static SCRIPTED_SOURCE: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Sets what tells whether the title films with another camera than the
+/// player's, for [`crate::cuts`]. Without one it counts as the player's.
+pub fn set_scripted_source(source: fn() -> bool) {
+    let _ = SCRIPTED_SOURCE.set(source);
+}
+
+pub(crate) fn scripted_now() -> bool {
+    SCRIPTED_SOURCE.get().is_some_and(|read| read())
 }
 
 /// The title's camera for the frame the calling thread records, if it can
@@ -551,6 +564,9 @@ pub(crate) struct Dispatched {
     /// As passed to the upscaler, in render pixels.
     pub jitter: [f32; 2],
     pub reset: bool,
+    /// Whether the frames before do not count, where the upscaler had to
+    /// know it before ([`crate::cuts::anew`]).
+    pub anew: Option<bool>,
     /// The two plane distances of the description (the title swaps them
     /// when its depth is inverted) and its vertical field of view, radians.
     pub planes: [f32; 2],
@@ -568,9 +584,11 @@ struct InputCopies {
     made_for: [D3D12_RESOURCE_DESC; 2],
 }
 
-/// A frame's inputs, from its dispatch to its present.
+/// A frame's inputs, from its dispatch to its present: with copies of its depth and motion vectors, or with what the first
+/// pass of TENSOR's own generator made of them, which alone can use it.
 struct Inputs {
-    copies: Arc<InputCopies>,
+    copies: Option<Arc<InputCopies>>,
+    first: Option<crate::lightshow::First>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -589,7 +607,54 @@ struct Inputs {
 /// A slot with no references outside the pool is safe to write again.
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
-static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+/// A slot nothing held for so many of the title's dispatches is given back: six were made at a stop of the title's and
+/// stayed, 8 MB each at 1120x624, where two or three do.
+const COPY_IDLE: u64 = 300;
+static COPIES: Mutex<CopyPool<InputCopies>> = Mutex::new(CopyPool { slots: Vec::new(), used: Vec::new(), frame: 0 });
+
+/// The slots, for each the frame it was held in last, and the number of the frame.
+struct CopyPool<T> {
+    slots: Vec<Arc<T>>,
+    used: Vec<u64>,
+    frame: u64,
+}
+
+impl<T> CopyPool<T> {
+    /// Another frame begins: the slots given back.
+    fn frame(&mut self) -> Vec<Arc<T>> {
+        self.frame += 1;
+        let mut idle = Vec::new();
+        for index in (0..self.slots.len()).rev() {
+            if Arc::strong_count(&self.slots[index]) > 1 {
+                self.used[index] = self.frame;
+            } else if self.frame - self.used[index] >= COPY_IDLE {
+                self.used.remove(index);
+                idle.push(self.slots.remove(index));
+            }
+        }
+        idle
+    }
+
+    /// Puts `made` into slot `replace`, or a new one.
+    fn put(&mut self, replace: Option<usize>, made: Arc<T>) {
+        match replace {
+            Some(index) => (self.slots[index], self.used[index]) = (made, self.frame),
+            None => {
+                self.slots.push(made);
+                self.used.push(self.frame);
+            }
+        }
+    }
+
+    /// Lets go of every slot nothing holds.
+    fn clear(&mut self) {
+        let held: Vec<bool> = self.slots.iter().map(|slot| Arc::strong_count(slot) > 1).collect();
+        let mut kept = held.iter();
+        self.slots.retain(|_| kept.next().is_some_and(|&held| held));
+        let mut kept = held.iter();
+        self.used.retain(|_| kept.next().is_some_and(|&held| held));
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
@@ -671,7 +736,7 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
 }
 
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
-/// If all six are held by lists or presents, this frame skips generation.
+/// If all [`COPY_SLOTS`] are held by lists or presents, this frame skips generation.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
@@ -684,8 +749,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     };
     let made_for = [like(depth_desc), like(vectors_desc)];
     let mut pool = held(&COPIES);
-    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
-        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+    let replace = match copy_slot(&pool.slots, |copies| copies.made_for == made_for)? {
+        CopySlot::Reuse(index) => return Some(pool.slots[index].clone()),
         CopySlot::Replace(index) => Some(index),
         CopySlot::New => None,
     };
@@ -700,33 +765,109 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    if let Some(index) = replace {
-        pool[index] = made.clone();
-    } else {
-        pool.push(made.clone());
-    }
+    pool.put(replace, made.clone());
     Some(made)
+}
+
+/// `LARP_LIGHT_FIRST=0`: TENSOR's own generator gets copies of the title's depth and motion vectors as the others do.
+static FIRST: crate::live::Live = crate::live::Live::new("LARP_LIGHT_FIRST", true);
+
+/// TENSOR's own generator is the only one that wants the inputs of a frame dispatched on `list`, and the card runs that list
+/// behind the generator's work for the frame before: on the graphics queue, which waits for it.
+fn light_alone(list: &HostList) -> bool {
+    use crate::queues::{GRAPHICS, async_compute, for_kind};
+    crate::lightshow::on()
+        && running() == Some(Generator::Light)
+        && !crate::xefg::presents()
+        && !crate::framewarp::wants_inputs()
+        && !list.compute
+        // (Else a direct list may be one of the title's compute queues'.)
+        && (async_compute() || for_kind(2) == GRAPHICS)
+        && FIRST.on()
+        && crate::lightshow::first_fits()
+}
+
+/// `LARP_LIGHTFG_BETWEEN=0`: the generator goes on, but makes no pictures: what is still wrong is not its work.
+static BETWEEN: crate::live::Live = crate::live::Live::new("LARP_LIGHTFG_BETWEEN", true);
+
+/// The size the last dispatch drew at, and that of its picture.
+static DRAWN: Mutex<Option<[[u32; 2]; 2]>> = Mutex::new(None);
+
+/// What TENSOR's own generator goes by of a frame whose picture has the size `shown`.
+fn told(inputs: &Inputs, shown: [u32; 2]) -> crate::lightfg::Told {
+    crate::lightfg::Told {
+        drawn: inputs.render,
+        shown,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        jitter: inputs.jitter,
+        planes: inputs.planes,
+        inverted: inputs.depth_inverted,
+        view: inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs)),
+    }
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
-/// dispatch stands, and its camera is read.
+/// dispatch stands, and its camera is read. The caller has told the list's
+/// state of something foreign recorded there (`State::after_foreign`), which
+/// holds for what is recorded here too: the title's next draw or dispatch
+/// sets all it needs again.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    let camera = camera_now();
+    let reset = d.anew.unwrap_or_else(|| crate::cuts::anew(d.reset, camera.as_ref()));
     // TENSOR: what is recorded only every few frames is recorded whole after a camera cut.
-    if d.reset {
+    if reset {
         crate::cadence::cut();
     }
     // AURA: the voxel grid of the ray tracing proxies is placed about the camera
     // (`crate::rtproxy`), read here on the thread that can read it.
     if crate::rt::proxy_wanted()
-        && let Some(camera) = camera_now()
+        && let Some(camera) = &camera
     {
         crate::rtproxy::note_camera(camera.matrix);
     }
+    *held(&DRAWN) = Some([d.render, d.upscale]);
+    // (A statement of its own: they are dropped with the pool's lock let go.)
+    let idle = held(&COPIES).frame();
+    drop(idle);
     if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+    let mut inputs = Inputs {
+        copies: None,
+        first: None,
+        render: d.render,
+        vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
+        vectors_scale: d.vectors_scale,
+        jitter: d.jitter,
+        reset,
+        planes: d.planes,
+        fov: d.fov,
+        depth_inverted: d.depth_inverted,
+        vectors_jittered: d.vectors_jittered,
+        vectors_at_output: d.vectors_at_output,
+        camera,
+        consumed: crate::framewarp::snapshot_consumed(),
+    };
+    // (For the bench: each frame begins anew, and there is nothing to make pictures between.)
+    inputs.reset |= !BETWEEN.on();
+    if light_alone(list) {
+        let told = told(&inputs, d.upscale);
+        // (One it cannot go by takes the way of the copies, and its present says why.)
+        if crate::lightfg::takes(&told).is_ok() {
+            // (Read by a compute program as by the upscaler just before, so named and readable as there.)
+            inputs.first = crate::host::host().and_then(|host| {
+                let depth = crate::dlss::input_resource(list, d.depth)?;
+                let vectors = crate::dlss::input_resource(list, d.vectors)?;
+                crate::lightshow::first(host, list, depth, vectors, &told, inputs.reset)
+            });
+            let recorded = inputs.first.is_some();
+            pending_input(title_list, recorded.then_some(inputs));
+            return;
+        }
+    }
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         pending_input(title_list, None);
         return;
@@ -756,21 +897,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
-    let inputs = Inputs {
-        copies,
-        render: d.render,
-        vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
-        vectors_scale: d.vectors_scale,
-        jitter: d.jitter,
-        reset: d.reset,
-        planes: d.planes,
-        fov: d.fov,
-        depth_inverted: d.depth_inverted,
-        vectors_jittered: d.vectors_jittered,
-        vectors_at_output: d.vectors_at_output,
-        camera: camera_now(),
-        consumed: crate::framewarp::snapshot_consumed(),
-    };
+    inputs.copies = Some(copies);
     if crate::framewarp::active() {
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
         crate::framewarp::publish_view(view, inputs.consumed);
@@ -833,14 +960,15 @@ pub(crate) struct XefgInputs {
 /// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
 pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     let i = held(&SUBMITTED).take()?;
+    let copies = i.copies.clone()?;
     let camera = i
         .camera
         .as_ref()
         .and_then(|c| View::of(c, &i))
         .map(|v| (single(&v.from_world), single(&v.to_clip)));
     Some(XefgInputs {
-        depth: i.copies.depth.clone(),
-        vectors: i.copies.vectors.clone(),
+        depth: copies.depth.clone(),
+        vectors: copies.vectors.clone(),
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
         jitter: i.jitter,
@@ -858,7 +986,7 @@ pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> 
     let i = held(&SUBMITTED).take()?;
     let view = i.camera.as_ref().and_then(|c| View::of(c, &i))?;
     Some(crate::framewarp::WarpFrameInputs {
-        depth: i.copies.depth.clone(),
+        depth: i.copies.as_ref()?.depth.clone(),
         depth_size: i.render,
         depth_inverted: i.depth_inverted,
         reset: i.reset,
@@ -1225,7 +1353,7 @@ impl Presenting {
                 }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
+                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1], crate::overlay::Lane::Graphics);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
@@ -1380,7 +1508,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
         *held(&SUBMITTED) = None;
     }
-    held(&COPIES).retain(|copies| Arc::strong_count(copies) > 1);
+    held(&COPIES).clear();
 }
 
 /// Releases stopped FSR state only after its last submitted list finishes.
@@ -1469,6 +1597,14 @@ fn light_frame(
     each: u32,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: present");
+    // (By the title's last dispatch, which may be a frame ahead of this present: where its sizes change, the textures for the
+    // new ones are asked for there.)
+    let dispatched = *held(&DRAWN);
+    let drawn = dispatched
+        .filter(|[_, picture]| *picture == size)
+        .map(|[drawn, _]| drawn)
+        .or_else(|| held(&SUBMITTED).as_ref().map(|inputs| inputs.render));
+    crate::lightshow::ahead_of(drawn, (size, format), window, !over.is_empty(), each);
     match crate::lightfg::ready() {
         // (Being compiled: some frames as they are.)
         None => return false,
@@ -1492,29 +1628,24 @@ fn light_frame(
         RUNNING.store(Generator::Light.index() as u32 + 1, Relaxed);
     }
     if GENERATED_EACH.swap(each, Relaxed) != each {
-        tracing::info!("TENSOR frame generation: on, {each} generated to each frame of the title ({}x)", each + 1);
+        tracing::info!("TENSOR frame generation: on, up to {each} generated to each frame of the title ({}x)", each + 1);
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let inputs = held(&SUBMITTED).take().map(|i| {
+    let submitted = held(&SUBMITTED).take();
+    let inputs = submitted.and_then(|i| {
         RESETS.fetch_add(u64::from(i.reset), Relaxed);
-        let view = i.camera.as_ref().and_then(|camera| View::of(camera, &i));
-        NO_CAMERA.fetch_add(u64::from(view.is_none()), Relaxed);
-        crate::lightshow::Inputs {
-            told: crate::lightfg::Told {
-                drawn: i.render,
-                shown: size,
-                vectors_size: i.vectors_size,
-                vectors_scale: i.vectors_scale,
-                jitter: i.jitter,
-                planes: i.planes,
-                inverted: i.depth_inverted,
-                view,
+        let (told, reset) = (told(&i, size), i.reset);
+        NO_CAMERA.fetch_add(u64::from(told.view.is_none()), Relaxed);
+        let from = match (i.first, i.copies) {
+            (Some(first), _) => crate::lightshow::Source::First(first),
+            (None, Some(copies)) => crate::lightshow::Source::Copies {
+                depth: copies.depth.clone(),
+                vectors: copies.vectors.clone(),
+                keep: Box::new(copies),
             },
-            depth: i.copies.depth.clone(),
-            vectors: i.copies.vectors.clone(),
-            keep: Box::new(i.copies),
-            reset: i.reset,
-        }
+            (None, None) => return None,
+        };
+        Some(crate::lightshow::Inputs { from, told, reset })
     });
     if inputs.is_none() {
         NO_INPUTS.fetch_add(1, Relaxed);
@@ -1580,6 +1711,8 @@ pub(crate) fn present(
     let light = target.0 == Generator::Light && target.1 != 0;
     if crate::lightshow::on() && (!light || plain) {
         light_off(host);
+    } else if !light {
+        crate::lightshow::forget();
     }
     if light {
         if plain {
@@ -1655,6 +1788,7 @@ pub(crate) fn present(
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(copies) = inputs.copies.clone() else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1746,8 +1880,8 @@ pub(crate) fn present(
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
-                    depth: &inputs.copies.depth,
-                    vectors: &inputs.copies.vectors,
+                    depth: &copies.depth,
+                    vectors: &copies.vectors,
                     picture: &pictures.kept,
                     output: &pictures.generated[0],
                     size,
@@ -1776,7 +1910,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    p.retire(Box::new((pictures.clone(), copies.clone(), feature.clone())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -1943,6 +2077,7 @@ fn streamline_frame(
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    let Some(copies) = inputs.copies.clone() else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return off(&mut earlier, &NO_CAMERA, "no_camera");
     };
@@ -2038,7 +2173,7 @@ fn streamline_frame(
                     crate::barriers::record_textures(list, &read);
                     let fw_src = if crate::framewarp::with_fg_active() {
                         let fw_in = crate::framewarp::WarpFrameInputs {
-                            depth: inputs.copies.depth.clone(),
+                            depth: copies.depth.clone(),
                             depth_size: inputs.render,
                             depth_inverted: inputs.depth_inverted,
                             reset: inputs.reset,
@@ -2074,12 +2209,12 @@ fn streamline_frame(
             frame,
             list,
             crate::streamline::Tag {
-                texture: &inputs.copies.depth,
+                texture: &copies.depth,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.render[0], inputs.render[1]),
             },
             crate::streamline::Tag {
-                texture: &inputs.copies.vectors,
+                texture: &copies.vectors,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
@@ -2090,7 +2225,7 @@ fn streamline_frame(
             }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.retire(Box::new((hudless.clone(), copies.clone())));
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
@@ -2348,7 +2483,8 @@ pub(crate) fn report(frames: f64) {
 pub(crate) fn submitted_for_test(depth: &ID3D12Resource, vectors: &ID3D12Resource, drawn: [u32; 2]) {
     let made_for = [describe(depth).0, describe(vectors).0];
     *held(&SUBMITTED) = Some(Inputs {
-        copies: Arc::new(InputCopies { depth: depth.clone(), vectors: vectors.clone(), made_for }),
+        copies: Some(Arc::new(InputCopies { depth: depth.clone(), vectors: vectors.clone(), made_for })),
+        first: None,
         render: drawn,
         vectors_size: drawn,
         vectors_scale: drawn.map(|side| side as f32),
@@ -2372,7 +2508,7 @@ pub(crate) fn counted_for_test() -> [u64; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, Camera, CopySlot, View, copy_slot};
+    use super::{Arc, COPY_IDLE, COPY_SLOTS, Camera, CopyPool, CopySlot, View, copy_slot};
 
     /// A camera at `at`, turned about the world's upright third axis, then tilted up, then rolled (radians).
     fn camera(at: [f32; 3], [turn, tilt, roll]: [f64; 3], near: f32, fov_degrees: f32) -> Camera {
@@ -2495,5 +2631,33 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn copies_nothing_held_for_long_are_given_back() {
+        let mut pool = CopyPool { slots: Vec::new(), used: Vec::new(), frame: 0 };
+        for key in 0..4 {
+            pool.put(None, Arc::new(key));
+        }
+        // The second is held now and then, the third all the time.
+        let all_along = pool.slots[2].clone();
+        for frame in 1..COPY_IDLE {
+            let now_and_then = (frame % 100 == 1).then(|| pool.slots[1].clone());
+            assert!(pool.frame().is_empty(), "frame {frame}");
+            drop(now_and_then);
+        }
+        let keys = |slots: &[Arc<i32>]| slots.iter().map(|slot| **slot).collect::<Vec<_>>();
+        assert_eq!(keys(&pool.frame()), [3, 0]);
+        assert_eq!((keys(&pool.slots), pool.used.len()), (vec![1, 2], 2));
+        // One made again for another size counts from there.
+        pool.put(Some(0), Arc::new(5));
+        assert!((1..COPY_IDLE).all(|_| pool.frame().is_empty()));
+        assert_eq!(keys(&pool.frame()), [5]);
+        drop(all_along);
+        pool.put(None, Arc::new(6));
+        let held = pool.slots[1].clone();
+        pool.clear();
+        assert_eq!((keys(&pool.slots), pool.used.len()), (vec![6], 1));
+        drop(held);
     }
 }
