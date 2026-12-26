@@ -103,7 +103,7 @@ fn given(
         grain: (frame as f64 * 0.618_033_988_75).fract() as f32,
         per_metre: 1.0 / near_plane(title.planes),
         camera: u32::from(to_was.is_some()),
-        spare: [0.0; 2],
+        spare: [if MEND.on() { 0.0 } else { 1.0 }, 0.0],
         to_was: to_was.unwrap_or_default(),
     }
 }
@@ -113,6 +113,12 @@ pub(crate) fn near_plane(planes: [f32; 2]) -> f32 {
     let near = planes.into_iter().filter(|p| p.is_finite() && *p > 0.0).fold(f32::INFINITY, f32::min);
     if (0.001..10.0).contains(&near) { near } else { NEAREST }
 }
+
+/// `LARP_LIGHT_PAST=0`: each frame is shown by itself, coarse and restless: what is still wrong is not the past's work.
+static KEEPS: crate::live::Live = crate::live::Live::new("LARP_LIGHT_PAST", true);
+
+/// `LARP_LIGHT_MEND=0`: a sample that is no number is black, as it was: then the title's own holes show.
+static MEND: crate::live::Live = crate::live::Live::new("LARP_LIGHT_MEND", true);
 
 /// Why it was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -137,9 +143,13 @@ pub fn prepare() -> Result<String, String> {
     Ok("the layer's own, no files needed".to_owned())
 }
 
-/// Views for one dispatch: two tables of seven that are read and three that are written.
+/// `LARP_LIGHT_WORKED=0`: the last program takes this frame's samples from the title's picture and brings each into the
+/// numbers it works in, four a pixel shown, as it did before the one ahead of it wrote them down for it.
+static WORKED: crate::live::Live = crate::live::Live::new("LARP_LIGHT_WORKED", true);
+
+/// Views for one dispatch: two tables of seven that are read and four that are written (u0 to u2 and u4).
 const READ: u32 = 7;
-const WRITTEN: u32 = 3;
+const WRITTEN: u32 = 4;
 const TABLE: u32 = READ + WRITTEN;
 /// Dispatches whose views last until their lists have run.
 const RING: u32 = 16;
@@ -156,8 +166,8 @@ struct Programs {
     made: Mutex<Made>,
 }
 
-/// PASS 0, 1 and 2.
-type All = [ID3D12PipelineState; 3];
+/// PASS 0, 1 and 2, and the last two again as they are without [`WORKED`].
+type All = [ID3D12PipelineState; 5];
 
 struct Made {
     all: All,
@@ -189,14 +199,15 @@ fn programs(device: &ID3D12Device) -> Option<&'static Programs> {
         .as_ref()
 }
 
-fn compile(source: &str, pass: u32) -> windows::core::Result<Vec<u8>> {
+fn compile(source: &str, pass: u32, worked: bool) -> windows::core::Result<Vec<u8>> {
     use windows::core::s;
-    crate::host::compile(&format!("#define PASS {pass}\n{source}"), s!("main"), s!("cs_5_1"))
+    let worked = u32::from(worked);
+    crate::host::compile(&format!("#define PASS {pass}\n#define WORKED {worked}\n{source}"), s!("main"), s!("cs_5_1"))
 }
 
 fn make(device: &ID3D12Device, root: &ID3D12RootSignature, source: &str) -> windows::core::Result<All> {
-    let one = |pass: u32| {
-        let code = compile(source, pass)?;
+    let one = |pass: u32, worked: bool| {
+        let code = compile(source, pass, worked)?;
         // SAFETY: the description points at the live code and root signature.
         unsafe {
             device.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -206,22 +217,23 @@ fn make(device: &ID3D12Device, root: &ID3D12RootSignature, source: &str) -> wind
             })
         }
     };
-    Ok([one(0)?, one(1)?, one(2)?])
+    Ok([one(0, true)?, one(1, true)?, one(2, true)?, one(1, false)?, one(2, false)?])
 }
 
 impl Programs {
     fn new(device: &ID3D12Device) -> windows::core::Result<Programs> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
+        let range = |kind, count, register, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: count,
-            BaseShaderRegister: 0,
+            BaseShaderRegister: register,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: at,
         };
         let ranges = [
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, READ, 0),
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, WRITTEN, READ),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, READ, 0, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, READ),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 4, READ + 3),
         ];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
@@ -390,7 +402,22 @@ fn turned(buffer: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOUR
 const COLOUR: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const DEPTH: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 
-/// What a context keeps on the card: with the size drawn of 1120x624 and 1920x1080 shown 50 MB.
+/// The last context's textures, for the next one's: those of the size that stays are kept, 33 MB of the 55, and only the
+/// others made anew. `LARP_LIGHT_KEPT=0`: each context makes its own, as before.
+static KEPT: Mutex<Option<(u64, Arc<Textures>)>> = Mutex::new(None);
+static KEEPS_TEXTURES: crate::live::Live = crate::live::Live::new("LARP_LIGHT_KEPT", true);
+/// The title's frame resets so far: two contexts between which none was may both be in use, and share nothing.
+static RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// The title makes its upscaler's context anew: `stays`, this one's.
+pub(crate) fn leaves(stays: bool) {
+    RESETS.fetch_add(1, Relaxed);
+    if !stays && let Some((_, textures)) = KEPT.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        crate::host::retire(textures);
+    }
+}
+
+/// What a context keeps on the card: with the size drawn of 1120x624 and 1920x1080 shown 55 MB.
 struct Textures {
     drawn: [u32; 2],
     shown: [u32; 2],
@@ -399,6 +426,8 @@ struct Textures {
     depth: [ID3D12Resource; 2],
     middle: [ID3D12Resource; 2],
     moved: ID3D12Resource,
+    /// This frame's samples in the numbers the programs work in.
+    worked: ID3D12Resource,
     /// What PASS 0 measures.
     light: ID3D12Resource,
 }
@@ -410,21 +439,57 @@ unsafe impl Sync for Textures {}
 
 fn bytes(drawn: [u32; 2], shown: [u32; 2]) -> u64 {
     let pixels = |size: [u32; 2]| u64::from(size[0]) * u64::from(size[1]);
-    pixels(shown) * 2 * 8 + pixels(drawn) * (3 * 8 + 2 * 2)
+    pixels(shown) * 2 * 8 + pixels(drawn) * (4 * 8 + 2 * 2)
 }
 
 impl Textures {
-    fn new(device: &ID3D12Device, drawn: [u32; 2], shown: [u32; 2]) -> windows::core::Result<Textures> {
-        crate::room::for_many(bytes(drawn, shown));
+    /// Those for these sizes, with what fits of `old`, that nothing sent from here on uses otherwise. (All of them rest in
+    /// one state between lists, and a context that knows no frame before reads none.)
+    fn new(
+        device: &ID3D12Device,
+        drawn: [u32; 2],
+        shown: [u32; 2],
+        old: Option<&Textures>,
+    ) -> windows::core::Result<Textures> {
+        let same_shown = old.filter(|old| old.shown == shown);
+        let same_drawn = old.filter(|old| old.drawn == drawn);
+        let all = bytes(drawn, shown);
+        let kept = [same_shown.map(|_| bytes([0; 2], shown)), same_drawn.map(|_| bytes(drawn, [0; 2]))];
+        crate::room::for_many(all - kept.iter().flatten().sum::<u64>());
+        let pair = |old: Option<&[ID3D12Resource; 2]>, size, format| match old {
+            Some(pair) => Ok(pair.clone()),
+            None => Ok::<_, windows::core::Error>([texture(device, size, format)?, texture(device, size, format)?]),
+        };
         Ok(Textures {
             drawn,
             shown,
-            past: [texture(device, shown, COLOUR)?, texture(device, shown, COLOUR)?],
-            depth: [texture(device, drawn, DEPTH)?, texture(device, drawn, DEPTH)?],
-            middle: [texture(device, drawn, COLOUR)?, texture(device, drawn, COLOUR)?],
-            moved: texture(device, drawn, COLOUR)?,
-            light: brightness(device)?,
+            past: pair(same_shown.map(|old| &old.past), shown, COLOUR)?,
+            depth: pair(same_drawn.map(|old| &old.depth), drawn, DEPTH)?,
+            middle: pair(same_drawn.map(|old| &old.middle), drawn, COLOUR)?,
+            moved: same_drawn.map_or_else(|| texture(device, drawn, COLOUR), |old| Ok(old.moved.clone()))?,
+            worked: same_drawn.map_or_else(|| texture(device, drawn, COLOUR), |old| Ok(old.worked.clone()))?,
+            light: match old {
+                Some(old) => old.light.clone(),
+                None => brightness(device)?,
+            },
         })
+    }
+
+    /// [`Textures::new`] for a context, with those of the one before the last frame reset, and kept for the next.
+    fn for_context(device: &ID3D12Device, drawn: [u32; 2], shown: [u32; 2]) -> windows::core::Result<Arc<Textures>> {
+        if !KEEPS_TEXTURES.on() {
+            return Textures::new(device, drawn, shown, None).map(Arc::new);
+        }
+        let resets = RESETS.load(Relaxed);
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = kept.take_if(|(made, _)| *made != resets).map(|(_, textures)| textures);
+        let made = Arc::new(Textures::new(device, drawn, shown, old.as_deref())?);
+        // (What does not fit the new size goes once the lists that read it have run.)
+        if let Some(old) = old {
+            crate::host::retire(old);
+        }
+        *kept = Some((resets, made.clone()));
+        Ok(made)
     }
 }
 
@@ -518,6 +583,7 @@ pub(crate) fn dispatch(ctx: &Context, title: &DispatchUpscale, flags: u32, title
     }
     let mut code = ffx::ERROR;
     let mut ran = false;
+    let mut anew = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         crate::fsr::with_resources(list, title, |resources, _| {
@@ -534,7 +600,7 @@ pub(crate) fn dispatch(ctx: &Context, title: &DispatchUpscale, flags: u32, title
                     give_up(format!("the output's format {} cannot be written", unsafe { out.GetDesc() }.Format.0));
                     return;
                 }
-                None => match Textures::new(&host.device, ctx.max_drawn, ctx.max_shown) {
+                None => match Textures::for_context(&host.device, ctx.max_drawn, ctx.max_shown) {
                     Ok(textures) => {
                         MADE.fetch_add(1, Relaxed);
                         tracing::info!(
@@ -545,7 +611,7 @@ pub(crate) fn dispatch(ctx: &Context, title: &DispatchUpscale, flags: u32, title
                             formats = ?unsafe { [colour, depth, vectors, out].map(|t| t.GetDesc().Format.0) },
                             "the light upscaler: its textures are made"
                         );
-                        past.textures.insert(Arc::new(textures)).clone()
+                        past.textures.insert(textures).clone()
                     }
                     Err(e) => {
                         give_up(format!("its textures were not made ({e})"));
@@ -555,10 +621,12 @@ pub(crate) fn dispatch(ctx: &Context, title: &DispatchUpscale, flags: u32, title
             };
             let now = past.turn;
             past.turn = 1 - now;
-            let view = crate::dlssfg::camera_now().and_then(|camera| View::new(&camera, title.planes, title.fov, ctx.inverted));
+            let camera = crate::dlssfg::camera_now();
+            anew = crate::cuts::anew(title.reset != 0, camera.as_ref());
+            let view = camera.and_then(|camera| View::new(&camera, title.planes, title.fov, ctx.inverted));
             let known = past.was.replace(Before { jitter: title.jitter, drawn: title.render, shown: title.upscale, view });
             drop(past);
-            let known = known.filter(|was| title.reset == 0 && was.drawn == title.render && was.shown == title.upscale);
+            let known = known.filter(|was| !anew && KEEPS.on() && was.drawn == title.render && was.shown == title.upscale);
             let jitter_was = known.map_or(title.jitter, |was| was.jitter);
             let to_was = view.zip(known.and_then(|was| was.view)).map(|(now, was)| now.picture_to_picture_of(&was));
             let frame = u64::from(programs.next.fetch_add(1, Relaxed));
@@ -594,24 +662,29 @@ pub(crate) fn dispatch(ctx: &Context, title: &DispatchUpscale, flags: u32, title
             write(READ, Some(&textures.middle[now]), COLOUR);
             write(READ + 1, Some(&textures.moved), COLOUR);
             write(READ + 2, Some(&textures.depth[now]), DEPTH);
+            write(READ + 3, Some(&textures.worked), COLOUR);
             // The second's.
             read(TABLE, Some(colour), COLOUR);
             read(TABLE + 1, Some(&textures.middle[now]), COLOUR);
             read(TABLE + 2, Some(&textures.moved), COLOUR);
             read(TABLE + 3, Some(&textures.past[was]), COLOUR);
-            for place in 4..READ {
+            read(TABLE + 4, Some(&textures.worked), COLOUR);
+            for place in 5..READ {
                 read(TABLE + place, None, COLOUR);
             }
             write(TABLE + READ, Some(&textures.past[now]), COLOUR);
             write(TABLE + READ + 1, Some(out), COLOUR);
             write(TABLE + READ + 2, None, COLOUR);
+            write(TABLE + READ + 3, None, COLOUR);
             let turn = |texture: &ID3D12Resource| around(texture, [0; 6], LAYOUT_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
             let [depth_read, depth_back] = turn(&textures.depth[was]);
             let [past_read, past_back] = turn(&textures.past[was]);
             let [old_read, old_back] = turn(&textures.middle[was]);
             let [middle_read, middle_back] = turn(&textures.middle[now]);
             let [moved_read, moved_back] = turn(&textures.moved);
+            let [worked_read, worked_back] = turn(&textures.worked);
             let all = programs.all(&host.device);
+            let [drawn, last] = if WORKED.on() { [&all[1], &all[2]] } else { [&all[3], &all[4]] };
             let light = &textures.light;
             let (measured, bound) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
             let l = &list.list;
@@ -630,17 +703,17 @@ pub(crate) fn dispatch(ctx: &Context, title: &DispatchUpscale, flags: u32, title
                 l.SetComputeRootUnorderedAccessView(2, light.GetGPUVirtualAddress());
                 l.Dispatch(1, 1, 1);
                 l.ResourceBarrier(&[turned(light, measured, bound)]);
-                l.SetPipelineState(&all[1]);
+                l.SetPipelineState(drawn);
                 l.SetComputeRootConstantBufferView(3, light.GetGPUVirtualAddress());
                 let (x, y) = groups(title.render);
                 l.Dispatch(x, y, 1);
                 crate::cardzones::own(list, "layer: upscaler (TENSOR), as shown");
-                record_textures(l, &[middle_read, moved_read]);
-                l.SetPipelineState(&all[2]);
+                record_textures(l, &[middle_read, moved_read, worked_read]);
+                l.SetPipelineState(last);
                 l.SetComputeRootDescriptorTable(1, table(1));
                 let (x, y) = groups(title.upscale);
                 l.Dispatch(x, y, 1);
-                record_textures(l, &[depth_back, past_back, old_back, middle_back, moved_back]);
+                record_textures(l, &[depth_back, past_back, old_back, middle_back, moved_back, worked_back]);
                 l.ResourceBarrier(&[turned(light, bound, measured)]);
             }
             for program in &all {
@@ -654,7 +727,7 @@ pub(crate) fn dispatch(ctx: &Context, title: &DispatchUpscale, flags: u32, title
         }
         state.after_foreign(list);
         EVALUATED.fetch_add(1, Relaxed);
-        crate::fsr::tell_frame_generation(list, title_list, title, flags);
+        crate::fsr::tell_frame_generation(list, title_list, title, flags, Some(anew));
     });
     if !ran {
         skipped("the list the title named has no host list");
@@ -682,13 +755,31 @@ pub(crate) fn report(frames: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// (Of `crate::recycle`'s test on the card.) A context after a frame reset has the last one's textures of the size that
+    /// stayed; two between which none was share nothing, nor do two with another way of upscaling between them.
+    pub(crate) fn contexts_share(device: &ID3D12Device) {
+        let make = |drawn| Textures::for_context(device, drawn, [1920, 1080]).expect("textures");
+        let (large, small) = ([1120, 624], [960, 544]);
+        let one = make(large);
+        leaves(true);
+        let two = make(small);
+        assert!(one.past == two.past && one.light == two.light && one.moved != two.moved && one.depth != two.depth);
+        let beside = make(small);
+        assert!(beside.past[0] != two.past[0] && beside.depth[0] != two.depth[0]);
+        leaves(true);
+        let again = make(small);
+        assert!(again.past == beside.past && again.moved == beside.moved && again.middle == beside.middle);
+        leaves(false);
+        assert!(make(small).past[0] != again.past[0]);
+    }
 
     #[test]
     fn the_programs_compile() {
-        for pass in [0, 1, 2] {
-            let code = compile(SOURCE, pass).unwrap_or_else(|e| panic!("program {pass}: {e}"));
+        for (pass, worked) in [(0, true), (1, true), (2, true), (1, false), (2, false)] {
+            let code = compile(SOURCE, pass, worked).unwrap_or_else(|e| panic!("program {pass}: {e}"));
             assert!(code.len() > 1000, "program {pass}: {} bytes", code.len());
         }
     }
@@ -732,8 +823,8 @@ mod tests {
 
     #[test]
     fn it_takes_half_of_what_fsr_4_does() {
-        assert_eq!(bytes([1120, 624], [1920, 1080]) >> 20, 50);
-        assert_eq!(bytes([640, 368], [1920, 1080]) >> 20, 37);
+        assert_eq!(bytes([1120, 624], [1920, 1080]) >> 20, 55);
+        assert_eq!(bytes([640, 368], [1920, 1080]) >> 20, 39);
     }
 
     #[test]

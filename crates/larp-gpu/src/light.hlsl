@@ -6,6 +6,20 @@
 // is the scene at i + 0.5 - g_jitter. Colours are worked on as luma and chroma of c / (1 + the largest channel of c),
 // so that one very bright sample does not outweigh the rest.
 
+// 1: PASS 1 writes the title's samples down in the numbers PASS 2 works in, for that to take by the card's own filter: the
+// words of the four samples around a place are those of its two directions multiplied, and so is what the filter gives them.
+// PASS 1 itself works each pixel once for its group. (On a GTX 1650 from 1120x624 to 1920x1080 0.95 ms and not 1.15 for
+// the two; no more than 1 of 10,000 pixels differs by over 2 of 255.)
+#ifndef WORKED
+#define WORKED 1
+#endif
+
+// 1: thin things (wires, a fence, leaves, hair) keep their past in motion, the ground's is not pulled along, and lone samples
+// are taken out where nothing is known. 0: as it was before.
+#ifndef THIN
+#define THIN 1
+#endif
+
 // What was tried on recorded frames (the bench gives others by /D).
 #ifndef LEVEL
 #define LEVEL 0.25              // the picture's middle brightness is brought to this before the curve
@@ -33,6 +47,24 @@
 #endif
 #ifndef BORROWED_FROM
 #define BORROWED_FROM 2.0       // a pixel at an edge went so many shown pixels otherwise than what is in it: its past is another's
+#endif
+#ifndef SLOPE_PLAY
+#define SLOPE_PLAY 0.01         // a corner is another thing's where it is this share nearer than the plane from the corner across
+#endif
+#ifndef LENT_KEEPS
+#define LENT_KEEPS 0.5          // what is left of a past that was gathered by the motion of an edge that is gone by now,
+#endif
+#ifndef LENT_FROM
+#define LENT_FROM 1.0           // and nothing of it where the neighbourhood's middle moved by this many spreads
+#endif
+#ifndef SPECK_FROM
+#define SPECK_FROM 0.9          // a sample so many spreads off its neighbourhood's middle begins to be a lone one,
+#endif
+#ifndef SPECK_FAST
+#define SPECK_FAST 2.5          // how fast it does,
+#endif
+#ifndef SPECK_KNOWN
+#define SPECK_KNOWN 1.0         // and how much of the past keeps it as it is
 #endif
 #ifndef REACTIVE
 #define REACTIVE 1.0            // how much of the title's reactive mask counts
@@ -63,6 +95,26 @@
 #endif
 #ifndef SAME_KEEPS
 #define SAME_KEEPS 0.1          // what is left of the known there
+#endif
+// 1: only what lasts for two frames changed the scene. A roof's edge or a gutter thinner than a drawn pixel is hit by the
+// jitter in one frame and missed in the next: that let go of the past each time, and it flashed.
+#ifndef TWICE
+#define TWICE 1
+#endif
+#ifndef TWICE_FROM
+#define TWICE_FROM 0.5          // the neighbourhood's middle moved by so many spreads: it may have changed,
+#endif
+#ifndef TWICE_MOST
+#define TWICE_MOST 4.0          // and by so many: it did, nothing that is two pixels thin moves it by more than two
+#endif
+#ifndef TWICE_SPEED
+#define TWICE_SPEED 1.0         // up to so many shown pixels a frame; at one more a change counts at once, as shadows drawn along do
+#endif
+#ifndef TWICE_OF
+#define TWICE_OF 3              // of the four pixels around the place in the frame before so many had it too
+#endif
+#ifndef STOOD_STILL
+#define STOOD_STILL 0.03        // shown pixels a frame: what stood so still before a pixel and is gone was missed, not taken away
 #endif
 #ifndef TRUST_FRAMES
 #define TRUST_FRAMES 2.5        // so many frames known, and the narrow filter is trusted
@@ -131,7 +183,11 @@
 #define SHARPER 0.25            // the sharpening at a strength of 1
 #endif
 #ifndef SHARPER_MOVING
+#if THIN
+#define SHARPER_MOVING 0.0      // (what was added for the past's blur in motion made flecks of thin bars above all)
+#else
 #define SHARPER_MOVING 0.08     // what is added for the past's blur in motion
+#endif
 #endif
 #ifndef GRAIN
 #define GRAIN 0.0               // against the rounding of the past's numbers, always to one side on some cards
@@ -155,7 +211,7 @@ cbuffer Given : register(b0) {
     float g_grain;          // 0 to 1, another each frame
     float g_per_metre;      // the title's depth times this is one over the distance in metres
     uint g_camera;          // the way of the camera is known:
-    float2 g_spare;
+    float2 g_spare;         // x: above 0, what is no number is taken for black
     row_major float4x4 g_to_was; // a place in this picture and one over its metres, (u, v, 1, 1 / m), to that of the frame before, times w
 };
 
@@ -183,6 +239,10 @@ float3 to_work(float3 c) {
     float mid = 0.5 * c.g;
     return float3(side + mid, 0.5 * (c.r - c.b), mid - side);
 }
+
+// A sample that is no number: one of them made black would be a hole in the picture, and in the frames after. (Asked of the
+// bits, the compiler may take a comparison for always true. What is over all numbers is a colour: the sun is.)
+bool lost(float3 c) { return g_spare.x <= 0.0 && any((asuint(c) & 0x7FFFFFFF) > 0x7F800000); }
 
 // The largest channel of a worked colour: it stays below 1, or the way back has no end.
 float top(float3 w) { return max(w.x + w.z, w.x - w.z + abs(w.y)); }
@@ -250,37 +310,83 @@ Texture2D<float4> t_colour : register(t0);
 Texture2D<float> t_depth : register(t1);            // nearer is larger
 Texture2D<float2> t_vectors : register(t2);
 Texture2D<float> t_reactive : register(t3);
-Texture2D<float> t_depth_was : register(t4);        // below 0: the pixel went with something nearer than what is in it
+// Below 0: the pixel went with something nearer than what is in it. Its last bits: it stood still; its neighbourhood's middle
+// moved up, down or in its colours (1, 2, 3 in the next two).
+Texture2D<float> t_depth_was : register(t4);
 Texture2D<float4> t_middle_was : register(t5);
 Texture2D<float> t_veil : register(t6);
 RWTexture2D<float4> u_middle : register(u0);        // the neighbourhood's middle colour, luma's spread: over the last frames
 RWTexture2D<float4> u_moved : register(u1);         // from here to where it was, in drawn pixels; chroma's spread; how far the past holds
 RWTexture2D<float> u_depth : register(u2);
+#if WORKED
+RWTexture2D<float4> u_worked : register(u4);        // this frame's sample, worked, and its largest channel
+
+// The group's pixels and those around them: worked once, and not once for each of the nine that look at them.
+groupshared float4 g_work[100];                     // w: it is a number
+groupshared float g_deep[100];
+
+void take(uint2 group, uint k) {
+    int2 q = clamp(int2(group * 8) + int2(k % 10, k / 10) - 1, int2(0, 0), int2(g_drawn) - 1);
+    float3 c = t_colour[q].rgb;
+    g_work[k] = float4(to_work(c), lost(c) ? 0.0 : 1.0);
+    g_deep[k] = t_depth[q];
+}
+#endif
 
 [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 inside : SV_GroupThreadID, uint index : SV_GroupIndex) {
     int2 at = int2(id.xy);
     int2 last = int2(g_drawn) - 1;
+#if WORKED
+    take(group.xy, index);
+    if (index < 36) {
+        take(group.xy, index + 64);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint middle = (inside.y + 1) * 10 + inside.x + 1;
+#endif
     if (any(at > last)) {
         return;
     }
+#if WORKED
+    float own = g_deep[middle];
+#else
     float own = t_depth[at];
+#endif
     float nearest = own;
     int2 from = at;
     float3 sum = 0.0;
     float3 squares = 0.0;
+    float whole = 0.0;
+    float4 mine = 0.0;
     [unroll]
     for (int y = -1; y <= 1; y++) {
         [unroll]
         for (int x = -1; x <= 1; x++) {
             int2 q = clamp(at + int2(x, y), int2(0, 0), last);
             float w = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
-            float3 c = to_work(t_colour[q].rgb);
-            sum += c * w;
-            squares += c * c * w;
+#if WORKED
+            uint k = middle + y * 10 + x;
+            float3 c = g_work[k].xyz;
+            float counts = g_work[k].w * w;
+#else
+            float3 c = t_colour[q].rgb;
+            float counts = lost(c) ? 0.0 : w;
+            c = to_work(c);
+#endif
+            sum += c * counts;
+            squares += c * c * counts;
+            whole += counts;
+            if (x == 0 && y == 0) {
+                mine = float4(c, counts);
+            }
             // (An edge through the nine crosses the four corners or the middle.)
             if (x != 0 && y != 0) {
+#if WORKED
+                float d = g_deep[k];
+#else
                 float d = t_depth[q];
+#endif
                 if (d > nearest) {
                     nearest = d;
                     from = q;
@@ -288,7 +394,34 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         }
     }
+    // (The nine words make 1, and without what is no number are made to.)
+    sum /= max(whole, 0.01);
+    squares /= max(whole, 0.01);
     float3 spread = sqrt(max(squares - sum * sum, 0.0));
+#if WORKED && THIN
+    // The hair on an arm is drawn as single pixels here and there, for the frames to make one of them: how much this sample
+    // is one that nothing around it is like, and what is around it.
+    float lone = saturate((abs(mine.x - sum.x) / (spread.x + 0.005) - SPECK_FROM) * SPECK_FAST);
+    float3 round_it = (sum * whole - mine.xyz * mine.w) / max(whole - mine.w, 0.01);
+    lone *= whole > 0.9 ? 1.0 : 0.0;
+#endif
+
+#if THIN
+    // The road is nearer in the row below as well, and is no edge for that: with the motion of that row its past crept away
+    // from it by a tenth of a pixel a frame. On one plane the corners across from each other lie as far to the two sides.
+    if (any(from != at)) {
+#if WORKED
+        int2 step_to = from - at;
+        float across = g_deep[middle - step_to.y * 10 - step_to.x];
+#else
+        float across = t_depth[clamp(2 * at - from, int2(0, 0), last)];
+#endif
+        if (nearest + across < own * (2.0 + SLOPE_PLAY)) {
+            nearest = own;
+            from = at;
+        }
+    }
+#endif
 
     // Where the nearest thing of the neighbourhood was: its edge then moves as one with it.
     float2 moved = t_vectors[from] * g_vectors;
@@ -300,12 +433,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     float2 scene = float2(at) + 0.5 - g_jitter + moved;
     float hold = 0.0;
     float same = 1.0;
+    uint mark = 0;
+    float2 shift = moved * g_to_shown;
+    float speed = sqrt(dot(shift, shift));
     [branch]
     if (g_fresh == 0 && all(scene > 0.0) && all(scene < float2(g_drawn))) {
         float2 was = clamp(scene + g_jitter_was, 0.5, float2(g_drawn) - 1.0) * g_texel_drawn;
         // Hidden in the frame before: even the farthest of the four samples there was well before it.
         float4 d = t_depth_was.GatherRed(s_near, was);
-        float4 there = abs(d);
+        uint4 kept = f32tof16(abs(d));
+        float4 there = f16tof32(kept & ~7u);
         float then = nearest;
         float play = HIDDEN_METRES * g_per_metre * nearest;
         // What stands still in the world was as near as the camera's way tells, and may have come no nearer by itself: the
@@ -322,8 +459,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         float ratio = min(min(there.x, there.y), min(there.z, there.w)) / max(then, 1e-9);
         hold = 1.0 - saturate((ratio - HIDDEN_FROM - play) * HIDDEN_FAST);
+#if TWICE
+        hold = speed < STOOD_STILL && all((kept & 1) != 0) ? 1.0 : hold;
+#endif
         // Or taken along by an edge that is gone by now: what was gathered there is the edge's.
-        hold = !borrowed && any(d < 0.0) ? 0.0 : hold;
+        bool lent = !borrowed && any(d < 0.0);
+#if !THIN
+        hold = lent ? 0.0 : hold;
+#endif
         hold *= 1.0 - min(saturate(t_reactive[at] * REACTIVE), REACTIVE_MOST);
         // The figures of the neighbourhood are gathered over the frames: a wire that this frame's samples all miss is in
         // them still, and what the scene's light changed shows as a middle that moved by more than its spread.
@@ -331,22 +474,51 @@ void main(uint3 id : SV_DispatchThreadID) {
         float bring = brought(old.xyz);
         old.xyz *= bring;
         old.w *= bring * bring * g_exposure_was / g_exposure;
+        if (whole == 0.0) {
+            // Not one of the nine is a number: it stays what it was.
+            sum = old.xyz;
+            spread.x = old.w;
+        }
         float3 apart = sum - old.xyz;
         float2 far = float2(abs(apart.x), max(abs(apart.y), abs(apart.z)))
             / (float2(max(spread.x, old.w), max(max(spread.y, spread.z), CHROMA_OF_LUMA * old.w)) + CHANGE_FLOOR);
         same = saturate(SAME_FROM - SAME_FAST * max(far.x, far.y));
-        float2 shift = moved * g_to_shown;
-        float pace = saturate(sqrt(dot(shift, shift)) * SPEED_WIDE);
-        float k = hold * same * lerp(MEMORY_STILL, MEMORY_MOVING, pace);
+        float doubt = 0.0;
+#if TWICE
+        mark = max(far.x, far.y) < TWICE_FROM ? 0 : far.y > far.x ? 3 : apart.x > 0.0 ? 1 : 2;
+        [flatten]
+        if (dot(float4(((kept >> 1) & 3) == mark), 1.0) < float(TWICE_OF)) {
+            doubt = same;
+            same = max(same, saturate(TWICE_MOST - max(far.x, far.y)) * saturate(TWICE_SPEED + 1.0 - speed));
+            doubt = same - doubt;
+        }
+#endif
+#if THIN
+        // (Behind a fence, between leaves and in hair every pixel is beside such an edge every other frame, and would never
+        // know anything. There the neighbourhood is what it was, behind a car that drove on it is not.)
+        hold *= lent ? LENT_KEEPS * saturate(LENT_FROM - max(far.x, far.y)) : 1.0;
+#endif
+        float pace = saturate(speed * SPEED_WIDE);
+        // (Until it is known the figures stay as they were, for the next frame to be held against.)
+        float k = hold * lerp(same * lerp(MEMORY_STILL, MEMORY_MOVING, pace), 1.0, doubt);
         float3 between = k * (1.0 - k) * apart * apart;
         spread.x = sqrt(lerp(spread.x * spread.x, old.w * old.w, k) + between.x);
         spread.yz = sqrt(spread.yz * spread.yz + between.yz);
         sum = lerp(sum, old.xyz, k);
         same *= 1.0 - saturate(t_veil[at] * VEILED);
     }
+#if WORKED
+    // (What is no number is taken for the middle of its neighbourhood.)
+    float3 known = mine.w > 0.0 ? mine.xyz : sum;
+#if THIN
+    known = lerp(known, round_it, lone * saturate(1.0 - hold * lerp(SAME_KEEPS, 1.0, same) * SPECK_KNOWN));
+#endif
+    u_worked[at] = float4(known, top(known));
+#endif
     u_middle[at] = float4(sum, spread.x);
     u_moved[at] = float4(moved, max(spread.y, spread.z), hold * lerp(SAME_KEEPS, 1.0, same));
-    u_depth[at] = borrowed ? -max(own, 1e-6) : own;
+    float deep = f16tof32((f32tof16(borrowed ? max(own, 1e-6) : own) & ~7u) | (speed < STOOD_STILL ? 1 : 0) | (mark << 1));
+    u_depth[at] = borrowed ? -deep : deep;
 }
 
 #else
@@ -355,8 +527,14 @@ Texture2D<float4> t_colour : register(t0);
 Texture2D<float4> t_middle : register(t1);
 Texture2D<float4> t_moved : register(t2);
 Texture2D<float4> t_past : register(t3);            // luma, chroma; how much is known of the pixel
+Texture2D<float4> t_worked : register(t4);
 RWTexture2D<float4> u_past : register(u0);
 RWTexture2D<float4> u_shown : register(u1);
+
+float3 sample_of(int2 at, float3 instead) {
+    float3 c = t_colour[at].rgb;
+    return lost(c) ? instead : to_work(c);
+}
 
 float4 past(float x, float y) {
     return t_past.SampleLevel(s_smooth, min(float2(x, y), float2(g_shown) - 0.5) * g_texel_shown, 0.0);
@@ -436,10 +614,44 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 now;
     float news;
     float seen;
+#if WORKED
     [branch]
     if (trust >= 1.0 && g_to_shown.x * g_to_shown.y >= ONE_FROM) {
         float2 off = place - (float2(own) + 0.5);
-        now = to_work(t_colour[own].rgb);
+        float4 one = t_worked[own];
+        now = one.xyz;
+        news = exp2(-g_narrow * dot(off, off));
+        seen = one.w;
+    } else {
+        float2 base = floor(place - 0.5);
+        float2 g = place - 0.5 - base;
+        float2 near_word = exp2(-g_narrow * g * g);
+        float2 far_word = exp2(-g_narrow * (1.0 - g) * (1.0 - g));
+        float2 words = near_word + far_word;
+        news = words.x * words.y;
+        float2 corner = (base + 1.0) * g_texel_drawn;
+        float4 tops = t_worked.GatherAlpha(s_smooth, corner);
+        seen = max(max(tops.x, tops.y), max(tops.z, tops.w));
+        // Between the pixels' middles, as far over as the words are to each other.
+        float2 narrow = (base + 0.5 + far_word / words) * g_texel_drawn;
+        now = t_worked.SampleLevel(s_smooth, narrow, 0.0).xyz;
+        [branch]
+        if (trust < 1.0) {
+            now = lerp(t_worked.SampleLevel(s_smooth, inside, 0.0).xyz, now, trust);
+            // The title draws hair and the like as every other pixel, for the frames to fill in. Without them the smoothed
+            // neighbourhood is nearer to what is meant than the pattern: an edge has none, a chequerboard only that.
+            float4 l = t_worked.GatherRed(s_smooth, corner);
+            float range = max(max(l.x, l.y), max(l.z, l.w)) - min(min(l.x, l.y), min(l.z, l.w));
+            float chequer = abs(l.x - l.y + l.z - l.w) / (2.0 * range + 0.01);
+            now = lerp(now, middle.xyz, saturate((chequer - CHEQUER_FROM) / (1.0 - CHEQUER_FROM)) * CHEQUER * (1.0 - trust));
+            news = lerp(max(news, g_usual * FIRST_FRAMES), news, trust);
+        }
+    }
+#else
+    [branch]
+    if (trust >= 1.0 && g_to_shown.x * g_to_shown.y >= ONE_FROM) {
+        float2 off = place - (float2(own) + 0.5);
+        now = sample_of(own, middle.xyz);
         news = exp2(-g_narrow * dot(off, off));
         seen = top(now);
     } else {
@@ -447,10 +659,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         float2 g = place - 0.5 - base;
         int2 a = clamp(int2(base), int2(0, 0), last);
         int2 b = clamp(int2(base) + 1, int2(0, 0), last);
-        float3 s0 = to_work(t_colour[int2(a.x, a.y)].rgb);
-        float3 s1 = to_work(t_colour[int2(b.x, a.y)].rgb);
-        float3 s2 = to_work(t_colour[int2(a.x, b.y)].rgb);
-        float3 s3 = to_work(t_colour[int2(b.x, b.y)].rgb);
+        float3 s0 = sample_of(int2(a.x, a.y), middle.xyz);
+        float3 s1 = sample_of(int2(b.x, a.y), middle.xyz);
+        float3 s2 = sample_of(int2(a.x, b.y), middle.xyz);
+        float3 s3 = sample_of(int2(b.x, b.y), middle.xyz);
         float2 wx = exp2(-g_narrow * float2(g.x * g.x, (1.0 - g.x) * (1.0 - g.x)));
         float2 wy = exp2(-g_narrow * float2(g.y * g.y, (1.0 - g.y) * (1.0 - g.y)));
         float4 narrow = float4(wx.x * wy.x, wx.y * wy.x, wx.x * wy.y, wx.y * wy.y);
@@ -467,6 +679,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         news = lerp(max(news, g_usual * FIRST_FRAMES), news, trust);
         seen = max(max(top(s0), top(s1)), max(top(s2), top(s3)));
     }
+#endif
     // One sample far over all that was seen around it, frame upon frame, is a spark: it is held back.
     float spark = middle.x + middle.w * SPARK + 0.02;
     now *= spark / max(now.x, spark);

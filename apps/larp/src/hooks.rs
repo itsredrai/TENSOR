@@ -147,11 +147,16 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    // TENSOR: told at each waking, not at the end, so that a frame's line has what of a long wait lies in it.
+    let mut since = std::time::Instant::now();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
             larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
         };
+        let now = std::time::Instant::now();
+        larp_gpu::title_waited((now - since).as_micros() as u64);
+        since = now;
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -2130,6 +2135,7 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
+    larp_hle::dlssfg::set_scripted_source(larp_hle::vehicle::is_filmed);
     true
 }
 

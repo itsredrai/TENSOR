@@ -130,6 +130,8 @@ pub enum Seat {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// TENSOR: the same for [`is_filmed`], which goes by no setting of the controls.
+static CAMERAS: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
@@ -229,6 +231,9 @@ pub fn set_keyboard_driving(on: bool) {
 /// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
 /// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        CAMERAS.store(base, Ordering::Release);
+    }
     let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
         return;
     };
@@ -483,6 +488,23 @@ pub fn is_cinematic_camera_active() -> bool {
         tracing::debug!(active, src, "vehicle controls: cinematic camera changed");
     }
     active
+}
+
+/// TENSOR: whether the title films with another camera than the player's: a
+/// scene, a script's camera, the cinematic one of a car. False where the
+/// build is not known.
+pub fn is_filmed() -> bool {
+    let base = CAMERAS.load(Ordering::Acquire);
+    // SAFETY: `CAMERAS` is set only for build 1.0.2.1.
+    base != 0 && in_play(base) && unsafe { cinematic_camera_active_in(base).0 }
+}
+
+/// TENSOR: whether a scene or a script films: [`is_filmed`] but for the
+/// cinematic camera of a car, which the player drives by.
+pub fn is_scene() -> bool {
+    let base = CAMERAS.load(Ordering::Acquire);
+    // SAFETY: `CAMERAS` is set only for build 1.0.2.1.
+    base != 0 && in_play(base) && unsafe { cinematic_camera_active_in(base).1 == "non_gameplay" }
 }
 
 /// True only when one of the dedicated `camCinematicDirector` instances (`0x098c_1470`
