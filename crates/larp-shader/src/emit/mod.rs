@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for, timed};
+pub use by_hash::{as_before, code_key, formed_anew, may_pack, meaning, packs_anew, rules_for, timed};
 pub mod sites;
 mod container;
 mod counted;
@@ -112,6 +112,7 @@ pub mod host;
 mod interphigh;
 mod lower;
 mod made;
+mod meant;
 mod meshexact;
 mod own_bits;
 mod postfx;
@@ -422,11 +423,85 @@ pub struct ReadOutput {
     pub mask: u8,
 }
 
+/// TENSOR: the semantic index of the first output of words of two halves ([`ReadOutput::words`]), `TEXCOORD`s
+/// of four words each from here on: the title's go up to 21.
+pub const PACKED_INDEX: u32 = 60;
+
+impl ReadOutput {
+    const HALVES: &'static str = "HALVES OF ";
+    const WORDS: &'static str = "WORDS";
+    const MEANT: &'static str = "MEANT ";
+
+    /// In a list for a mesh program: also that the components may go two in a word, if they are halves. In
+    /// one for a pixel program: that they do, two and two in the order of the list.
+    pub fn as_halves(&self) -> ReadOutput {
+        ReadOutput { name: format!("{}{}", Self::HALVES, self.name), ..self.clone() }
+    }
+
+    /// How many such words there are to be, in outputs from register `row` on. (An entry of the list, as the list
+    /// is what the shader cache keys the variant by.)
+    pub fn words(row: u32, words: u8) -> ReadOutput {
+        ReadOutput { name: Self::WORDS.into(), index: row, mask: words }
+    }
+
+    /// In a list for a mesh program: also that it packs what `plan` names by what it means ([`meaning`]), in outputs
+    /// from register `row` on. In one for a pixel program: that it finds them so. None if it is no plan.
+    pub fn meant(row: u32, plan: &str) -> Option<ReadOutput> {
+        let (words, _) = meant::Plan::read(plan)?.size();
+        Some(ReadOutput { name: format!("{}{plan}", Self::MEANT), index: row, mask: u8::try_from(words).ok()? })
+    }
+
+    fn meaning(&self) -> Option<(meant::Plan, u32)> {
+        Some((meant::Plan::read(self.name.strip_prefix(Self::MEANT)?)?, self.index))
+    }
+}
+
+/// TENSOR: the words of two halves a list asks for ([`ReadOutput::as_halves`], [`ReadOutput::words`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Packing {
+    pub row: u32,
+    pub words: usize,
+    /// The components by name, semantic index and column of the register, in order.
+    pub halves: Vec<(String, u32, u8)>,
+}
+
+impl Packing {
+    fn of(read: &[ReadOutput]) -> Option<Packing> {
+        let ask = read.iter().find(|r| r.name == ReadOutput::WORDS)?;
+        let halves = read.iter().filter_map(|r| Some((r.name.strip_prefix(ReadOutput::HALVES)?, r)));
+        let columns = |r: &ReadOutput| (0..4u8).filter(|c| r.mask >> c & 1 != 0).collect::<Vec<_>>();
+        Some(Packing {
+            row: ask.index,
+            words: ask.mask.into(),
+            halves: halves.flat_map(|(name, r)| columns(r).into_iter().map(move |c| (name.to_owned(), r.index, c))).collect(),
+        })
+    }
+}
+
+/// TENSOR: the vertices a group of a translated mesh program (its container) may give out.
+pub fn most_vertices(dxil: &[u8]) -> Option<u32> {
+    container::most_vertices(Container::parse(dxil).ok()?.part(FourCC::PSV0)?.data)
+}
+
+/// TENSOR: the inputs of a translated pixel program (its container) that the host interpolates with perspective, at the
+/// pixel's centre: the register and the columns of each. Those it takes otherwise are not among them.
+pub fn plain_inputs(dxil: &[u8]) -> Option<Vec<(u32, u8)>> {
+    container::plain_inputs(Container::parse(dxil).ok()?.part(FourCC::PSV0)?.data)
+}
+
 /// TENSOR: [`translate`] of a mesh program's container for a pipeline whose pixel program reads of its
 /// vertex outputs only `read`: nothing is stored to the others, system values excepted. They stay
 /// declared, so the interface is the same, and so is every pixel; but a GeForce holds each stored
 /// component of every declared vertex as long as the group lives, and in the memory left free it runs
 /// more groups at once.
+///
+/// With [`ReadOutput::words`] in the list, it stores that many words of two halves too, in place of the first of the
+/// [`ReadOutput::as_halves`] that are halves ([`bitcode::opt::packed`]); or, if it has not so many, none. The words
+/// are in its signature then, as `TEXCOORD`s from [`PACKED_INDEX`] on, and the outputs that hold nothing any more
+/// are not. A pixel program's container with a list of such entries alone gives the program that reads them so; the
+/// same goes for it: without the words in its signature it is the translation as ever.
+///
+/// With [`ReadOutput::meant`] in the list all that the plan names goes into such words ([`meant`]), or nothing does.
 pub fn translate_read_by(container: &[u8], read: &[ReadOutput]) -> Result<HostShader, ShaderError> {
     lower::with_read_outputs(read, || translate(container))
 }

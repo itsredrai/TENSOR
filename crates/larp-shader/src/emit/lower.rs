@@ -3035,6 +3035,17 @@ pub(super) fn with_read_outputs<R>(read: &[super::ReadOutput], f: impl FnOnce() 
     r
 }
 
+/// TENSOR: the words of two halves the list of [`with_read_outputs`] asks for ([`super::Packing`]).
+pub(super) fn packing_asked() -> Option<super::Packing> {
+    READ_OUTPUTS.with_borrow(|read| super::Packing::of(read.as_deref()?))
+}
+
+/// TENSOR: the plan the list of [`with_read_outputs`] asks for ([`super::ReadOutput::meant`]), and the register its
+/// words begin at.
+pub(super) fn meaning_asked() -> Option<(super::meant::Plan, u32)> {
+    READ_OUTPUTS.with_borrow(|read| read.as_deref()?.iter().find_map(super::ReadOutput::meaning))
+}
+
 /// TENSOR: whether component `col` of vertex output `output` is one nothing reads ([`with_read_outputs`]).
 fn unread_output(output: &SigElement, col: u8) -> bool {
     READ_OUTPUTS.with_borrow(|read| {

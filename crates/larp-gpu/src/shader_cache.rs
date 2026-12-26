@@ -14,6 +14,9 @@
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
+//!
+//! TENSOR: a translator that makes the same translations as an earlier one, but for programs whose rules
+//! say so, keeps that one's keys ([`kept`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -23,6 +26,8 @@ use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
+
+mod kept;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -67,10 +72,11 @@ pub fn stats() -> (u64, u64) {
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
-/// Feeds a Rust source file into `hash` with comments (`//...`, `/*...*/`) and
-/// inconsequential whitespace stripped so comment-only edits never invalidate
+///
+/// What a Rust source file is hashed as: its length without comments (`//...`, `/*...*/`) and
+/// inconsequential whitespace, and it without them, so comment-only edits never invalidate
 /// the translated shader cache.
-fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
+fn normalized(source: &str) -> Vec<u8> {
     let bytes = source.as_bytes();
     let mut norm = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -156,8 +162,12 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
     while norm.last() == Some(&b' ') {
         norm.pop();
     }
-    hash.update(&(norm.len() as u64).to_le_bytes());
-    hash.update(&norm);
+    [&(norm.len() as u64).to_le_bytes(), &norm[..]].concat()
+}
+
+/// The sources a translation of this engine is made by.
+fn present_sources() -> impl Iterator<Item = &'static str> {
+    larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")])
 }
 
 fn build() -> &'static [u8; 32] {
@@ -170,8 +180,9 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let sources = larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]);
-        build_of(sources, larp_shader::SWITCHES.iter().copied())
+        let kept = kept::build(present_sources());
+        tracing::info!(kept = kept.is_some(), "shader cache: whether an earlier translator's keys are kept");
+        kept.unwrap_or_else(|| build_of(present_sources(), larp_shader::SWITCHES.iter().copied()))
     })
 }
 
@@ -179,39 +190,48 @@ fn build() -> &'static [u8; 32] {
 fn build_of<'a>(sources: impl Iterator<Item = &'a str>, switches: impl Iterator<Item = &'a str>) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     for source in sources {
-        hash_source_normalized(&mut hash, source);
+        hash.update(&normalized(source));
     }
-    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
+    hash.update(&settings(switches, &[]));
+    *hash.finalize().as_bytes()
+}
+
+/// What the hash of [`build_of`] takes behind the sources: this run's settings, with each of the `switches` and its
+/// value; those in `unset` as if they had none.
+fn settings<'a>(switches: impl Iterator<Item = &'a str>, unset: &[&str]) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut hash = |bytes: &[u8]| all.extend_from_slice(bytes);
+    hash(&larp_shader::emit::loop_limit().to_le_bytes());
     // So are the view heap's null slot (it differs by host GPU) and the
     // null slot that ends the title's slots there (it follows from the
     // host's own regions, `descriptor/host.rs`): a translation cached
     // with another clamp must not be served.
     crate::descriptor::host::probe_view_limit();
-    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    hash(&larp_shader::emit::view_heap_limit().to_le_bytes());
+    hash(&larp_shader::emit::view_title_limit().to_le_bytes());
     // And whether the host runs waves of 32 (wave64 programs are made
     // for them then) plus its reported max wave size for wave-bound folds:
     // known once the host is made, as it is now.
-    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-    hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-    hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+    hash(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash(&larp_shader::emit::host_max_wave().to_le_bytes());
+    hash(&larp_shader::emit::host_float_bits().to_le_bytes());
     // And whether the host is NVIDIA's, whose graphics stages read user
     // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    hash(&[u8::from(larp_shader::emit::host_nvidia())]);
     // So are the switches a translation reads: without them here a
     // run with a translator switch set is served the translations an
     // earlier run of the same executable cached with the switch unset.
     for name in switches {
-        hash.update(name.as_bytes());
-        hash.update(b"=");
-        if let Some(value) = std::env::var_os(name) {
-            hash.update(value.as_encoded_bytes());
+        hash(name.as_bytes());
+        hash(b"=");
+        if let Some(value) = std::env::var_os(name).filter(|_| !unset.contains(&name)) {
+            hash(value.as_encoded_bytes());
         }
-        hash.update(&[0]);
+        hash(&[0]);
     }
     // And which clean-up passes ran over the translated code.
-    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-    *hash.finalize().as_bytes()
+    hash(&larp_shader::emit::shader_opt().to_le_bytes());
+    all
 }
 
 /// TENSOR: the [`build`] of an earlier translator whose entries may be taken over, `LARP_TRANSLATIONS_OF=<file>`
@@ -244,17 +264,23 @@ fn earlier() -> Option<&'static [u8; 32]> {
 }
 
 fn earlier_of(list: &Path) -> Result<[u8; 32], String> {
+    let (sources, switches) = listed_sources(list)?;
+    Ok(build_of(sources.iter().map(String::as_str), switches.iter().map(String::as_str)))
+}
+
+/// The sources' texts and the switches such a list names.
+fn listed_sources(list: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     let read = |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
     let text = read(list)?;
     let (mut sources, mut switches) = (Vec::new(), Vec::new());
     for line in text.lines().filter(|line| !line.is_empty()) {
         match line.split_once(' ') {
             Some(("source", path)) => sources.push(read(Path::new(path))?),
-            Some(("switch", name)) => switches.push(name),
+            Some(("switch", name)) => switches.push(name.to_owned()),
             _ => return Err(format!("neither a source nor a switch: {line}")),
         }
     }
-    Ok(build_of(sources.iter().map(String::as_str), switches.into_iter()))
+    Ok((sources, switches))
 }
 
 /// Entries taken over from an earlier translator, programs that had one and were translated all the same, and
@@ -305,6 +331,22 @@ pub(crate) fn host_shader_without_records(container: &[u8], quad: bool) -> Resul
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", &[], translate)
+}
+
+/// TENSOR: whether the store has the translation of `container` that this thread would make now
+/// (`larp_shader::emit::as_before` counts): looked for, never made. Without a store there is none to miss.
+pub(crate) fn has_translation(container: &[u8]) -> bool {
+    let Some(cache) = CACHE.get() else { return true };
+    let rules = postfx_key(larp_shader::emit::rules_for(container), postfx_strips(container));
+    let marks = [
+        u8::from(larp_shader::emit::host_uses_wave32()),
+        u8::from(larp_shader::emit::differs_by_diagnostics(container)),
+    ];
+    let input = [&build()[..], &marks, &rules, container].concat();
+    debug_assert_eq!(input.len(), KEYED + container.len());
+    let translate = |_: &[u8]| -> Result<HostShader, String> { Err("only looked for".to_owned()) };
+    let name = Translate { id: "shader.dxil", translate, ran: AtomicBool::new(false), asked: 0, earlier: None };
+    cache.path_for(&CacheKey::new(&name, &input)).is_file()
 }
 
 fn translation(
@@ -894,8 +936,8 @@ mod tests {
         assert_eq!(one, of(&["fn a() {} // a note", "fn b() {}"], &["LARP_X"]));
         assert_ne!(one, of(&["fn b() {}", "fn a() {}"], &["LARP_X"]));
         assert_ne!(one, of(&["fn a() {}", "fn b() {}"], &["LARP_Y"]));
-        let sources = larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]);
-        assert_eq!(*build(), build_of(sources, larp_shader::SWITCHES.iter().copied()));
+        let own = build_of(present_sources(), larp_shader::SWITCHES.iter().copied());
+        assert_eq!(*build(), kept::build(present_sources()).unwrap_or(own));
         // And a list that names files says the same as the files' text.
         let dir = std::env::temp_dir().join(format!("larp-earlier-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

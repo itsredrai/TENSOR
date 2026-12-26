@@ -342,6 +342,37 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// the root view, by up to a fifth, and one of the 23 dearest pixel programs gained nothing.
 const HEAP_VIEW_RECORDS: &[u64] = include!("by_hash/heap_view_records.rs");
 
+/// TENSOR: more of them, in order: the pixel programs of [`TIMED_LATER`] and three of [`TIMED`]. With each program's
+/// two forms changed for one another in the running game on a GTX 1650, the root view gave the 59 dearest pixel
+/// programs nothing together (of 18 ms), and those three were slower with it each of six times, by 0.13 ms in all; so
+/// no more pixel programs are given it. A list of its own for the reason [`TIMED_LATER`] is one.
+const HEAP_VIEW_LATER: &[u64] = include!("by_hash/heap_view_later.rs");
+
+/// Whether program `h` is one of [`HEAP_VIEW_RECORDS`] or, if [`lists`] has both, of [`HEAP_VIEW_LATER`].
+fn heap_view_of(h: u64) -> bool {
+    let later = matches!(lists(), Lists::Both | Lists::All);
+    HEAP_VIEW_RECORDS.contains(&h) || (later && HEAP_VIEW_LATER.binary_search(&h).is_ok())
+}
+
+/// TENSOR: mesh programs that read a table's row for every part of a person's body and choose one behind them, in
+/// order: they read the own part's row alone (`super::bitcode`'s `own_row`), which gives the same numbers. (The pixel
+/// programs that do so too gained nothing by it on a GTX 1650.)
+const OWN_ROWS: &[u64] = include!("by_hash/own_rows.rs");
+
+/// Whether program `h` is one of [`OWN_ROWS`]. None is as [`as_before`] has it, nor with `LARP_OWN_ROWS=0`. (That is
+/// not among `crate::SWITCHES`: all it changes is among the rules of these programs, [`rules_for`], and a run with it
+/// keeps every other translation.)
+fn own_rows_of(h: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARP_OWN_ROWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")));
+    on && matches!(lists(), Lists::Both | Lists::All) && OWN_ROWS.binary_search(&h).is_ok()
+}
+
+#[cfg(test)]
+pub(crate) fn has_own_rows(h: u64) -> bool {
+    OWN_ROWS.contains(&h)
+}
+
 /// TENSOR: programs with a test for NaN or infinity (`v_cmp_class_f32`) whose legacy products (0 times anything
 /// is 0) are exact only where they reach such a test (`lower::legacy_mul`, `Module::plain_products`). Without the
 /// list one test makes every such product of a program two compares and a select beside the product; the rest are
@@ -419,21 +450,114 @@ const VOXEL_WALKS: &[u64] = &[
 /// the first start would build some 107,000 anew, for hours, and nearly all of them are never drawn.
 const TIMED: &[u64] = include!("by_hash/timed.rs");
 
-/// Whether program `h` is one of [`TIMED`]. `LARP_TIMED=all` takes every program for one of them,
-/// `LARP_TIMED=none` none.
+/// TENSOR: more of them, in order: the mesh programs that later runs drew with, and their pixel programs of the kinds
+/// (the entry's name) that [`TIMED`] has. (No vertex program: it would only read the heap by address, which was never
+/// found to be worth anything there.) A list of its own, as a PC that has played before has the pipelines of these in
+/// the form they had ([`formed_anew`]).
+const TIMED_LATER: &[u64] = include!("by_hash/timed_later.rs");
+
+/// Whether program `h` is one of [`TIMED`] or [`TIMED_LATER`]. `LARP_TIMED=all` takes every program for one of
+/// them, `LARP_TIMED=none` none, `LARP_TIMED=first` those of the first list alone, all as it was before there was a
+/// second. All that this changes in a translation is among its rules ([`rules_for`]).
 fn timed_of(h: u64) -> bool {
-    static ALL: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let all = *ALL.get_or_init(|| match std::env::var("LARP_TIMED").ok()?.trim() {
-        "all" => Some(true),
-        "none" => Some(false),
-        _ => None,
-    });
-    all.unwrap_or_else(|| TIMED.binary_search(&h).is_ok())
+    lists().name(h)
+}
+
+fn lists() -> Lists {
+    static LISTS: std::sync::OnceLock<Lists> = std::sync::OnceLock::new();
+    let lists = *LISTS.get_or_init(|| Lists::asked(std::env::var("LARP_TIMED").ok().as_deref()));
+    if AS_BEFORE.get() && lists == Lists::Both { Lists::First } else { lists }
+}
+
+thread_local! {
+    /// See [`as_before`].
+    static AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with programs translated, on this thread, as the engine did before [`TIMED_LATER`],
+/// [`HEAP_VIEW_LATER`] and [`OWN_ROWS`] were made.
+pub fn as_before<R>(f: impl FnOnce() -> R) -> R {
+    let was = AS_BEFORE.replace(true);
+    let r = f();
+    AS_BEFORE.set(was);
+    r
+}
+
+/// Which programs [`timed_of`] names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lists {
+    All,
+    None,
+    First,
+    Both,
+}
+
+impl Lists {
+    fn asked(word: Option<&str>) -> Lists {
+        match word.map(str::trim) {
+            Some("all") => Lists::All,
+            Some("none") => Lists::None,
+            Some("first") => Lists::First,
+            _ => Lists::Both,
+        }
+    }
+
+    fn name(self, h: u64) -> bool {
+        let listed = |list: &[u64]| list.binary_search(&h).is_ok();
+        match self {
+            Lists::All => true,
+            Lists::None => false,
+            Lists::First => listed(TIMED),
+            Lists::Both => listed(TIMED) || listed(TIMED_LATER),
+        }
+    }
+}
+
+/// Whether the program `hash` names (its first 16 hex digits) has another form than [`as_before`]: a PC that played
+/// with an earlier version has built its pipelines in that one.
+pub fn formed_anew(hash: &str) -> bool {
+    let h = hash.get(..16).and_then(|digits| u64::from_str_radix(digits, 16).ok());
+    h.is_some_and(|h| lowering_of(h) != as_before(|| lowering_of(h)))
 }
 
 /// [`timed_of`] of the program in `container`, for who changes its code outside the translator.
 pub fn timed(container: &[u8]) -> bool {
     Container::parse(container).is_ok_and(|c| timed_of(hash(&c)))
+}
+
+/// TENSOR: mesh programs that are not among [`TIMED`] and that a timed run saw draw faster with two halves of their
+/// outputs in a word (`super::ReadOutput::words`), in order: that is all they get.
+const PACKED: &[u64] = &[0x0979_c518_9155_cf3f, 0x4ee6_e34d_8e00_8c63, 0xd6c4_91e1_d17d_60cb];
+
+/// Whether the mesh program in `container` may hand halves on so: one of [`TIMED`] or of [`PACKED`]. Every other
+/// keeps the pipelines a driver has built. (None in the form of [`as_before`].)
+pub fn may_pack(container: &[u8]) -> bool {
+    Container::parse(container).is_ok_and(|c| may_pack_of(hash(&c)))
+}
+
+fn may_pack_of(h: u64) -> bool {
+    lists() != Lists::First && (timed_of(h) || PACKED.binary_search(&h).is_ok())
+}
+
+/// TENSOR: the pairs of a mesh and a pixel program that a timed run saw draw faster with the outputs of the first packed
+/// by what they mean, and how (`super::meant`), in order.
+const MEANT: &[(u64, u64, &str)] = include!("by_hash/meant.rs");
+
+/// How the mesh program in `mesh` hands on what the one in `pixel` reads of it, if by a plan of [`MEANT`]: for
+/// `super::ReadOutput::meant`. (None in the form of [`as_before`].)
+pub fn meaning(mesh: &[u8], pixel: &[u8]) -> Option<&'static str> {
+    let (mesh, pixel) = (hash(&Container::parse(mesh).ok()?), hash(&Container::parse(pixel).ok()?));
+    if lists() == Lists::First {
+        return None;
+    }
+    MEANT.binary_search_by_key(&(mesh, pixel), |m| (m.0, m.1)).ok().map(|k| MEANT[k].2)
+}
+
+/// Whether the mesh program `hash` names may hand halves on ([`may_pack`]) where it did not as [`as_before`] has it: its
+/// translation is the same, but its pipelines may be others.
+pub fn packs_anew(hash: &str) -> bool {
+    let h = hash.get(..16).and_then(|digits| u64::from_str_radix(digits, 16).ok());
+    h.is_some_and(|h| may_pack_of(h) && !as_before(|| may_pack_of(h)))
 }
 
 /// The lowering details switched on for one program. The default switches nothing on.
@@ -467,6 +591,8 @@ pub(super) struct Lowering {
     pub timed: bool,
     /// [`HEAP_VIEW_RECORDS`].
     pub heap_view_records: bool,
+    /// [`OWN_ROWS`].
+    pub own_rows: bool,
     /// [`CLASS_CONES`].
     pub class_cones: bool,
     /// [`CONES_COMPARED`].
@@ -495,7 +621,8 @@ fn lowering_of(h: u64) -> Lowering {
         occluded_walks: occluded_walks_of(h),
         voxel_walks: crate::soft_rt_miss() && crate::soft_rt_voxels() && VOXEL_WALKS.contains(&h),
         timed: timed_of(h),
-        heap_view_records: HEAP_VIEW_RECORDS.contains(&h),
+        heap_view_records: heap_view_of(h),
+        own_rows: own_rows_of(h),
         class_cones: class_cones_of(h),
         cones_compared: class_cones_of(h) && CONES_COMPARED.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
@@ -532,6 +659,7 @@ thread_local! {
             voxel_walks: false,
             timed: false,
             heap_view_records: false,
+            own_rows: false,
             class_cones: false,
             cones_compared: false,
             uint_buffer: None,
@@ -744,7 +872,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, rounded_points, occluded_walks, voxel_walks, timed, heap_view_records,
-            class_cones, cones_compared, uint_buffer,
+            own_rows, class_cones, cones_compared, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -789,6 +917,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         if cones_compared {
             f.u64(16);
+        }
+        // (17: [`feed_water_search`])
+        if own_rows {
+            f.u64(18);
         }
         any = true;
     }
@@ -849,6 +981,22 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod meant_tests {
+    use super::*;
+
+    #[test]
+    fn the_plans_can_be_read_and_are_of_programs_that_may_pack() {
+        assert!(MEANT.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)));
+        for &(mesh, pixel, plan) in MEANT {
+            assert!(may_pack_of(mesh), "{mesh:016x}");
+            // (Words for as many components would be for nothing.)
+            let (words, of) = crate::emit::meant::Plan::read(plan).unwrap_or_else(|| panic!("{mesh:016x} {pixel:016x}")).size();
+            assert!(3 * words < 2 * of, "{mesh:016x} {pixel:016x}: {words} words for {of}");
         }
     }
 }
@@ -959,7 +1107,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 16] = [
+        let tables: [(&str, Vec<u64>); 18] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -974,8 +1122,10 @@ mod loops_open_tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
-            ("TIMED", TIMED.to_vec()),
+            ("TIMED", [TIMED, TIMED_LATER].concat()),
+            ("HEAP_VIEW_RECORDS", [HEAP_VIEW_RECORDS, HEAP_VIEW_LATER].concat()),
             ("CLASS_CONES", CLASS_CONES.to_vec()),
+            ("OWN_ROWS", OWN_ROWS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -992,6 +1142,52 @@ mod loops_open_tests {
     #[test]
     fn the_timed_programs_stand_in_order() {
         assert!(TIMED.is_sorted());
+        assert!(TIMED_LATER.is_sorted());
+        assert!(HEAP_VIEW_LATER.is_sorted());
+        assert!(OWN_ROWS.is_sorted());
+    }
+
+    /// Only the programs of the list have another key by it, and none has as they were before.
+    #[test]
+    fn the_own_row_is_a_rule_of_the_programs_listed() {
+        let lowered = |h: u64| Lowering { own_rows: false, ..lowering_of(h) };
+        // (As the lists are when no switch is set, which this process may have.)
+        if lists() == Lists::Both && std::env::var_os("LARP_OWN_ROWS").is_none() {
+            for &h in OWN_ROWS {
+                assert!(lowering_of(h).own_rows && formed_anew(&format!("{h:016x}")), "{h:016x}");
+                assert!(!as_before(|| own_rows_of(h)), "{h:016x}");
+                assert!(timed_of(h), "{h:016x}");
+            }
+        }
+        let others = TIMED.iter().chain(TIMED_LATER).chain(HEAP_VIEW_RECORDS).filter(|h| !OWN_ROWS.contains(h));
+        for &h in others {
+            assert_eq!(lowering_of(h), lowered(h), "{h:016x}");
+        }
+    }
+
+    /// `LARP_TIMED` picks the lists, and only a program of the later one is new to a PC that has played before.
+    #[test]
+    fn the_later_timed_programs_can_be_left_out() {
+        let (first, later) = (TIMED[0], TIMED_LATER[0]);
+        let named = |word: Option<&str>| [first, later, 1].map(|h| Lists::asked(word).name(h));
+        assert_eq!(named(None), [true, true, false]);
+        assert_eq!(named(Some("")), [true, true, false]);
+        assert_eq!(named(Some(" first ")), [true, false, false]);
+        assert_eq!(named(Some("all")), [true; 3]);
+        assert_eq!(named(Some("none")), [false; 3]);
+        // (As the lists are when no switch is set, which this process may have.)
+        if lists() == Lists::Both {
+            assert!(timed_of(later) && !as_before(|| timed_of(later)) && as_before(|| timed_of(first)));
+            assert!(formed_anew(&format!("{later:016x}")));
+            assert!(may_pack_of(first) && !as_before(|| may_pack_of(first)) && packs_anew(&format!("{first:016x}")));
+            for &h in HEAP_VIEW_LATER {
+                assert!(timed_of(h), "{h:016x}: it has the heap view in any case");
+                assert!(formed_anew(&format!("{h:016x}")) && !as_before(|| heap_view_of(h)));
+            }
+            let same = TIMED.iter().find(|h| !HEAP_VIEW_LATER.contains(h)).unwrap();
+            assert!(!formed_anew(&format!("{same:016x}")));
+        }
+        assert!(!formed_anew("no hash"));
     }
 
     /// The decoration blur's two programs, and no other, read their table's SRV with bounds.

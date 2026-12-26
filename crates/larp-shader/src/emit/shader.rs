@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
@@ -997,6 +997,9 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            if super::by_hash::current_lowering().own_rows {
+                self.m.read_own_rows();
+            }
             self.read_records_by_root();
             let used = self.m.usage();
             for (flag, used) in [
@@ -1016,6 +1019,180 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        self.pack_halves();
+    }
+
+    /// TENSOR: stores two halves in a word, or reads them so, as the pipeline this is made for asks
+    /// ([`super::bitcode::opt::packed`], [`super::translate_read_by`]); all as it is where that cannot be.
+    fn pack_halves(&mut self) {
+        let elements = if self.mesh.is_some() { &self.outputs } else { &self.inputs };
+        let named = |e: &SigElement| e.kind == 0 && e.name.eq_ignore_ascii_case("TEXCOORD") && e.index >= super::PACKED_INDEX;
+        let room = |row: u32, words: usize| words > 0 && row as usize + words.div_ceil(4) <= 32 && !elements.iter().any(named);
+        if let Some((plan, row)) = super::lower::meaning_asked() {
+            if room(row, plan.size().0) {
+                let done = if self.mesh.is_some() { self.store_meant(&plan, row) } else { self.load_meant(&plan, row) };
+                if done.is_some() {
+                    // (Such as what loaded or stored whole numbers.)
+                    self.m.drop_unused_functions();
+                    self.name_strict_outputs();
+                }
+            }
+            return;
+        }
+        let Some(ask) = super::lower::packing_asked() else { return };
+        if !room(ask.row, ask.words) {
+            return;
+        }
+        let part = |(name, index, col): &(String, u32, u8)| {
+            let of = |e: &SigElement| e.kind == 0 && e.comp == 9 && e.index == *index && e.name.eq_ignore_ascii_case(name);
+            let id = elements.iter().position(|e| of(e) && (e.col..e.col + e.cols).contains(col))?;
+            let col = col - elements[id].col;
+            (elements[id].usage >> col & 1 != 0).then_some((id, col))
+        };
+        let parts: Option<Vec<(usize, u8)>> = ask.halves.iter().map(part).collect();
+        let Some(parts) = parts else { return };
+        let done = if self.mesh.is_some() { self.store_halves(&ask, &parts) } else { self.load_halves(&ask, &parts) };
+        if done.is_some() {
+            self.name_strict_outputs();
+        }
+    }
+
+    /// The signature `elements` without the components `parts` and with `words` words from register `row` on behind it,
+    /// and the place of each old element in it: those that hold nothing any more are gone, in both programs alike.
+    pub(super) fn with_words(elements: &[SigElement], row: u32, words: usize, parts: &[(usize, u8)]) -> (Vec<SigElement>, Vec<Option<usize>>) {
+        let mut all = elements.to_vec();
+        for &(id, col) in parts {
+            all[id].usage &= !(1 << col);
+        }
+        let mut count = 0;
+        let mut place = |e: &SigElement| {
+            let stays = e.kind != 0 || e.usage != 0;
+            count += usize::from(stays);
+            stays.then(|| count - 1)
+        };
+        let now = all.iter().map(&mut place).collect();
+        all.retain(|e| e.kind != 0 || e.usage != 0);
+        for i in 0..words.div_ceil(4) {
+            let cols = (words - 4 * i).min(4) as u8;
+            all.push(SigElement {
+                name: "TEXCOORD".into(),
+                index: super::PACKED_INDEX + i as u32,
+                kind: 0,
+                comp: 5,
+                interp: 1,
+                row: Some(row + i as u32),
+                col: 0,
+                cols,
+                usage: (1 << cols) - 1,
+                half: false,
+            });
+        }
+        (all, now)
+    }
+
+    /// The place in `inputs` of the weights of the triangle's vertices, linear with perspective, the last two of them
+    /// read: made if there are none. (One element for each kind, and there can be two.)
+    pub(super) fn with_weights(inputs: &mut Vec<SigElement>) -> Option<usize> {
+        let weights = |e: &SigElement| e.kind == 28;
+        let whole = |e: &SigElement| e.interp == 2 && e.col == 0 && e.cols == 3;
+        let bary = match inputs.iter().position(|e| weights(e) && whole(e)) {
+            Some(id) => id,
+            None => {
+                let index = inputs.iter().filter(|e| weights(e)).count() as u32;
+                if index >= 2 {
+                    return None;
+                }
+                let name = "SV_Barycentrics".into();
+                inputs.push(SigElement { name, index, kind: 28, comp: 9, interp: 2, row: None, col: 0, cols: 3, usage: 0, half: false });
+                inputs.len() - 1
+            }
+        };
+        inputs[bary].usage |= 0b110;
+        Some(bary)
+    }
+
+    fn store_halves(&mut self, ask: &super::Packing, parts: &[(usize, u8)]) -> Option<()> {
+        let packs = self.m.packs(parts, ask.words)?;
+        let taken: Vec<(usize, u8)> = packs.iter().flat_map(|p| [p.0, p.1]).collect();
+        let (outputs, now) = Self::with_words(&self.outputs, ask.row, ask.words, &taken);
+        let mesh = self.mesh?;
+        let bytes = super::container::mesh_output_bytes(&outputs, &self.prims, mesh.max_vertices, mesh.max_primitives);
+        if bytes > super::container::MESH_OUTPUT_LIMIT {
+            return None;
+        }
+        let gone: Vec<u32> = packs.iter().flat_map(|p| p.2.taken()).collect();
+        let numbers = self.m.numbered(true, &now, &gone)?;
+        self.m.renumber(&numbers);
+        let first = outputs.len() - ask.words.div_ceil(4);
+        for (k, (.., pair)) in packs.into_iter().enumerate() {
+            let (b, halves, vertex) = self.m.take_pair(pair);
+            let [low, high] = halves.map(|x| self.op(b, "legacyF32ToF16", Attr::ReadNone, self.t.i32, 130, &[x]));
+            let k16 = self.m.i32(16);
+            let high = self.m.bin(b, Bin::Shl, high, k16);
+            let word = self.m.bin(b, Bin::Or, low, high);
+            let args = [self.m.i32((first + k / 4) as u32), self.m.i32(0), self.m.i8((k % 4) as u8), word, vertex];
+            self.op(b, "storeVertexOutput.i32", Attr::NoUnwind, self.t.void, 171, &args);
+        }
+        self.outputs = outputs;
+        Some(())
+    }
+
+    fn load_halves(&mut self, ask: &super::Packing, parts: &[(usize, u8)]) -> Option<()> {
+        if parts.len() != 2 * ask.words {
+            return None;
+        }
+        // Each load of a packed component: its block, itself, its word and whether it is the high half.
+        let mut loads = Vec::new();
+        for (k, &(id, col)) in parts.iter().enumerate() {
+            if self.inputs[id].interp != 2 {
+                return None;
+            }
+            loads.extend(self.m.loads_of(id, col)?.into_iter().map(|(b, i)| (b, i, k / 2, k % 2 == 1)));
+        }
+        let (mut inputs, now) = Self::with_words(&self.inputs, ask.row, ask.words, parts);
+        let first = inputs.len() - ask.words.div_ceil(4);
+        let bary = Self::with_weights(&mut inputs)?;
+        let gone: Vec<u32> = loads.iter().map(|l| l.1).collect();
+        let numbers = self.m.numbered(false, &now, &gone)?;
+        self.m.renumber(&numbers);
+        self.m.sort_as_they_stand(&mut loads, |l| (l.0, l.1));
+        let (i32t, f32t) = (self.t.i32, self.t.f32);
+        let mut known: std::collections::HashMap<(usize, usize), [V; 3]> = std::collections::HashMap::new();
+        let mut by: std::collections::HashMap<usize, [V; 2]> = std::collections::HashMap::new();
+        for (b, i, word, high) in loads {
+            let rest = self.m.cut_before(b, i);
+            let zero = self.m.i32(0);
+            if !by.contains_key(&b) {
+                let id = self.m.i32(bary as u32);
+                let got = [1u8, 2].map(|c| {
+                    let args = [id, zero, self.m.i8(c), self.m.undef(i32t)];
+                    self.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &args)
+                });
+                by.insert(b, got);
+            }
+            if !known.contains_key(&(b, word)) {
+                let id = self.m.i32((first + word / 4) as u32);
+                let got = [0u8, 1, 2].map(|vertex| {
+                    let args = [id, zero, self.m.i8((word % 4) as u8), self.m.i8(vertex)];
+                    self.op(b, "attributeAtVertex.i32", Attr::ReadNone, i32t, 137, &args)
+                });
+                known.insert((b, word), got);
+            }
+            let [x0, x1, x2] = known[&(b, word)].map(|x| {
+                let k16 = self.m.i32(16);
+                let x = if high { self.m.bin(b, Bin::LShr, x, k16) } else { x };
+                self.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+            });
+            let [u, v] = by[&b];
+            let along = self.m.bin(b, Bin::Sub, x1, x0);
+            let across = self.m.bin(b, Bin::Sub, x2, x0);
+            let part = self.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[u, along, x0]);
+            let x = self.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[v, across, part]);
+            self.m.join_as(b, rest, x);
+        }
+        self.inputs = inputs;
+        self.flags |= flags::BARYCENTRICS;
+        Some(())
     }
 
     /// TENSOR: the last pass over the code ([`super::bitcode::opt::rooted`]), in the programs that
@@ -1034,7 +1211,8 @@ impl Shader {
             return;
         }
         let (least, most) = if self.pixel { (LEAST_OF_PIXELS, MOST_OF_PIXELS) } else { (LEAST_OF_MESHES, usize::MAX) };
-        let records = Records { view: heap_view_slot(), end: RECORDS_END, zeros: RECORDS_ZEROS, least, most };
+        let own = super::by_hash::current_lowering().own_rows;
+        let records = Records { view: heap_view_slot(), end: RECORDS_END, zeros: RECORDS_ZEROS, least, most, own };
         let groups = self.m.plan_records(records);
         if groups.is_empty() {
             return;

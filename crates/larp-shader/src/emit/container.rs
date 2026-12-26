@@ -302,6 +302,34 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     out
 }
 
+/// TENSOR: the vertices a group of the mesh program whose `PSV0` this is may give out ([`psv`]).
+pub(crate) fn most_vertices(psv0: &[u8]) -> Option<u32> {
+    Some(u16::from_le_bytes(psv0.get(4 + 12..4 + 14)?.try_into().ok()?).into())
+}
+
+/// TENSOR: of the program whose `PSV0` this is, the inputs of floats interpolated linearly with perspective (mode 2):
+/// the register and the columns of each ([`psv`] writes them so).
+pub(crate) fn plain_inputs(psv0: &[u8]) -> Option<Vec<(u32, u8)>> {
+    let u32_at = |at: usize| Some(u32::from_le_bytes(psv0.get(at..at + 4)?.try_into().ok()?) as usize);
+    let inputs = usize::from(*psv0.get(4 + 28)?);
+    let mut at = 4 + u32_at(0)?;
+    // The bindings, the names, the semantic indices: each with its count before it.
+    let bindings = u32_at(at)?;
+    at += 4 + if bindings > 0 { 4 + bindings * u32_at(at + 4)? } else { 0 };
+    at += 4 + u32_at(at)?;
+    at += 4 + 4 * u32_at(at)?;
+    let size = u32_at(at)?;
+    let mut out = Vec::new();
+    for i in 0..inputs {
+        let e = psv0.get(at + 4 + i * size + 8..)?.get(..8)?;
+        let (row, cols, kind, comp, interp) = (e[1], e[2], e[3], e[4], e[5]);
+        if cols & 0x40 != 0 && kind == 0 && comp == 3 && interp == 2 {
+            out.push((row.into(), ((1 << (cols & 15)) - 1) << (cols >> 4 & 3)));
+        }
+    }
+    Some(out)
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }

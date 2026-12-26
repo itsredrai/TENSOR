@@ -42,6 +42,11 @@
 //!
 //! What only the second side reads (the slot, the handle, the shift of the view's start) is made
 //! there ([`Module::sink_into`]), so the first pays for nothing of it.
+//!
+//! In the programs that read the own row of a table ([`super::own_row`], [`Records::own`]) a read of the row a lane
+//! asks for goes the same way, if the table is the same for the whole draw: the lanes of a mesh program pay for their
+//! reads one by one in any case. The row's number of bytes is added behind the clamp ([`Place::row`]), so that the
+//! branch is still by numbers all lanes share.
 
 use std::collections::{HashMap, HashSet};
 
@@ -63,6 +68,9 @@ pub(crate) const MOST_OF_PIXELS: usize = 32;
 /// ([`Module::sink_into`]).
 const COPIES: usize = 8;
 
+/// The farthest a lane's own row may begin behind a table's first ([`Place::row`]), in bytes.
+const FARTHEST_ROW: u64 = 1024;
+
 /// What the pass knows of the host's root view.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Records {
@@ -76,6 +84,8 @@ pub(crate) struct Records {
     /// The fewest dwords a branch is made for, and the most one may bring.
     pub least: usize,
     pub most: usize,
+    /// Whether the reads of a row each lane asks for itself are taken too.
+    pub own: bool,
 }
 
 /// Reads of one block that one branch is made for.
@@ -108,6 +118,17 @@ struct Place {
     /// 2^32); none: the read lies `k` bytes behind `start`.
     by: Option<V>,
     k: u32,
+    /// With [`Records::own`]: the bytes of the rows before the lane's own, [`FARTHEST_ROW`] at the most, behind `by` too.
+    row: Option<V>,
+}
+
+/// What reads that share a clamp and a row lie behind: `start`, `by` and `row` of a [`Place`].
+type Behind = (V, Option<V>, Option<V>);
+
+impl Place {
+    fn behind(&self) -> Behind {
+        (self.start, self.by, self.row)
+    }
 }
 
 impl Group {
@@ -352,6 +373,12 @@ impl Module {
             )
     }
 
+    /// Whether the raw read with these `args` differs between lanes (`differs`) in the row it reads alone.
+    fn reads_own_row(&self, inside: V, args: &[V], records: Records, differs: &impl Fn(V) -> bool) -> bool {
+        let of_a_row = |p: &Place| p.row.is_some() && !differs(p.start) && p.by.is_some_and(|by| !differs(by));
+        !differs(inside) && !differs(args[1]) && self.place(inside, args[2], records).as_ref().is_some_and(of_a_row)
+    }
+
     /// The groups of reads there are for the root view, in no order; none: the program stays as it is.
     pub(crate) fn plan_records(&self, records: Records) -> Vec<Group> {
         if self.blocks.is_empty() {
@@ -372,9 +399,10 @@ impl Module {
             return Vec::new();
         }
         let varying = self.draw_varying(&effects, &tree);
-        reads.retain(|&i, _| {
+        let differs = |v: V| matches!(v, V::Inst(v) if varying[v as usize]);
+        reads.retain(|&i, (inside, _)| {
             let Op::Call(_, args) = &self.insts[i as usize].op else { return false };
-            args.iter().all(|&v| !matches!(v, V::Inst(v) if varying[v as usize]))
+            args.iter().all(|&v| !differs(v)) || records.own && self.reads_own_row(*inside, args, records, &differs)
         });
         // Who takes their dwords. A read whose status is asked for, or that is used whole, stays.
         let mut places = Places { block: vec![usize::MAX; self.insts.len()], at: vec![0; self.insts.len()] };
@@ -503,7 +531,7 @@ impl Module {
         };
         let near = |v: V| self.int_k(v).filter(|(_, k)| k + 32 <= u64::from(records.zeros)).map(|(_, k)| k as u32);
         if let Some(start) = start(at) {
-            return Some(Place { start, by: None, k: 0 });
+            return Some(Place { start, by: None, k: 0, row: None });
         }
         let (start, by) = match sum(at) {
             Some(sum) => sum,
@@ -514,7 +542,7 @@ impl Module {
             }
         };
         if let Some(k) = near(by) {
-            return Some(Place { start, by: None, k });
+            return Some(Place { start, by: None, k, row: None });
         }
         let (by, k) = match self.op_of(by) {
             Some(&Op::Bin(Bin::Add, a, b)) => {
@@ -526,7 +554,15 @@ impl Module {
                 .unwrap_or((by, 0)),
             _ => (by, 0),
         };
-        Some(Place { start, by: Some(by), k })
+        // (The zeros behind the heap reach over the row as well.)
+        if records.own
+            && u64::from(k) + FARTHEST_ROW + 32 <= u64::from(records.zeros)
+            && let Some(&Op::Bin(Bin::Add, a, b)) = self.op_of(by)
+            && let Some((by, row)) = [(a, b), (b, a)].into_iter().find(|&(_, row)| self.unsigned_max(row, 32, 8) <= FARTHEST_ROW)
+        {
+            return Some(Place { start, by: Some(by), k, row: Some(row) });
+        }
+        Some(Place { start, by: Some(by), k, row: None })
     }
 
     /// The bytes of a lane of what raw load `f` gives.
@@ -671,30 +707,31 @@ impl Module {
                     // order of their bytes: neighbours are read together below.
                     let shared = |p: &Place| p.by.is_none_or(|by| bases.iter().any(|b| (b.0, b.1) == (p.start, by)));
                     let places: Vec<Option<Place>> = places.into_iter().map(|p| p.filter(shared)).collect();
-                    let mut behind: Vec<((V, Option<V>), u32, Vec<V>, Vec<u32>)> = Vec::new();
+                    let mut behind: Vec<(Behind, u32, Vec<V>, Vec<u32>)> = Vec::new();
                     for (read, place) in group.reads.iter().zip(&places) {
                         let (Some(place), Op::Call(f, args)) = (place, &self.insts[read.inst as usize].op) else { continue };
                         let bytes = read.lanes.iter().map(|l| place.k + l.1 * self.lane_bytes(*f));
-                        match behind.iter_mut().find(|b| (b.0, b.1, b.2[5]) == ((place.start, place.by), *f, args[5])) {
+                        match behind.iter_mut().find(|b| (b.0, b.1, b.2[5]) == (place.behind(), *f, args[5])) {
                             Some(b) => b.3.extend(bytes),
-                            None => behind.push(((place.start, place.by), *f, args.clone(), bytes.collect())),
+                            None => behind.push((place.behind(), *f, args.clone(), bytes.collect())),
                         }
                     }
-                    let mut got: HashMap<((V, Option<V>), u32, u32), V> = HashMap::new();
+                    let mut got: HashMap<(Behind, u32, u32), V> = HashMap::new();
                     let mut within: Vec<((V, Option<V>), V)> = Vec::new();
                     for (place, f, args, mut bytes) in behind {
                         bytes.sort_unstable();
                         bytes.dedup();
-                        let base = match within.iter().find(|w| w.0 == place) {
+                        let (start, by, row) = place;
+                        let base = match within.iter().find(|w| w.0 == (start, by)) {
                             Some(w) => w.1,
                             None => {
-                                let (start, by) = place;
                                 let at = by.map_or(start, |by| self.bin(inside, Bin::Add, start, by));
                                 let base = self.within(inside, at, records);
-                                within.push((place, base));
+                                within.push(((start, by), base));
                                 base
                             }
                         };
+                        let base = row.map_or(base, |row| self.bin(inside, Bin::Add, base, row));
                         let wide = self.lane_bytes(f);
                         let mut bytes = bytes.as_slice();
                         while let [first, ..] = *bytes {
@@ -736,7 +773,7 @@ impl Module {
                                 Some(value) => value,
                                 None => {
                                     let yes = match (here, place) {
-                                        (None, Some(p)) => got[&((p.start, p.by), f, p.k + lane * self.lane_bytes(f))],
+                                        (None, Some(p)) => got[&(p.behind(), f, p.k + lane * self.lane_bytes(f))],
                                         (Some(here), _) => self.extract(inside, here, lane),
                                         (None, None) => unreachable!("read in one way or the other"),
                                     };
@@ -892,7 +929,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) const RECORDS: Records =
-        Records { view: 606_783, end: 0x0ae0_0000, zeros: 1 << 16, least: LEAST_OF_PIXELS, most: MOST_OF_PIXELS };
+        Records { view: 606_783, end: 0x0ae0_0000, zeros: 1 << 16, least: LEAST_OF_PIXELS, most: MOST_OF_PIXELS, own: false };
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Val {
@@ -1186,28 +1223,28 @@ pub(crate) mod tests {
     /// A buffer of a table: the condition that its bytes lie in the heap view, its handle, and the byte it
     /// begins at in the view the handle names.
     #[derive(Clone, Copy)]
-    struct Buffer {
+    pub(crate) struct Buffer {
         inside: V,
         handle: V,
         shift: V,
     }
 
-    struct Kit {
-        s: Shader,
-        b: usize,
+    pub(crate) struct Kit {
+        pub s: Shader,
+        pub b: usize,
         tables: V,
         shifts: V,
     }
 
     impl Kit {
-        fn new() -> Kit {
+        pub(crate) fn new() -> Kit {
             let mut s = Shader::new(true);
             let tables = s.root_srv_handle(SLOT_TABLES);
             let shifts = s.root_srv_handle(SLOT_SHIFTS);
             Kit { b: s.entry, s, tables, shifts }
         }
 
-        fn i32(&mut self, x: u32) -> V {
+        pub(crate) fn i32(&mut self, x: u32) -> V {
             self.s.m.i32(x)
         }
 
@@ -1223,14 +1260,14 @@ pub(crate) mod tests {
             self.s.m.extract(self.b, read, 0)
         }
 
-        fn min(&mut self, a: V, last: u32) -> V {
+        pub(crate) fn min(&mut self, a: V, last: u32) -> V {
             let last = self.i32(last);
             let i32t = self.s.t.i32;
             self.s.op(self.b, "binary.i32", Attr::ReadNone, i32t, 40, &[a, last])
         }
 
         /// The buffer the list's entry at byte `at` names.
-        fn buffer(&mut self, at: u32) -> Buffer {
+        pub(crate) fn buffer(&mut self, at: u32) -> Buffer {
             let at = self.i32(at);
             let word = self.dword(self.tables, at);
             let (zero, two, four, view) = (self.i32(0), self.i32(2), self.i32(4), self.i32(RECORDS.view));
@@ -1255,34 +1292,34 @@ pub(crate) mod tests {
             self.s.op(self.b, "binary.i32", Attr::ReadNone, i32t, 39, &[by, sum])
         }
 
-        fn read(&mut self, buffer: Buffer, by: V, k: u32) -> V {
+        pub(crate) fn read(&mut self, buffer: Buffer, by: V, k: u32) -> V {
             let at = self.at(buffer, by, k);
             self.dword(buffer.handle, at)
         }
 
         /// A number that is the same for every lane.
-        fn uniform(&mut self, row: u32) -> V {
+        pub(crate) fn uniform(&mut self, row: u32) -> V {
             let at = self.i32(row);
             self.dword(self.tables, at)
         }
 
-        fn varying(&mut self, n: u32) -> V {
+        pub(crate) fn varying(&mut self, n: u32) -> V {
             let n = self.i32(n);
             let i32t = self.s.t.i32;
             self.s.op(self.b, "loadInput.i32", Attr::ReadNone, i32t, 4, &[n])
         }
 
-        fn output(&mut self, x: V) {
+        pub(crate) fn output(&mut self, x: V) {
             let void = self.s.t.void;
             self.s.op(self.b, "storeOutput.i32", Attr::NoUnwind, void, 5, &[x]);
         }
 
-        fn store(&mut self, x: V) {
+        pub(crate) fn store(&mut self, x: V) {
             let void = self.s.t.void;
             self.s.op(self.b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[x]);
         }
 
-        fn end(mut self) -> Shader {
+        pub(crate) fn end(mut self) -> Shader {
             self.s.m.terminate(self.b, Term::Ret);
             self.s
         }
@@ -1303,7 +1340,7 @@ pub(crate) mod tests {
         (before.m, after.m, found)
     }
 
-    fn count(m: &Module, name: &str) -> usize {
+    pub(crate) fn count(m: &Module, name: &str) -> usize {
         let of = |i: &u32| matches!(&m.insts[*i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == name);
         m.dominator_tree().order.iter().map(|&b| m.blocks[b].body.iter().filter(|i| of(i)).count()).sum()
     }
@@ -1659,6 +1696,10 @@ pub(crate) mod tests {
         static LAST: std::cell::RefCell<Option<Module>> = const { std::cell::RefCell::new(None) };
     }
 
+    pub(crate) fn last() -> Module {
+        LAST.take().expect("a finished module")
+    }
+
     /// Called with every finished module: for [`the_local_list_does_the_same_with_the_root_view`].
     pub(crate) fn keep(m: Module) {
         LAST.set(Some(m));
@@ -1714,7 +1755,7 @@ pub(crate) mod tests {
     }
 
     /// Enough of a container to know it by.
-    fn blake(c: &[u8]) -> u64 {
+    pub(crate) fn blake(c: &[u8]) -> u64 {
         crate::Container::parse(c).map_or(0, |c| crate::emit::by_hash::hash(&c))
     }
 }
