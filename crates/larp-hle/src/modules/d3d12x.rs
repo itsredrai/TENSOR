@@ -19,6 +19,9 @@ extern "system" fn create_device(
 ) -> HRESULT {
     larp_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     larp_gpu::on_failure(host_gpu_failed);
+    if let Some(why) = larp_gpu::card_lacks() {
+        card_refused(&why);
+    }
     device::create(adapter, parameters, iid, out)
 }
 
@@ -31,6 +34,18 @@ fn host_gpu_failed(what: &str) -> ! {
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
+    unreachable!("the process has ended")
+}
+
+/// TENSOR: the card cannot draw the game: said in the crash log and the output, from which the launcher takes it, and the
+/// process ends with 78, the code the launcher knows for a card that is not supported.
+fn card_refused(why: &str) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    tracing::error!("the graphics card cannot run this game: {why}");
+    larp_loader::log_crash(&format!("larp: the graphics card cannot run this game: {why}"));
+    super::gameinput::shutdown();
+    // SAFETY: ends our own process.
+    unsafe { TerminateProcess(GetCurrentProcess(), 78) };
     unreachable!("the process has ended")
 }
 

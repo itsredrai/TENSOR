@@ -1789,10 +1789,43 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => Some(host),
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            let _ = NO_HOST.set(e.message());
             None
         }
     })
     .as_ref()
+}
+
+/// Why there is no host device, in words, once making it failed.
+static NO_HOST: OnceLock<String> = OnceLock::new();
+
+/// TENSOR: `LARP_PRETEND_OLD_CARD=1`, for the bench: this card answers as a Radeon RX 400 or 500 does, without enhanced
+/// barriers (`barriers`), or with them and without mesh shaders (`mesh`).
+fn pretends_without(what: &str) -> bool {
+    std::env::var("LARP_PRETEND_OLD_CARD").is_ok_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case(what) || v == "1"
+    })
+}
+
+/// TENSOR: what the card lacks that the game cannot be drawn without, in words for the player; nothing if it has it all.
+/// Asked when the title makes its device. Without it the run went on with no host device and ended at the first thing the
+/// title wanted of one, as 0xC0000409 with no reason given. `LARP_CARD_CHECK=0`: not asked, the run goes on as before.
+pub fn card_lacks() -> Option<String> {
+    if std::env::var("LARP_CARD_CHECK").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        return None;
+    }
+    let host = host();
+    lacks(host.is_some().then(|| host.is_some_and(Host::mesh_shaders)), NO_HOST.get().map_or("", String::as_str))
+}
+
+/// [`card_lacks`] of a host device, by whether it runs mesh shaders (`None`: there is no device, for the reason `why`).
+fn lacks(mesh: Option<bool>, why: &str) -> Option<String> {
+    match mesh {
+        Some(true) => None,
+        Some(false) => Some("it has no mesh shaders (DirectX 12 Ultimate), and nearly all of the world is drawn by them".into()),
+        None => Some(format!("no DirectX 12 device could be made: {}", why.trim())),
+    }
 }
 
 /// The longest the host device's set-up waits for memory the system refused.
@@ -2012,7 +2045,7 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
             .is_ok()
     };
-    if !ok || !options.EnhancedBarriersSupported.as_bool() {
+    if !ok || !options.EnhancedBarriersSupported.as_bool() || pretends_without("barriers") {
         return Err(windows::core::Error::new(
             DXGI_ERROR_UNSUPPORTED,
             "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which \
@@ -7168,7 +7201,8 @@ impl Host {
             };
             let mesh = ok
                 && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+                && !pretends_without("mesh");
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })
@@ -18935,5 +18969,15 @@ mod asked_again_tests {
             Err::<(), _>(E_FAIL.into())
         });
         assert_eq!((failed.unwrap_err().code(), asks), (E_FAIL, 1));
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    #[test]
+    fn a_card_is_refused_with_the_reason() {
+        assert_eq!(super::lacks(Some(true), ""), None);
+        assert!(super::lacks(Some(false), "").is_some_and(|why| why.contains("mesh shaders")));
+        assert_eq!(super::lacks(None, "why \n").as_deref(), Some("no DirectX 12 device could be made: why"));
     }
 }
