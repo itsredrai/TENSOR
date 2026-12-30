@@ -957,7 +957,12 @@ impl Hub {
             host_pad = with_keys(host_pad, &ps);
         }
         *lock(&RAW_KEYS) = keys.iter().map(|k| k.virtual_key).collect();
-        let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        let (mut pad, keys) = menu_input(host_pad, perf_key(keys));
+        // The test bench keeps the title's idle camera away; no hand on the stick, no menu of ours.
+        let nudge = crate::dev::stick_nudge();
+        if nudge != 0.0 && !f10_open() && pad.right_x.hypot(pad.right_y) < 0.25 {
+            (pad.right_x, pad.right_y) = (nudge, 0.0);
+        }
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

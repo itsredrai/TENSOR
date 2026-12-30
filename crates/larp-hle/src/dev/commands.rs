@@ -39,6 +39,10 @@ pub fn parse(line: &str) -> Result<What, String> {
             z: if z == "ground" { None } else { Some(number(z)?) },
             heading: heading.first().map(|h| number(h)).transpose()?.map(f32::to_radians),
         },
+        ["room", x, y, z, ref heading @ ..] if heading.len() < 2 => What::Room {
+            at: [number(x)?, number(y)?, number(z)?],
+            heading: heading.first().map(|h| number(h)).transpose()?.map(f32::to_radians),
+        },
         ["time", h, m] => What::Time { hour: whole(h, 23)?, minute: whole(m, 59)?, stop: false },
         ["time", h, m, "stop"] => What::Time { hour: whole(h, 23)?, minute: whole(m, 59)?, stop: true },
         ["clock", "go"] => What::StopClock(false),
@@ -59,6 +63,7 @@ pub fn parse(line: &str) -> Result<What, String> {
             v if (0.0..=1.0).contains(&v) => What::Pace(v),
             v => return Err(format!("нужно число от 0 до 1, а не {v}")),
         },
+        ["awake", on] => What::Awake(switch(on)?),
         ["peek", at] => What::Peek(place_of(at)?),
         ["poke", at, "=", word] => What::Poke(place_of(at)?, bits_of(word)?),
         ["menu"] => What::Menu,
@@ -188,6 +193,8 @@ mod tests {
             ok("tp 1 2 ground 180"),
             What::Goto { x: 1.0, y: 2.0, z: None, heading: Some(std::f32::consts::PI) }
         );
+        assert_eq!(ok("room 1413.81 1759.15 13.64"), What::Room { at: [1413.81, 1759.15, 13.64], heading: None });
+        assert_eq!(ok("room 1 2 -3 180"), What::Room { at: [1.0, 2.0, -3.0], heading: Some(std::f32::consts::PI) });
         assert_eq!(ok("time 6 30"), What::Time { hour: 6, minute: 30, stop: false });
         assert_eq!(ok("time 23 59 stop"), What::Time { hour: 23, minute: 59, stop: true });
         assert_eq!(ok("clock go"), What::StopClock(false));
@@ -201,6 +208,7 @@ mod tests {
         assert_eq!(ok("  drive   stop "), What::StopDriving);
         assert_eq!(ok("where"), What::Where);
         assert_eq!(ok("pace 0"), What::Pace(0.0));
+        assert_eq!(ok("awake 1"), What::Awake(true));
         assert_eq!(ok("peek 0x99fecf8"), What::Peek(0x99f_ecf8));
         assert_eq!(ok("poke 99fecf8 = 960"), What::Poke(0x99f_ecf8, 960));
         assert_eq!(ok("poke 99fecf8 = 0.5"), What::Poke(0x99f_ecf8, 0x3f00_0000));
@@ -211,7 +219,9 @@ mod tests {
     fn what_is_no_command_is_refused() {
         for line in [
             "", "spawn", "spawn a b", "place", "place atlantis", "tp 1 2", "tp 1 2 x", "tp 1 2 NaN", "tp 1 2 3 4 5",
-            "tp 1 inf 3", "time 24 0", "time 1 60", "time -1 0", "clock", "weather snow", "god 2", "god", "push",
+            "tp 1 inf 3", "room 1 2",
+            "room 1 2 ground", "room 1 2 3 4 5", "awake", "awake 2", "time 24 0", "time 1 60", "time -1 0",
+            "clock", "weather snow", "god 2", "god", "push",
             "drive", "drive wander", "drive wander 0", "drive wander 500", "drive to 1 2 3", "save", "pace", "pace 2",
             "peek", "peek 5", "peek zz", "poke 4", "poke 4 5", "poke 4 = x",
         ] {

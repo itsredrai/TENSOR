@@ -22,6 +22,9 @@ pub enum What {
     Waypoint,
     /// Exactly there; no height: on the ground. The heading in radians.
     Goto { x: f32, y: f32, z: Option<f32>, heading: Option<f32> },
+    /// In a room: on foot, with the player's middle (what `where` tells) exactly there, held until
+    /// the floor under it is loaded. Never up to another storey or a roof.
+    Room { at: Point, heading: Option<f32> },
     Remember,
     Return,
     Time { hour: u32, minute: u32, stop: bool },
@@ -40,6 +43,8 @@ pub enum What {
     /// How fast the title's time goes: 0 stops the world and leaves the picture, so that two
     /// settings can be compared on the very same frame.
     Pace(f32),
+    /// The title's idle camera is kept away ([`super::awake`]).
+    Awake(bool),
     /// Four bytes of the title's own data, read and written: for finding out what a value does.
     Peek(usize),
     Poke(usize, u32),
@@ -74,6 +79,20 @@ struct Trip {
     /// they were caught falling.
     lifts: u32,
     falls: u32,
+    /// Into a room ([`What::Room`]): `z` is the player's own height there, and no other will do.
+    room: bool,
+    /// How much higher than asked the title puts the player.
+    rise: f32,
+    /// The last ground seen under the place in the room, a floor to stand on or not.
+    under: Option<f32>,
+    /// Why it goes back, if not for the ground.
+    why: Option<String>,
+}
+
+impl Trip {
+    fn place_in_room(&self) -> Point {
+        [self.x, self.y, self.z.unwrap_or_default()]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,11 +102,14 @@ enum Stage {
     Scene,
     Above,
     Held,
+    /// Held in the room, at the very place.
+    Room,
 }
 
 const SCENE_MOST: u64 = 35_000;
 const ABOVE_MOST: u64 = 20_000;
 const HELD_MOST: u64 = 30_000;
+const ROOM_MOST: u64 = 30_000;
 const BACK_MOST: u64 = 15_000;
 /// Loaded for so long before the ground is asked: right after a jump the answer can still speak of
 /// the old place, and the question is not safe where nothing is loaded.
@@ -98,6 +120,12 @@ const STEADY: u64 = 2_000;
 const WATCHED: u64 = 10_000;
 /// How far below its landing the player is falling.
 const FALLEN: f32 = 2.5;
+/// The floor of a room lies this far below the player's middle, a metre for one who stands on it.
+/// Less, and they would be let go inside the floor; more, and it is another storey's.
+const FLOOR_BELOW: std::ops::RangeInclusive<f32> = 0.5..=2.0;
+/// The floor is looked for from this little above the player's middle: under the ceiling, or the
+/// floor over it would be the answer.
+const FLOOR_FROM: f32 = 0.3;
 
 /// Where a trip set the player down, watched for a while.
 struct Landing {
@@ -105,6 +133,7 @@ struct Landing {
     until: u64,
     falls: u32,
     from: (Point, f32),
+    room: bool,
 }
 
 enum Job {
@@ -208,6 +237,31 @@ fn ground_at(s: &Script, at: Point) -> Option<f32> {
 
 fn high_above(x: f32, y: f32, z: Option<f32>) -> Point {
     [x, y, (z.unwrap_or(0.0) + 50.0).max(150.0)]
+}
+
+/// Whether ground at this height is the floor of a room for a player whose middle is at `z`.
+fn is_floor(z: f32, ground: f32) -> bool {
+    FLOOR_BELOW.contains(&(z - ground))
+}
+
+/// Why the player could not be left in a room at `z`. `at`: how high they were held; `loaded`: the
+/// ground round them was there; `under`: the last ground seen below.
+fn no_room(z: f32, at: f32, loaded: bool, under: Option<f32>) -> String {
+    let why = if (at - z).abs() >= 0.05 {
+        format!("игра не держит высоту {z:.2}, ставит на {at:.2}")
+    } else if !loaded {
+        "земля вокруг не загрузилась".into()
+    } else {
+        match under {
+            Some(ground) if is_floor(z, ground) => format!("пол на {ground:.2} не успокоился"),
+            Some(ground) => {
+                let right = ground + 1.0;
+                format!("под высотой {z:.2} пола нет, ближайший на {ground:.2}, для него нужна высота {right:.2}")
+            }
+            None => format!("под высотой {z:.2} пола нет"),
+        }
+    };
+    format!("В комнату не вышло за {} секунд: {why}. Вернул назад", ROOM_MOST / 1000)
 }
 
 fn on_off(name: &str, on: bool) -> String {
@@ -341,6 +395,13 @@ impl World {
                 None => done(line, false, "Метки на карте нет, поставь её"),
             },
             What::Goto { x, y, z, heading } => self.set_out(s, me, line, "точка", (x, y, z), heading, 0.0),
+            What::Room { .. } if v.valid() => done(line, false, "В комнату только пешком, выйди из машины"),
+            What::Room { at: [x, y, z], heading } => {
+                self.set_out(s, me, line, "комната", (x, y, Some(z)), heading, 0.0);
+                if let Some(trip) = &mut self.trip {
+                    trip.room = true;
+                }
+            }
             What::Remember => {
                 let e = mover(s, me);
                 self.remembered = Some((s.place_of(e), s.heading(e)));
@@ -424,6 +485,10 @@ impl World {
             What::Pace(part) => {
                 s.set_pace(part);
                 done(line, true, &format!("Время игры идёт с долей {part}"));
+            }
+            What::Awake(on) => {
+                super::awake::set(on);
+                done(line, true, &on_off("Камера бездействия отгоняется", on));
             }
             What::Peek(at) => match s.peek(at) {
                 Some(v) => done(line, true, &format!("{at:#x}: {v:#x} {v} {}", f32::from_bits(v))),
@@ -631,6 +696,10 @@ impl World {
             back: false,
             lifts: 0,
             falls: 0,
+            room: false,
+            rise: 0.0,
+            under: None,
+            why: None,
         });
     }
 
@@ -659,6 +728,14 @@ impl World {
         (trip.loaded, trip.steady, trip.ground) = (None, None, None);
     }
 
+    /// To the very place in the room, and held there from now on.
+    fn enter_room(&mut self, s: &Script, e: Entity, trip: &mut Trip) {
+        let (spot, heading) = (trip.place_in_room(), trip.heading);
+        self.set_down(s, e, trip, spot, heading);
+        trip.stage = Stage::Room;
+        (trip.rise, trip.under) = (0.0, None);
+    }
+
     fn go_back(&mut self, s: &Script, e: Entity, trip: &mut Trip) {
         trip.back = true;
         let (from, heading) = trip.from;
@@ -681,6 +758,10 @@ impl World {
                 }
                 trip.from = (s.place_of(e), s.heading(e));
                 self.before = Some(trip.from);
+                if trip.room {
+                    self.enter_room(s, e, trip);
+                    return None;
+                }
                 trip.stage = Stage::Above;
                 trip.since = self.ms;
                 put_down(s, e, high_above(trip.x, trip.y, trip.z));
@@ -721,7 +802,8 @@ impl World {
                         return None;
                     }
                     self.let_go(s);
-                    return Some((false, "Земля не загрузилась, вернул назад".into()));
+                    let why = trip.why.take();
+                    return Some((false, why.unwrap_or_else(|| "Земля не загрузилась, вернул назад".into())));
                 }
                 let here = format!("{} ({:.1} {:.1} {:.1})", trip.name, at[0], at[1], at[2]);
                 if trip.wet {
@@ -753,10 +835,49 @@ impl World {
                 if steady || no_answer {
                     self.let_go(s);
                     let until = self.ms + WATCHED;
-                    self.landing = Some(Landing { at, until, falls: trip.falls, from: trip.from });
+                    self.landing = Some(Landing { at, until, falls: trip.falls, from: trip.from, room: false });
                     return Some((true, format!("На месте: {here}")));
                 }
                 if waited > HELD_MOST {
+                    self.go_back(s, e, trip);
+                }
+            }
+            Stage::Room => {
+                let spot = trip.place_in_room();
+                s.ask_for_ground(spot);
+                let at = s.place_of(e);
+                let off = at[2] - spot[2];
+                let there = apart(at, spot) < 0.1 && off.abs() < 0.05;
+                if !there {
+                    // The title puts a player some way above the point it is given (a metre on foot):
+                    // seen here, and taken off.
+                    trip.rise = if off.abs() < 3.0 { trip.rise + off } else { 0.0 };
+                    s.put(e, [spot[0], spot[1], spot[2] - trip.rise]);
+                }
+                self.hold(s, e);
+                let round = there && s.ground_loaded_round(e);
+                trip.loaded = if round { trip.loaded.or(Some(self.ms)) } else { None };
+                let loaded = loaded_for(trip, self.ms) >= LOADED_FIRST;
+                let under = if loaded { s.ground([spot[0], spot[1], spot[2] + FLOOR_FROM]) } else { None };
+                trip.under = under.or(trip.under);
+                let floor = under.filter(|&ground| is_floor(spot[2], ground));
+                match (floor, trip.ground) {
+                    (Some(now), Some(was)) if (now - was).abs() < 0.2 => {
+                        trip.steady.get_or_insert(self.ms);
+                    }
+                    _ => (trip.ground, trip.steady) = (floor, None),
+                }
+                if let Some(floor) = floor
+                    && trip.steady.is_some_and(|since| self.ms - since >= STEADY)
+                {
+                    self.let_go(s);
+                    let until = self.ms + WATCHED;
+                    self.landing = Some(Landing { at, until, falls: trip.falls, from: trip.from, room: true });
+                    let [x, y, z] = at;
+                    return Some((true, format!("На месте: {} ({x:.1} {y:.1} {z:.2}), пол на {floor:.2}", trip.name)));
+                }
+                if waited > ROOM_MOST {
+                    trip.why = Some(no_room(spot[2], at[2], loaded, trip.under));
                     self.go_back(s, e, trip);
                 }
             }
@@ -779,13 +900,15 @@ impl World {
         if at[2] >= landing.at[2] - FALLEN {
             return;
         }
-        let Landing { at: spot, falls, from, .. } = *landing;
+        let Landing { at: spot, falls, from, room, .. } = *landing;
         tracing::info!(?at, ?spot, falls, "dev menu: the landing gave way, up again");
         self.set_out(s, me, None, "поймал и поставил обратно", (spot[0], spot[1], Some(spot[2])), None, 0.0);
         if let Some(mut trip) = self.trip.take() {
-            (trip.from, trip.falls) = (from, falls + 1);
+            (trip.from, trip.falls, trip.room) = (from, falls + 1, room);
             if trip.falls > 2 {
                 self.go_back(s, e, &mut trip);
+            } else if room {
+                self.enter_room(s, e, &mut trip);
             } else {
                 self.set_down(s, e, &mut trip, spot, None);
             }
@@ -901,6 +1024,27 @@ mod tests {
     fn a_trip_waits_above_what_is_there() {
         assert_eq!(high_above(1.0, 2.0, None), [1.0, 2.0, 150.0]);
         assert_eq!(high_above(1.0, 2.0, Some(188.0)), [1.0, 2.0, 238.0]);
+    }
+
+    #[test]
+    fn a_rooms_floor_is_under_the_feet_and_no_other_storey() {
+        // A standing player's middle is a metre over the floor.
+        assert!(is_floor(13.64, 12.64));
+        assert!(is_floor(2.85, 1.85));
+        // The storey above, the roof, the cellar; and a floor the player would stand in.
+        for (z, ground) in [(13.64, 16.33), (2.85, 7.4), (13.64, 9.0), (2.85, 2.7)] {
+            assert!(!is_floor(z, ground), "{z} {ground}");
+        }
+    }
+
+    #[test]
+    fn a_room_that_did_not_come_says_why() {
+        let has = |text: String, part: &str| assert!(text.contains(part), "{text}");
+        has(no_room(2.85, 3.85, true, None), "игра не держит высоту 2.85, ставит на 3.85");
+        has(no_room(2.85, 2.85, false, Some(1.0)), "не загрузилась");
+        has(no_room(2.85, 2.85, true, None), "под высотой 2.85 пола нет.");
+        has(no_room(2.85, 2.85, true, Some(-1.0)), "ближайший на -1.00, для него нужна высота 0.00");
+        has(no_room(2.85, 2.85, true, Some(1.85)), "пол на 1.85 не успокоился");
     }
 
     #[test]

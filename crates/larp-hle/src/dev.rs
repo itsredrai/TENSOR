@@ -5,6 +5,7 @@
 //! orders in a queue; they are carried out once a frame inside one of the title's own script
 //! threads ([`title`], [`doing`]). Money, the story's progress and saving are not touched.
 
+mod awake;
 mod commands;
 mod doing;
 mod lists;
@@ -92,6 +93,11 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `LARP_DEV_MENU=1`, the build is the known one, and the title's code is as we know it.
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
+}
+
+/// How far the bench has the right stick pushed to the side now ([`awake`]); 0: not at all.
+pub(crate) fn stick_nudge() -> f32 {
+    if on() { awake::push() } else { 0.0 }
 }
 
 /// Puts the menu's hook in, if it is asked for and the image is build 1.0.2.1 (`blake3_hex`).
