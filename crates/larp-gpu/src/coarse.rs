@@ -6,10 +6,13 @@
 //! is as coarse as the texture of a surface seen from a little farther. A road runs away from the camera: its texture is
 //! pressed together from top to bottom and drawn out from side to side, which is why the two lie side by side.
 //!
-//! Off until it is measured. (It was once, in Downtown on a GTX 1650, three rounds of twenty seconds: 3 ms less, 6 ms more and
+//! The walls of houses are drawn so on a card of less than 5 GB, since 1.8.8: they look the same in the shots compared, and
+//! what it gains is not measured. `LARP_COARSE_WALLS=0` turns that off; `=1` asks for it on any card.
+//!
+//! The rest is off until it is measured. (It was once, in Downtown on a GTX 1650, three rounds of twenty seconds: 3 ms less, 6 ms more and
 //! nothing. That compared nothing with nothing: the programs were looked for by the title's own names of them, which no
 //! pipeline's name holds.) `LARP_COARSE=1` turns it on for the road, `LARP_COARSE_CARS=1` for cars too; `LARP_COARSE_ROAD=0`
-//! leaves the road out, `LARP_COARSE_WALLS=1` takes the walls of houses too, `LARP_COARSE_SQUARE=1` takes four pixels, two by
+//! leaves the road out, `LARP_COARSE_SQUARE=1` takes four pixels, two by
 //! two. Each can be turned with the bench's levers. The log says what the card can and how many pipelines were bound at such a
 //! rate ([`told`]): a measurement counts only if they were.
 
@@ -26,7 +29,7 @@ use crate::pipeline::host::HostPipeline;
 static ON: Live = Live::new("LARP_COARSE", false);
 static ROAD: Live = Live::new("LARP_COARSE_ROAD", true);
 static CARS: Live = Live::new("LARP_COARSE_CARS", false);
-static WALLS: Live = Live::new("LARP_COARSE_WALLS", false);
+static WALLS: Live = Live::new("LARP_COARSE_WALLS", true);
 static SQUARE: Live = Live::new("LARP_COARSE_SQUARE", false);
 
 /// What a pipeline draws, as far as this is about it.
@@ -122,17 +125,27 @@ pub(crate) fn road(p: &HostPipeline) -> bool {
     p.coarse.kind(|| pixel(p)) == Kind::Road
 }
 
+/// Whether walls are taken: on a small card, and on any where one of the switches was asked for.
+fn walls() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    WALLS.on()
+        && (ON.on()
+            || crate::heaps::tight_card()
+            || *ASKED.get_or_init(|| std::env::var_os("LARP_COARSE_WALLS").is_some()))
+}
+
 /// The rate `p` is drawn at now.
 pub(crate) fn rate(p: &HostPipeline) -> D3D12_SHADING_RATE {
-    if !ON.on() {
+    let on = ON.on();
+    if !on && !walls() {
         return D3D12_SHADING_RATE_1X1;
     }
     let kind = p.coarse.kind(|| pixel(p));
     let taken = match kind {
         Kind::Other => false,
-        Kind::Road => ROAD.on(),
-        Kind::Car => CARS.on(),
-        Kind::Wall => WALLS.on(),
+        Kind::Road => on && ROAD.on(),
+        Kind::Car => on && CARS.on(),
+        Kind::Wall => walls(),
     };
     if !taken || !there() {
         return D3D12_SHADING_RATE_1X1;
@@ -171,7 +184,7 @@ fn told(kind: Kind) {
 /// # Safety
 /// An open list for the graphics queue.
 pub(crate) unsafe fn every_pixel(list: &ID3D12GraphicsCommandList) {
-    if ON.on() && there()
+    if (ON.on() || walls()) && there()
         && let Ok(list) = list.cast::<ID3D12GraphicsCommandList5>()
     {
         // SAFETY: as the caller promises.
