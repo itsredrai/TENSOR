@@ -26,6 +26,10 @@
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
 //! (256 by default).
+//!
+//! TENSOR: it also stops for the rest of the run once the drive it is on has
+//! less than `LARP_DSTORAGE_KEEP_FREE_GB` free (12 by default, 0: never).
+//! What is stored stays and is served as before.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -35,6 +39,7 @@ use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
@@ -60,6 +65,12 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
+/// TENSOR: what the store leaves free on its drive. Windows grows the page
+/// file there while the title runs, seen by 11.8 GB at one go (12.2 GB free
+/// before it, 0.4 after).
+const DEFAULT_KEEP_FREE_GB: u64 = 12;
+/// How often the writer asks how much is free, at most.
+const ROOM_EVERY: Duration = Duration::from_secs(1);
 /// Largest thread-local read/write scratch buffer retained between requests.
 /// (TENSOR: 8 MiB before there were sixteen readers.)
 const SCRATCH_RETAIN_CAP: usize = 2 << 20;
@@ -81,6 +92,9 @@ static STATE: AtomicU8 = AtomicU8::new(OFF);
 /// Cleared when a write fails or the cap is reached: nothing more is stored.
 static WRITING: AtomicBool = AtomicBool::new(true);
 static FULL: AtomicBool = AtomicBool::new(false);
+/// TENSOR: set when the drive is short of room ([`Room`]): nothing more is
+/// stored in this run.
+static SHORT: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
 // Counts since the last report (the last two are the store's size).
@@ -96,6 +110,7 @@ static STORED_BYTES: AtomicU64 = AtomicU64::new(0);
 static DUPLICATES: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static OVER_CAP: AtomicU64 = AtomicU64::new(0);
+static NO_ROOM: AtomicU64 = AtomicU64::new(0);
 static CHECKED: AtomicU64 = AtomicU64::new(0);
 static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
@@ -171,16 +186,69 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
-fn parse_cap_bytes(raw: Option<&str>) -> u64 {
+fn parse_gb(raw: Option<&str>, default: u64) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CAP_GB)
+        .unwrap_or(default)
         .saturating_mul(1 << 30)
+}
+
+fn parse_cap_bytes(raw: Option<&str>) -> u64 {
+    parse_gb(raw, DEFAULT_CAP_GB)
+}
+
+/// TENSOR: the room the store leaves on its drive.
+struct Room {
+    dir: PathBuf,
+    keep_free: u64,
+    looked: Option<Instant>,
+}
+
+impl Room {
+    fn new(dir: PathBuf, keep_free: u64) -> Self {
+        Self {
+            dir,
+            keep_free,
+            looked: None,
+        }
+    }
+
+    /// The bytes `free` on the drive if they are fewer than the store leaves
+    /// there; asked at most once every [`ROOM_EVERY`].
+    fn short(&mut self, now: Instant, free: impl FnOnce(&Path) -> u64) -> Option<u64> {
+        if self.keep_free == 0
+            || self.looked.is_some_and(|at| now.duration_since(at) < ROOM_EVERY)
+        {
+            return None;
+        }
+        self.looked = Some(now);
+        Some(free(&self.dir)).filter(|&free| free < self.keep_free)
+    }
+
+    /// On the writer's thread: stops the storing once the drive is short.
+    fn look(&mut self) {
+        if SHORT.load(Relaxed) {
+            return;
+        }
+        if let Some(free) = self.short(Instant::now(), super::super::storage::disk_free) {
+            SHORT.store(true, Relaxed);
+            tracing::info!(
+                free_mb = free >> 20,
+                keep_free_gb = self.keep_free >> 30,
+                "dstorage store: the drive is short of room (LARP_DSTORAGE_KEEP_FREE_GB); \
+                 nothing more is stored in this run, what is stored is still served"
+            );
+        }
+    }
 }
 
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
     let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
+    let keep_free = parse_gb(
+        std::env::var("LARP_DSTORAGE_KEEP_FREE_GB").ok().as_deref(),
+        DEFAULT_KEEP_FREE_GB,
+    );
     let store = Store::new(&dir, cap);
     if STORE.set(store).is_err() {
         return;
@@ -193,7 +261,7 @@ pub(crate) fn open(dir: PathBuf) {
             match load(store, &dir) {
                 Ok(files) => {
                     STATE.store(READY, Release);
-                    write(store, files);
+                    write(store, files, Room::new(dir, keep_free));
                 }
                 Err(error) => {
                     STATE.store(FAILED, Release);
@@ -438,8 +506,11 @@ fn append_entry(
 /// The writer: appends each queued entry not already stored, data record
 /// first, then its index record, then makes it visible. Stops cleanly after
 /// any write error so late-enqueued entries do not overwrite or spam logs.
-fn write(store: &Store, mut files: Files) {
+/// TENSOR: with the drive short of room it lets the queued entries go and
+/// keeps the files open, as when the store is full.
+fn write(store: &Store, mut files: Files, mut room: Room) {
     let mut write_buf = Vec::new();
+    room.look();
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,6 +525,11 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         };
+        room.look();
+        if SHORT.load(Relaxed) {
+            NO_ROOM.fetch_add(1, Relaxed);
+            continue;
+        }
         match append_entry(store, &mut files, &entry, &mut write_buf) {
             Ok(WriteOutcome::Stored) => {}
             Ok(WriteOutcome::Duplicate) => {
@@ -734,6 +810,10 @@ impl Wanted<'_> {
             OVER_CAP.fetch_add(1, Relaxed);
             return None;
         }
+        if SHORT.load(Relaxed) {
+            NO_ROOM.fetch_add(1, Relaxed);
+            return None;
+        }
         let n = bytes.len() as u64;
         if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
             PENDING.fetch_sub(n, Relaxed);
@@ -795,6 +875,7 @@ pub(crate) fn report() {
         OFF => "off",
         LOADING => "being read",
         READY if FULL.load(Relaxed) => "full",
+        READY if SHORT.load(Relaxed) => "on, not writing: the drive is short of room",
         READY if !WRITING.load(Acquire) => "on, not writing",
         READY => "on",
         _ => "failed",
@@ -803,7 +884,7 @@ pub(crate) fn report() {
     tracing::debug!(
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
-         already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
+         already stored {}, not stored: writer's queue full {}, over the cap {}, no room on the drive {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
         take(&HITS),
         mb(take(&HIT_BYTES)),
@@ -817,6 +898,7 @@ pub(crate) fn report() {
         take(&DUPLICATES),
         take(&DROPPED),
         take(&OVER_CAP),
+        take(&NO_ROOM),
         ENTRIES.load(Relaxed),
         DATA_END.load(Relaxed) as f64 / 1e9,
         take(&CHECKED),
@@ -902,6 +984,37 @@ mod tests {
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+    }
+
+    #[test]
+    fn room_is_short_only_under_what_is_kept_free() {
+        let keep = parse_gb(None, DEFAULT_KEEP_FREE_GB);
+        assert_eq!(keep, 12 << 30);
+        let now = Instant::now();
+        let look = |keep: u64, free: u64| Room::new(PathBuf::from("C:\\"), keep).short(now, |_| free);
+        assert_eq!(look(keep, keep), None);
+        assert_eq!(look(keep, keep - 1), Some(keep - 1));
+        assert_eq!(look(keep, 0), Some(0));
+        // A drive that does not say what it has free is not held short.
+        assert_eq!(look(keep, u64::MAX), None);
+        assert_eq!(look(parse_gb(Some("0"), DEFAULT_KEEP_FREE_GB), 0), None);
+    }
+
+    #[test]
+    fn room_is_asked_for_once_in_a_while() {
+        let mut room = Room::new(PathBuf::from("C:\\"), 10);
+        let start = Instant::now();
+        let mut asked = 0;
+        let mut look = |after: Duration, free: u64| {
+            room.short(start + after, |_| {
+                asked += 1;
+                free
+            })
+        };
+        assert_eq!(look(Duration::ZERO, 11), None);
+        assert_eq!(look(ROOM_EVERY / 2, 9), None);
+        assert_eq!(look(ROOM_EVERY, 9), Some(9));
+        assert_eq!(asked, 2);
     }
 
     #[test]
