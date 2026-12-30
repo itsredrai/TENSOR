@@ -90,9 +90,9 @@ static SMALL: Live = Live::new("LARP_CARD_FILL_SMALL", false);
 /// on it: with none of these left the system may take others of the small ones for them, or the heaps of one texture that is
 /// drawn with (`crate::pictures`), which are of the same priority.
 static SWAP: Live = Live::new("LARP_CARD_FILL_SWAP", false);
-/// Whether a fill counts as a help by what lies outside in all after it (module comment). Off until a long drive was measured;
-/// off is not quite 1.8.6: there a fill of little had to bring a quarter in all, here half of it.
-static NET: Live = Live::new("LARP_CARD_FILL_NET", false);
+/// Whether a fill counts as a help by what lies outside in all after it (module comment). On since 1.8.8, with no long drive
+/// measured; off (`=0`) is not quite 1.8.6: there a fill of little had to bring a quarter in all, here half of it.
+static NET: Live = Live::new("LARP_CARD_FILL_NET", true);
 /// The pool of the small textures' heaps (`d3d12ma/shim.cpp`).
 const SMALL_POOL: i32 = 2;
 /// For the bench: they leave the card before all others, or they are of the class that comes back by itself. With as much
