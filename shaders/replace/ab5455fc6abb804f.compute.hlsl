@@ -49,9 +49,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
             else
             {
                 searched = true;
-                float three = compare3(x, c);
-                [branch] if (!c.behind || 0.0001f <= 0.333333343f * three)
-                    shade = penumbra_coloured(float3(c.uv, c.z), x.turn, c.texel, c.radius, c.wide, c.bias, c.sharp, c.behind, three, colour);
+                shade = shadow_coloured(x, c, colour);
             }
             fade(x, c, shade, colour, outside);
         }

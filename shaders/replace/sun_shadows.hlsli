@@ -19,6 +19,18 @@
 //
 // The arithmetic is the console program's but for the last bits (no value here is `precise`). Where the console's rule
 // that 0 times anything is 0 counts, the code says so (unit_or_nan).
+//
+// STEADY_EDGE 1 (191ecaed66eea3b2 and ab5455fc6abb8050, LARP_STEADY_SHADOW_EDGES=1): the edge is looked for at the
+// pixel's angle and at the opposite one, and the two are averaged. The console takes one angle a pixel, another in each
+// frame, and leaves the averaging to the frames that follow. Ground that a moving car has just left has no such frames,
+// and at 15 frames a second they are long in coming: the edge crawls there. The angle and the dither of the depth it is
+// compared at come of one number (Pixel.noise), so half a turn on moves both; over all numbers the mean stays the
+// console's, and so do the edge's place and width. The idea is Tequila's (GPL-3.0-or-later: `edge_pair` in its
+// 191ecaed66eea3b1.compute.hlsl, which goes on to four angles where two find an edge); the code is our own, with two.
+// With 0 the arithmetic is what it was. The checkerboard forms (be6ce5d849d51127, 922e1d0ee1e19a85) keep the one angle.
+#ifndef STEADY_EDGE
+#define STEADY_EDGE 0
+#endif
 
 #include "view_heap_layout.hlsli"
 
@@ -338,6 +350,9 @@ struct Cascade
     float2 uv, texel;
     float z, scale_z, bias, sharp, radius, wide;
     float4 edge;                         // how near the point is to the border of each cascade, 1 at it
+#if STEADY_EDGE
+    float z_opposite;                    // `z` for the opposite angle: the same but for its dither
+#endif
 };
 
 bool read_surface(inout Pixel x)
@@ -457,6 +472,10 @@ bool find_place(inout Pixel x, out Cascade c)
         fixed_ = k * c.bias;
     }
     c.z = mad(-grade, times, mad(-(ease * slim), c.scale_z, at.z) - fixed_);
+#if STEADY_EDGE
+    // (`times` is the noise and, for a leaf turned away, a number besides: the noise alone goes round.)
+    c.z_opposite = mad(-grade, (times - x.noise) + frac(x.noise + 0.5f), mad(-(ease * slim), c.scale_z, at.z) - fixed_);
+#endif
 
     float misty = saturate(fog(P, saturate(1.33333337f * (1.0f - x.veil)), r2.z));
     float4 pen = casc.f4(80u);
@@ -475,6 +494,38 @@ float compare3(Pixel x, Cascade c)
          + map.SampleCmpLevelZero(shadow_less, float2(mad(c.texel.x, -x.turn.y, c.uv.x), mad(c.texel.y, 0.25f * x.turn.x, c.uv.y)), c.z)
          + map.SampleCmpLevelZero(shadow_less, float2(mad(c.texel.x, 0.5f * x.turn.x, c.uv.x), mad(c.texel.y, -0.125f * x.turn.y, c.uv.y)), c.z);
 }
+#if STEADY_EDGE
+// The pixel and its place, turned to the opposite angle.
+Pixel opposite(Pixel x) { x.turn = -x.turn; return x; }
+Cascade opposite(Cascade c) { c.z = c.z_opposite; return c; }
+#endif
+// The shadow at the pixel's angle: the three compares, and the search where it is not `plain`.
+float shadow_at(Pixel x, Cascade c, bool plain)
+{
+    float three = compare3(x, c), shade = 0.333333343f * three;
+    [branch] if (!plain)
+        shade = (!c.behind || 0.0001f <= shade) ? penumbra(tex(0x360u), float3(c.uv, c.z), x.turn, c.texel, c.radius, c.wide, c.bias, c.sharp, c.behind, three) : 0.0f;
+    return shade;
+}
+// The same with the coloured things of the second map, always with the search.
+float shadow_coloured_at(Pixel x, Cascade c, out float3 colour)
+{
+    float three = compare3(x, c), shade = 0.0f;
+    colour = 1.0f;
+    [branch] if (!c.behind || 0.0001f <= 0.333333343f * three)
+        shade = penumbra_coloured(float3(c.uv, c.z), x.turn, c.texel, c.radius, c.wide, c.bias, c.sharp, c.behind, three, colour);
+    return shade;
+}
+float shadow_coloured(Pixel x, Cascade c, out float3 colour)
+{
+    float shade = shadow_coloured_at(x, c, colour);
+#if STEADY_EDGE
+    float3 other;
+    shade = 0.5f * (shade + shadow_coloured_at(opposite(x), opposite(c), other));
+    colour = 0.5f * (colour + other);
+#endif
+    return shade;
+}
 // The shadow of what lets no light through. The search is not made in the last cascade, for a radius below two texels
 // and where the least and the most depth around (+0x520) say that it finds nothing.
 float shadow(Pixel x, Cascade c, out bool searched)
@@ -485,10 +536,11 @@ float shadow(Pixel x, Cascade c, out bool searched)
         float2 lo_hi = tex(0x520u).SampleLevel(clamp_point, c.uv, 0.0f).xy;
         plain = !(2.0f < (c.z - lo_hi.x) * c.sharp) || c.z > mad(0.5f, c.scale_z, lo_hi.y);
     }
-    float three = compare3(x, c), shade = 0.333333343f * three;
     searched = !plain;
-    [branch] if (!plain)
-        shade = (!c.behind || 0.0001f <= shade) ? penumbra(tex(0x360u), float3(c.uv, c.z), x.turn, c.texel, c.radius, c.wide, c.bias, c.sharp, c.behind, three) : 0.0f;
+    float shade = shadow_at(x, c, plain);
+#if STEADY_EDGE
+    shade = 0.5f * (shade + shadow_at(opposite(x), opposite(c), plain));
+#endif
     return shade;
 }
 

@@ -19,6 +19,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod sun_map;
 mod translate;
 mod weather;
 
