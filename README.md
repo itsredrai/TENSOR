@@ -35,7 +35,9 @@ it is built and tested on a GTX 1650 with 4 GB.
 ## What you need
 
 - Windows 10 or 11, 64-bit.
-- An NVIDIA card with DirectX 12. AMD and Intel cards have not been tested.
+- A card with mesh shaders (DirectX 12 Ultimate): GTX 16, RTX 20 or newer. An RX 6000 or newer has them too, but AMD and
+  Intel cards have not been tested.
+- The RX 400, RX 500, Vega, RX 5000 and GTX 10 series and older **do not work yet**: they have no mesh shaders.
 - A processor with AVX2.
 - 32 GB of RAM and pagefile together, or the game may crash.
 
@@ -49,6 +51,10 @@ it is built and tested on a GTX 1650 with 4 GB.
 
 **Few FPS?** Close the browser and Discord, they take the card's memory. Then open Graphics > For my PC and choose
 "Smoothness". Water and waves move only in real frames, so watch the large figure in F9.
+
+## Contact
+
+Telegram: [@unknwnyoshi](https://t.me/unknwnyoshi)
 
 ## Build
 

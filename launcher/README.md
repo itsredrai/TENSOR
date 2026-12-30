@@ -1,6 +1,6 @@
 # TENSOR Launcher
 
-The launcher of TENSOR's engine: Rust and Tauri 2 behind, React, Tailwind and
+A black and white launcher for the AURA engine: Rust and Tauri 2 behind, React, Tailwind and
 Radix (the parts shadcn/ui is made of) in front.
 
 - `src-tauri/src` starts the engine, reads and writes the same `settings.ini` and `bindings.ini`
