@@ -59,6 +59,10 @@ static NOW: Live = Live::new("LARP_CARD_ROOM_NOW", false);
 /// their sake alone (module comment); and how much of it at most.
 static MAPS: Live = Live::new("LARP_CARD_ROOM_MAPS", true);
 const OF_MAPS: u64 = 256 << 20;
+/// Whether the textures and the geometry stay where they are when the idle maps alone gave the room asked for. (In five of
+/// seven rooms of a long play they had, 104 to 204 MB for 32 or 64; all the same 117 to 476 heaps were let go of and
+/// taken back, and the game stood for 0.47 to 0.81 s.)
+static MAPS_ALONE: Live = Live::new("LARP_CARD_ROOM_MAPS_ALONE", false);
 
 /// For the bench: while this is on, 96 MB of the card (`LARP_CARD_BALLAST_MB`) are held by heaps nobody uses, to see what
 /// the last hundred megabytes are worth, or how it goes beside a browser.
@@ -318,8 +322,9 @@ struct Made {
     heaps: usize,
     /// The bytes of the idle shadow maps let go of ahead of them, and of the pieces made in their place.
     maps: [u64; 2],
-    /// Waiting for the card to be idle, making the pieces, and taking the rest back, in milliseconds.
-    ms: [u64; 3],
+    /// Waiting for the card to be idle, making the pieces, and taking the rest back, in milliseconds; and of the second the
+    /// maps' part.
+    ms: [u64; 4],
 }
 
 /// Held while room is made, and by the worker that gives a texture a heap of its own (`crate::pictures`) for each it makes:
@@ -383,8 +388,13 @@ fn make(host: &Host, room: u64, at_once: bool, maps: bool) -> Option<Made> {
             std::thread::sleep(LETS_GO);
             made.pieces = pieces(host, maps_bytes.min(OF_MAPS));
             made.maps = [maps_bytes, made.pieces.iter().map(|piece| piece.size).sum()];
+            made.ms[3] = at.elapsed().as_millis() as u64;
         }
-        for (before, heaps) in all.iter().enumerate() {
+        let alone = MAPS_ALONE.on() && made.maps[1] >= room;
+        if alone {
+            made.heaps = 0;
+        }
+        for (before, heaps) in all.iter().enumerate().filter(|_| !alone) {
             // SAFETY: live heaps, resident since they were made, that nothing on the card uses: it is at rest until
             // this returns.
             if !heaps.is_empty()
@@ -401,11 +411,13 @@ fn make(host: &Host, room: u64, at_once: bool, maps: bool) -> Option<Made> {
                 return None;
             }
         }
-        std::thread::sleep(LETS_GO);
-        made.pieces.extend(pieces(host, room));
+        if !alone {
+            std::thread::sleep(LETS_GO);
+            made.pieces.extend(pieces(host, room));
+        }
         made.ms[1] = at.elapsed().as_millis() as u64;
         let at = Instant::now();
-        for heaps in all {
+        for heaps in all.into_iter().filter(|_| !alone) {
             back(&host.device, heaps, &mut made.pieces);
         }
         if maps_gone {
@@ -1130,6 +1142,7 @@ fn looks() {
             heaps = made.heaps,
             wait_ms = made.ms[0],
             made_ms = made.ms[1],
+            of_maps_ms = made.ms[3],
             back_ms = made.ms[2],
             "room on the card: made for what lies outside (low/normal/high priority)"
         );

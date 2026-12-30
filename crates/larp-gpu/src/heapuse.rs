@@ -30,6 +30,26 @@
 //! 3 seconds after those left 360 to 470 MB outside for good (a frame of 53 ms for one of 46). So it lasts long enough
 //! for the most, and tries again soon where nothing came.
 //!
+//! **Those of the small textures first** (`LARP_CARD_FILL_SMALL`). They are of the ordinary priority: they leave the card
+//! after the larger ones, where a moment takes more than those are, and then they come back as little as those do. A jump
+//! across the map took 250 MB of them off it, and in 68 minutes of play 80 to 280 MB of them lay outside for 32: what was
+//! let in were the largest, and where less than 240 MB of the card were free for ten minutes nothing was. Of all heaps
+//! outside the textures seen drawn with are moved to the card one by one (`crate::pictures`), 37,000 small ones of some 14 KB
+//! in that time; but only one draw in 64 is looked at, and the first words of its row. By day a frame was 3.5 ms longer
+//! (2.4 to 4.6) for each 100 MB of the small ones' heaps outside, and hardly for the others'. So they come in ahead of the
+//! others, and sooner: they are heaps of 4 MB, which find a range where those of 16 do not. (`LARP_CARD_FILL_SWAP`, off: where
+//! little is free only for as much of the larger ones as lies on the card, which then goes for them.)
+//!
+//! Off until it is measured: a second play of 90 minutes had nothing for it (-0.2 ms for 100 MB, 1.4 either way), and a third
+//! 0.3 ms, 2.6 either way, and the room it takes is the next target's, too. What speaks for it: in that third one 184 to 339 MB of
+//! the small ones' heaps lay outside for all of its first 17 minutes, and the three fills of that time let in 4 MB of them.
+//!
+//! **What came in for others that went out is no help** (`LARP_CARD_FILL_NET`). In a menu, where nothing else changes, 80 to
+//! 104 MB of the larger ones came in once a minute for ten minutes, with 250 to 280 MB of the card free, and at the end 192 MB
+//! lay outside of the 204 before: what is free is no range for them. Of 89 fills in four plays 35 were such, and while one was
+//! on 1.7 to 3.5 times as many frames took over 100 ms as at other times. So after one of those the next waits longer, unless
+//! small textures' heaps went out since, or more of the card is free; and where some of those stay outside two minutes at most.
+//!
 //! **What is in view** (`LARP_HEAPS_IN_VIEW`, off). Three quarters of the heaps hold nothing the frame reads: streets
 //! behind the camera, and those left some seconds ago. The system takes any heap of the class, but those are what it takes:
 //! in 25 minutes of driving 40 to 290 MB of them lay outside, and the frames read 0 to 16 MB of it. With the switch the
@@ -47,11 +67,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESIDENCY_PRIORITY_NORMAL, ID3D12Heap,
+    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MINIMUM,
+    D3D12_RESIDENCY_PRIORITY_NORMAL, ID3D12Heap,
 };
 use windows::core::Interface;
 
 use crate::live::Live;
+use crate::room::Outside;
 use crate::texheap::Held;
 
 static ON: Live = Live::new("LARP_HEAPS_BY_USE", true);
@@ -61,6 +83,34 @@ static IN_VIEW: Live = Live::new("LARP_HEAPS_IN_VIEW", false);
 static TURNED: Live = Live::new("LARP_HEAPS_TURNED", false);
 static FILL: Live = Live::new("LARP_CARD_FILL", true);
 static LARGE: Live = Live::new("LARP_CARD_FILL_LARGE", true);
+/// Whether the small textures' heaps come in ahead of the larger ones, and where less of the card is free. Off: what it is
+/// worth has still to be measured (module comment).
+static SMALL: Live = Live::new("LARP_CARD_FILL_SMALL", false);
+/// Whether those of the small textures come in, where little of the card is free, only for as much of the larger ones as lies
+/// on it: with none of these left the system may take others of the small ones for them, or the heaps of one texture that is
+/// drawn with (`crate::pictures`), which are of the same priority.
+static SWAP: Live = Live::new("LARP_CARD_FILL_SWAP", false);
+/// Whether a fill counts as a help by what lies outside in all after it (module comment). Off until a long drive was measured;
+/// off is not quite 1.8.6: there a fill of little had to bring a quarter in all, here half of it.
+static NET: Live = Live::new("LARP_CARD_FILL_NET", false);
+/// The pool of the small textures' heaps (`d3d12ma/shim.cpp`).
+const SMALL_POOL: i32 = 2;
+/// For the bench: they leave the card before all others, or they are of the class that comes back by itself. With as much
+/// outside in both, what a frame takes with those there and with the larger ones. (Both with `LARP_CARD_ROOM=0` and
+/// `LARP_CARD_FILL=0`: outside, those of the second count as what every frame needs, and room is made for them.)
+static SMALL_OUT: Live = Live::new("LARP_HEAPS_SMALL_OUT", false);
+static SMALL_IN: Live = Live::new("LARP_HEAPS_SMALL_IN", false);
+
+/// The priorities the small textures' heaps and the others rest at, where the bench asks for others than their pools'. (Not the
+/// lowest for those that go first: what lies outside is told by that class, [`lies_outside`], and of one that is of it anyway
+/// nothing is told. Then nobody would move what is drawn with out of it, as `crate::pictures` does with any other.)
+fn bench_rests() -> [Option<i32>; 2] {
+    match (SMALL_OUT.on(), SMALL_IN.on()) {
+        (true, _) => [Some(D3D12_RESIDENCY_PRIORITY_LOW.0), Some(D3D12_RESIDENCY_PRIORITY_LOW.0 + 3)],
+        (_, true) => [Some(filled(D3D12_RESIDENCY_PRIORITY_NORMAL.0)), None],
+        _ => [None; 2],
+    }
+}
 
 /// Between two looks.
 const EVERY: Duration = Duration::from_secs(3);
@@ -245,6 +295,9 @@ fn lies(host: &crate::host::Host, lowest: impl FnOnce() -> bool, own: impl FnOnc
 /// (With the smallest first the 240 MB left outside, the large ones, cost 6 ms a frame more than the 136 the system had left
 /// there by itself; of the small textures' heaps 48 MB more had cost 0.7.) Not `large`: the other way round, those of the
 /// small textures ahead of all.
+///
+/// (That was before the textures drawn with were moved out of the larger heaps that lie outside: `crate::pictures`. With
+/// `LARP_CARD_FILL_SMALL` [`small_first`] lets those of the small ones in ahead of them.)
 fn coming_in(mut outside: Vec<Held>, room: u64, large: bool) -> (HashSet<u64>, u64) {
     match large {
         true => outside.sort_by_key(|h| std::cmp::Reverse((h.size, h.taken))),
@@ -257,6 +310,30 @@ fn coming_in(mut outside: Vec<Held>, room: u64, large: bool) -> (HashSet<u64>, u
         fits
     });
     (heaps.map(|h| h.heap).collect(), bytes)
+}
+
+/// As [`coming_in`], with `free` bytes of the card free: the small textures' heaps first, as many as leave
+/// [`Fill::SMALL_KEEPS`] of it, then of the others what leaves `keeps`.
+///
+/// With `gives`, the bytes of the larger ones on the card ([`larger_on_card`]): past what leaves `keeps` no more of them than
+/// that, and [`Fill::SWAP_KEEPS`] stay free.
+fn small_first(outside: Vec<Held>, free: u64, keeps: u64, large: bool, gives: Option<u64>) -> (HashSet<u64>, u64) {
+    let (small, others): (Vec<Held>, Vec<Held>) = outside.into_iter().partition(|h| h.pool == SMALL_POOL);
+    let room = match gives {
+        Some(gives) => free.saturating_sub(keeps).max(free.saturating_sub(Fill::SWAP_KEEPS).min(gives)),
+        None => free.saturating_sub(Fill::SMALL_KEEPS),
+    };
+    let (mut heaps, bytes) = coming_in(small, room, true);
+    let (more, of_them) = coming_in(others, free.saturating_sub(keeps + bytes), large);
+    heaps.extend(more);
+    (heaps, bytes + of_them)
+}
+
+/// Of `held` the bytes of the larger textures' heaps that lie on the card and are of the lowest class there, where `outside`
+/// bytes of that class do not: what leaves it next.
+fn larger_on_card(held: &[Held], outside: u64) -> u64 {
+    let low = |h: &&Held| h.pool != SMALL_POOL && (h.priority as u32) < D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32;
+    held.iter().filter(low).map(|h| h.size).sum::<u64>().saturating_sub(outside)
 }
 
 /// When heaps that lie outside are of high priority for some seconds, to come back (module comment).
@@ -277,6 +354,27 @@ struct Fill {
     again: u32,
 }
 
+/// A [`Fill`] that is on: since when, what lay outside then and how much of the card was free, and the bytes let in, in all
+/// and of the small textures' heaps.
+struct Began {
+    at: Instant,
+    out: Outside,
+    free: u64,
+    bytes: u64,
+    small: u64,
+}
+
+/// The bytes that lie outside and should not: all but those of the lowest class.
+fn wanted(out: Outside) -> u64 {
+    out.low + out.normal + out.high
+}
+
+/// Whether others went out for the `came` bytes let in: what lies outside `before` and `after`, all of their own class. (Of the
+/// small textures' heaps a few are not counted, and of all a quarter of what came in: the title asks for more all the time.)
+fn swapped(before: Outside, after: Outside, came: u64) -> bool {
+    wanted(after) + came / 4 > wanted(before) && after.normal + Fill::SMALL_WORTH / 2 > before.normal
+}
+
 impl Fill {
     /// This much outside is worth it, where this much of the card is free (`LARP_CARD_FILL_FREE_MB`, which says what is
     /// kept free too).
@@ -286,6 +384,13 @@ impl Fill {
     /// where it finds none. (170 to 280 MB were free after what had come in at once.) It ends with this much left.
     const KEEPS: u64 = 176 << 20;
     const LEFT: u64 = 64 << 20;
+    /// The same of the small textures' heaps, of 4 MB each: this much of the ordinary priority outside, and this much of
+    /// the card left free.
+    const SMALL_WORTH: u64 = 24 << 20;
+    const SMALL_KEEPS: u64 = 64 << 20;
+    /// And with `LARP_CARD_FILL_SWAP`: under some 120 MB free the textures that are drawn with find no range for heaps of
+    /// their own (1.6 to 2.4 given up in ten seconds, 0.4 where 160 were).
+    const SWAP_KEEPS: u64 = 112 << 20;
     /// A look at which this much less lies outside counts as one of progress; so many in a row without end it, but not
     /// before it has lasted so many (module comment). Where half has come in the most of it has been: so many then.
     const COMES: u64 = 8 << 20;
@@ -319,10 +424,13 @@ impl Fill {
                 return true;
             }
             let came = self.from.saturating_sub(outside);
+            // (Of little, which only the small textures' heaps are let in for, half of it. And nothing was let in where what
+            // lies outside is no heap of the pools', or found no room: that helps no more a minute later.)
+            let helped = self.from != 0 && came >= (self.from / 2).min(Self::WORTH).max(self.from / 4);
             if self.again != 0 {
                 (self.again, self.rest) = (self.again - 1, Self::SOON);
             } else {
-                self.pause = if came >= Self::WORTH.max(self.from / 4) { Self::LEAST } else { (self.pause.max(Self::LEAST) * 2).min(Self::MOST) };
+                self.pause = if helped { Self::LEAST } else { (self.pause.max(Self::LEAST) * 2).min(Self::MOST) };
                 self.rest = self.pause;
             }
             (self.on, self.seen) = (None, 0);
@@ -340,6 +448,27 @@ impl Fill {
     /// It began, and `bytes` are to come in.
     fn for_these(&mut self, bytes: u64) {
         (self.from, self.least) = (bytes, bytes);
+    }
+
+    /// The one that ended just now, ahead of which the pause was `paused`, was no help all the same ([`swapped`]). (After a change
+    /// of the mode they follow one another in any case.)
+    fn vain(&mut self, paused: u32) {
+        if self.pause != 0 && self.rest == self.pause {
+            self.pause = (paused.max(Self::LEAST) * 2).min(Self::MOST);
+            self.rest = self.pause;
+        }
+    }
+
+    /// The next waits `looks` at most.
+    fn at_most(&mut self, looks: u32) {
+        (self.pause, self.rest) = (self.pause.min(looks), self.rest.min(looks));
+    }
+
+    /// There is more to bring in or more room than the last one left: the next is due a minute after that at the latest.
+    fn hurry(&mut self) {
+        if self.pause.saturating_sub(self.rest) >= Self::LEAST {
+            self.rest = self.rest.min(1);
+        }
     }
 
     /// The upscaler's mode was changed, or room was made ([`fill_soon`]): at the next look that finds reason to.
@@ -432,17 +561,17 @@ pub(crate) fn start() {
     });
 }
 
-/// What a [`Fill`] goes by now: the bytes outside, those of them that are of high priority, and the bytes of the card that
-/// are free. `None`: the process may not fill it, while a change of the mode has room kept for it and behind another
-/// program's window, to which the system gives the card then.
-fn room_for_more(host: &crate::host::Host) -> Option<[u64; 3]> {
+/// What a [`Fill`] goes by now: what lies outside, and the bytes of the card that are free. `None`: the process may not fill
+/// it, while a change of the mode has room kept for it and behind another program's window, to which the system gives the
+/// card then.
+fn room_for_more(host: &crate::host::Host) -> Option<(Outside, u64)> {
     if crate::room::changes().1 {
         return None;
     }
     let [_, budget] = crate::cardmem::usage()?;
     let [all, lies] = crate::room::card(host)?;
     let out = crate::room::outside(host)?;
-    (budget >= all / 2).then_some([out.low + out.normal + out.high, out.high, all.saturating_sub(lies)])
+    (budget >= all / 2).then_some((out, all.saturating_sub(lies)))
 }
 
 /// The MB of `heaps` by pool, for the log: "medium 40, small 24".
@@ -480,7 +609,9 @@ fn looks() {
     let mut read = Read::default();
     let mut fill = Fill::default();
     let (mut changes, mut changing) = crate::room::changes();
-    let mut began: Option<(Instant, [u64; 3])> = None;
+    let mut began: Option<Began> = None;
+    // The bytes of the ordinary priority that lay outside after the last fill, and those of the card that were free.
+    let mut left = [0; 2];
     // The heaps that are to come in while the card is filled; what lay outside then and what stays there, for the log.
     let mut coming = HashSet::new();
     let mut by_pool = [String::new(), String::new()];
@@ -488,6 +619,10 @@ fn looks() {
     const FIRST: u32 = 4;
     let mut waited = 0;
     let least = std::env::var("LARP_CARD_FILL_FREE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(Fill::FREE, |mb| mb << 20);
+    // What has to be free for the fill that is on.
+    let mut wants = least;
+    // The bytes of the larger textures' heaps that may go for the small ones; none: that is not asked.
+    let mut gives = None;
     loop {
         // (Woken by [`stop_filling`] and [`fill_soon`].)
         let on = fill.on.is_some();
@@ -508,7 +643,23 @@ fn looks() {
         }
         let may = FILL.on() && ON.on() && !TURNED.on() && crate::room::for_this_card() && !STOP.swap(false, Acquire);
         let figures = if may { room_for_more(host) } else { None };
-        let [outside, needed, free] = figures.unwrap_or_default();
+        let (out, free) = figures.unwrap_or_default();
+        let (mut asks, needed) = (wanted(out), out.high);
+        let small_first_now = SMALL.on() && !SMALL_OUT.on();
+        if !was {
+            gives = SWAP.on().then(|| larger_on_card(&crate::texheap::held(), out.low));
+            let small =
+                small_first_now && out.normal >= Fill::SMALL_WORTH && gives.is_none_or(|bytes| bytes >= Fill::SMALL_WORTH);
+            let kept = if gives.is_some() { Fill::SWAP_KEEPS } else { Fill::SMALL_KEEPS };
+            wants = if small { least.min(kept + Fill::SMALL_WORTH) } else { least };
+            if (small && out.normal >= left[0] + Fill::SMALL_WORTH) || (NET.on() && free >= left[1] + Fill::WORTH) {
+                fill.hurry();
+            }
+            if small {
+                // (Of those little is enough.)
+                asks = asks.max(Fill::WORTH);
+            }
+        }
         // (What every frame needs comes back first: the system took 412 MB of textures of the same class ahead of two
         // targets of 17 MB, and a frame took 90 to 105 ms until it had. By itself such memory is back in 3 seconds.)
         // (Where it does not, room is made for it, and until it had its time the textures wait: they took that room, too, and
@@ -518,10 +669,12 @@ fn looks() {
             true => (waited + u32::from(first)).min(FIRST),
             false => 0,
         };
-        let on = !first && fill.step(if was { needed } else { outside }, free, least);
+        let paused = fill.pause;
+        let on = !first && fill.step(if was { needed } else { asks }, free, wants);
         if on && was {
             continue;
         }
+        let mut ended = None;
         if on {
             FILLING.store(true, Release);
             // (A change that began since the look above found nothing to end.)
@@ -533,25 +686,19 @@ fn looks() {
             let bytes;
             let lies = lying_outside(host, &crate::texheap::held());
             let keeps = least.saturating_sub(Fill::WORTH);
-            (coming, bytes) = coming_in(lies.clone(), free.saturating_sub(keeps), LARGE.on());
+            (coming, bytes) = match small_first_now {
+                true => small_first(lies.clone(), free, keeps, LARGE.on(), gives),
+                false => coming_in(lies.clone(), free.saturating_sub(keeps), LARGE.on()),
+            };
             by_pool = [pools_of(lies.iter()), pools_of(lies.iter().filter(|h| !coming.contains(&h.heap)))];
             fill.for_these(bytes);
-            began = Some((Instant::now(), [outside, free, bytes]));
-        } else if let Some((at, [outside_before, free_before, coming_in])) = began.take() {
-            coming.clear();
-            tracing::info!(
-                outside_mb = outside >> 20,
-                outside_before_mb = outside_before >> 20,
-                of_high_priority_mb = needed >> 20,
-                coming_in_mb = coming_in >> 20,
-                lay_outside = %by_pool[0],
-                stay_outside = %by_pool[1],
-                free_mb = free >> 20,
-                free_before_mb = free_before >> 20,
-                ms = at.elapsed().as_millis() as u64,
-                stopped = figures.is_none(),
-                "heaps by use: the card filled again: textures' heaps that lay outside were of the high class for a moment"
-            );
+            let small = lies.iter().filter(|h| h.pool == SMALL_POOL && coming.contains(&h.heap)).map(|h| h.size).sum();
+            began = Some(Began { at: Instant::now(), out, free, bytes, small });
+        } else {
+            ended = began.take();
+            if ended.is_some() {
+                coming.clear();
+            }
         }
         let said = read.look % SAID_EVERY == 1;
         let in_view = IN_VIEW.on();
@@ -567,7 +714,11 @@ fn looks() {
                 *found.entry(heap).or_default() |= wide;
             }
         });
-        let held = crate::texheap::held();
+        let mut held = crate::texheap::held();
+        let rests = bench_rests();
+        for h in &mut held {
+            h.own = rests[usize::from(h.pool != SMALL_POOL)].unwrap_or(h.own);
+        }
         let wide: Vec<u64> = found.iter().filter(|(_, wide)| **wide).map(|(heap, _)| *heap).collect();
         let view: Vec<u64> = found.iter().filter(|(_, wide)| in_view && !**wide).map(|(heap, _)| *heap).collect();
         let turned = TURNED.on();
@@ -580,6 +731,38 @@ fn looks() {
         if !on {
             FILLING.store(false, Release);
         }
+        if let Some(began) = ended {
+            // (Only now are all of their own class again; while it was on those let in counted as what every frame needs.)
+            let after = figures.and_then(|_| crate::room::outside(host));
+            let vain = after.is_some_and(|after| swapped(began.out, after, began.bytes));
+            if let Some(after) = after {
+                left = [after.normal, free];
+                if vain && NET.on() {
+                    fill.vain(paused);
+                }
+                if small_first_now && after.normal >= Fill::SMALL_WORTH {
+                    fill.at_most(2 * Fill::LEAST);
+                }
+            }
+            let after = after.unwrap_or_default();
+            tracing::info!(
+                outside_mb = wanted(after) >> 20,
+                outside_before_mb = wanted(began.out) >> 20,
+                of_high_priority_mb = needed >> 20,
+                coming_in_mb = began.bytes >> 20,
+                small_in_mb = began.small >> 20,
+                lay_outside = %by_pool[0],
+                stay_outside = %by_pool[1],
+                by_class_mb = %Outside { least: 0, ..after },
+                by_class_before_mb = %Outside { least: 0, ..began.out },
+                free_mb = free >> 20,
+                free_before_mb = began.free >> 20,
+                ms = began.at.elapsed().as_millis() as u64,
+                stopped = figures.is_none(),
+                swapped = vain,
+                "heaps by use: the card filled again: textures' heaps that lay outside were of the high class for a moment"
+            );
+        }
         if said {
             let mb = |of: &dyn Fn(&&Held) -> bool| held.iter().filter(of).map(|h| h.size).sum::<u64>() >> 20;
             tracing::info!(
@@ -587,13 +770,15 @@ fn looks() {
                 heaps_mb = mb(&|_| true),
                 small_mb = mb(&|h| h.pool == 2),
                 read_mb = mb(&|h| found.contains_key(&h.heap)),
+                wide_now_mb = mb(&|h| wide.contains(&h.heap)),
                 wide_mb = mb(&|h| read.last.contains_key(&h.heap)),
-                kept_mb = mb(&|h| h.priority != h.own),
+                kept_mb = mb(&|h| h.priority != h.own && !is_filled(h.priority)),
+                kept_small_mb = mb(&|h| h.pool == SMALL_POOL && h.priority != h.own && !is_filled(h.priority)),
                 textures,
                 wide_textures,
                 refused,
                 "heaps by use: of the streamed textures' heaps on the card, those the last frames read, those a program for \
-                 every pixel read lately, and those kept on the card for it"
+                 every pixel read just now and lately, and those kept on the card for it"
             );
         }
         if said && !on && outside_said() {
@@ -757,6 +942,14 @@ mod tests {
         let all: HashSet<u64> = held.iter().map(|h| h.heap).collect();
         let rises = read.step(&held, &[], &[], HIGH, None, &all);
         assert_eq!(rises.len(), 98, "all the others at once, past the most that is kept");
+        // Heaps that rest elsewhere for the bench go there at once, and back.
+        let mut moved = held.clone();
+        moved[4..].iter_mut().for_each(|h| h.own = 0x2800_0000);
+        let falls = read.step(&moved, &[], &[], HIGH, None, &HashSet::new());
+        assert!(falls.len() == 96 && falls.iter().all(|f| f.1 == 0x2800_0000));
+        moved[4..].iter_mut().for_each(|h| (h.priority, h.own) = (0x2800_0000, LOW));
+        let back = read.step(&moved, &[], &[], HIGH, None, &HashSet::new());
+        assert!(back.len() == 96 && back.iter().all(|f| f.1 == LOW));
         // Only those that are to come in.
         assert_eq!(read.step(&held, &[], &[], HIGH, None, &HashSet::from([1, 50, 60])).len(), 2);
         assert!(rises.iter().all(|r| is_filled(r.1)), "and below what else is of high priority");
@@ -835,6 +1028,93 @@ mod tests {
         assert_eq!(largest(39), (vec![1, 2, 3, 5], 36));
         assert_eq!(largest(400), (vec![1, 2, 3, 4, 5], 40));
         assert_eq!(pools_of(outside.iter()), "medium 40");
+        // Those of the small textures first, where little is free too; the others only of what is left of much.
+        let outside: Vec<Held> =
+            outside.into_iter().map(|h| Held { pool: if h.own == NORMAL { SMALL_POOL } else { 0 }, ..h }).collect();
+        let first = |free: u64, gives: Option<u64>| {
+            let (heaps, bytes) = small_first(outside.clone(), free << 20, Fill::KEEPS, true, gives.map(|mb| mb << 20));
+            let mut heaps: Vec<u64> = heaps.into_iter().collect();
+            heaps.sort_unstable();
+            (heaps, bytes >> 20)
+        };
+        // For as much of the larger ones as goes for them; where much is free without that, too.
+        let swapped = |free, gives| first(free, Some(gives));
+        assert_eq!([swapped(112, 99), swapped(119, 99), swapped(176, 0)], [(vec![], 0), (vec![5], 4), (vec![], 0)]);
+        assert_eq!([swapped(150, 4), swapped(150, 8), swapped(180, 0)], [(vec![5], 4), (vec![4, 5], 8), (vec![5], 4)]);
+        // Three of the larger ones, of 32 MB, on the card or not.
+        assert_eq!([larger_on_card(&outside, 16 << 20), larger_on_card(&outside, 64 << 20)], [16 << 20, 0]);
+        let small = |free| first(free, None);
+        assert_eq!(small(60), (vec![], 0));
+        assert_eq!(small(68), (vec![5], 4));
+        assert_eq!(small(176), (vec![4, 5], 8));
+        assert_eq!(small(176 + 8 + 16), (vec![1, 4, 5], 24));
+        assert_eq!(small(300), (vec![1, 2, 3, 4, 5], 40));
+        assert_eq!(pools_of(outside.iter()), "medium 32, small 8");
+    }
+
+    #[test]
+    fn little_that_is_let_in_helped_where_half_of_it_came() {
+        const MB: u64 = 1 << 20;
+        let wants = Fill::SMALL_KEEPS + Fill::SMALL_WORTH;
+        // `these` MB are let in where 100 are free, and lie outside until the end but for `left`: the looks until the next.
+        let next = |these: u64, left: u64| {
+            let mut fill = Fill::default();
+            assert!((1..=Fill::SEEN).any(|_| fill.step(300 * MB, 100 * MB, wants)));
+            fill.for_these(these * MB);
+            assert!((0..Fill::LONGEST).any(|_| !fill.step(left * MB, 80 * MB, wants)), "it ends");
+            (1..=Fill::MOST).find(|_| fill.step(300 * MB, 100 * MB, wants))
+        };
+        let (soon, later) = (Some(Fill::LEAST), Some(2 * Fill::LEAST));
+        assert_eq!([next(40, 0), next(40, 20), next(40, 24)], [soon, soon, later]);
+        // Of more no more than was asked of it, and a quarter of much.
+        assert_eq!([next(100, 48), next(100, 60), next(200, 130), next(200, 140)], [soon, later, soon, later]);
+        assert_eq!([next(400, 300), next(400, 310)], [soon, later]);
+        // Nothing let in is no help.
+        assert_eq!(next(0, 0), later);
+    }
+
+    #[test]
+    fn what_came_in_for_others_that_went_out_is_no_help() {
+        const MB: u64 = 1 << 20;
+        let out = |low: u64, normal: u64, high: u64| Outside { least: 500 * MB, low: low * MB, normal: normal * MB, high: high * MB };
+        // 100 MB were let in where 160 of the larger ones and 40 of the small ones lay outside.
+        let vain = |after: Outside| swapped(out(160, 40, 0), after, 100 * MB);
+        assert_eq!([(60, 40, 0), (135, 40, 0), (136, 40, 0), (160, 40, 0)].map(|(l, n, h)| vain(out(l, n, h))), [false, false, true, true]);
+        // For some of the small ones the larger ones may go; and what every frame needs lies outside as well.
+        assert_eq!([(172, 28, 0), (171, 29, 0), (100, 40, 60)].map(|(l, n, h)| vain(out(l, n, h))), [false, true, true]);
+        // The looks until the next after two that brought in all they let in, for others or not.
+        let next = |vain: [bool; 2], most: u32, more: bool| {
+            let mut fill = Fill::default();
+            for vain in vain {
+                while !fill.step(200 * MB, 280 * MB, Fill::FREE) {}
+                fill.for_these(100 * MB);
+                let paused = fill.pause;
+                assert!(!fill.step(0, 280 * MB, Fill::FREE), "it ends");
+                if vain {
+                    fill.vain(paused);
+                }
+                fill.at_most(most);
+            }
+            (1..=Fill::MOST).find(|_| {
+                if more {
+                    fill.hurry();
+                }
+                fill.step(200 * MB, 280 * MB, Fill::FREE)
+            })
+        };
+        let all = Fill::MOST;
+        assert_eq!([next([false; 2], all, false), next([true, false], all, false)], [Some(Fill::LEAST); 2]);
+        assert_eq!([next([false, true], all, false), next([true; 2], all, false)], [Some(2 * Fill::LEAST), Some(4 * Fill::LEAST)]);
+        // Where small ones stay outside it is two minutes, and a minute where more of them went out since.
+        assert_eq!([next([true; 2], 2 * Fill::LEAST, false), next([true; 2], all, true)], [Some(2 * Fill::LEAST), Some(Fill::LEAST + 1)]);
+        // Those after a change of the mode follow one another soon all the same.
+        let mut fill = Fill::default();
+        fill.soon();
+        while !fill.step(200 * MB, 280 * MB, Fill::FREE) {}
+        fill.for_these(100 * MB);
+        assert!(!fill.step(0, 280 * MB, Fill::FREE));
+        fill.vain(0);
+        assert!((1..=Fill::SOON).any(|_| fill.step(200 * MB, 280 * MB, Fill::FREE)));
     }
 
     #[test]

@@ -789,6 +789,21 @@ fn texture_heap_room() -> u64 {
     })
 }
 
+/// TENSOR: the bytes of the streamed textures' heaps `held` that no texture takes: of the open ones by pool (medium, small,
+/// large, very large), and of the closed ones (`crate::texheap::close`).
+fn empty_of(held: &[crate::texheap::Held]) -> ([u64; 4], u64) {
+    let (mut open, mut closed) = ([0u64; 4], 0u64);
+    for h in held {
+        let room = h.size.saturating_sub(h.taken);
+        match h.pool {
+            _ if h.closed != 0 => closed += room,
+            0 => open[0] += room,
+            pool => open[usize::try_from(pool - 1).unwrap_or(0).min(3)] += room,
+        }
+    }
+    (open, closed)
+}
+
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
@@ -824,6 +839,12 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         target_mb = mb(f.target()),
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
+        // TENSOR: the room in them that nothing takes: in the open ones (medium, small, large and very large), and in the
+        // closed ones, which lie in the PC's memory.
+        empty_mb = %{
+            let ([medium, small, large, largest], closed) = empty_of(&crate::texheap::held());
+            format!("{}+{}+{}+{}/{}", mb(medium), mb(small), mb(large), mb(largest), mb(closed))
+        },
         // TENSOR: streamed textures in the PC's memory, and what they may still take on the card.
         in_pc_mb = mb(crate::texheap::pc_bytes()[0]),
         room_mb = streamed_room().map_or(-1, |room| mb(room) as i64),
@@ -1122,6 +1143,13 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_empty_room_of_closed_heaps_is_told_apart() {
+        let held = |pool, taken, size, closed| crate::texheap::Held { pool, taken, size, closed, ..Default::default() };
+        let all = [held(0, 3, 8, 0), held(2, 4, 4, 0), held(2, 1, 4, 0), held(3, 6, 8, 0), held(4, 10, 16, 0), held(4, 5, 16, 1)];
+        assert_eq!(empty_of(&all), ([5, 3, 2, 6], 11));
+    }
 
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.

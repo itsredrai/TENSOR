@@ -87,6 +87,20 @@ const STILL_OLD_MS: u128 = 10_000;
 /// answer is the same to the last ray. (On six cores a whole grid took 23 to 44 ms, the thread 9%
 /// of a core.) `LARP_RT_PROXY_BELOW=1`: everything is placed.
 const UNSEEN: f32 = -3.0;
+/// TENSOR: `LARP_RT_PROXY_CONE=0` (a live switch): where only the sky over the camera is read, what no look at it can meet is
+/// placed all the same. The looks ([`open_above`]) go up by 30 degrees at least, so they stay in a cone over the camera, and
+/// what lies wholly outside it ([`Cone`]) changes no answer: cars, people and fences a few metres off, walls far off. (In
+/// play on six cores a grid took 62 ms in the middle, over 166 in one line of ten and 346 at most, 28.12.2026.)
+static CONE: crate::live::Live = crate::live::Live::new("LARP_RT_PROXY_CONE", true);
+/// The cone's rise a metre across: less than that of the lowest look, 0.5078 up to 0.8615 across.
+const RISE: f32 = 0.58;
+/// The most by which "height less [`RISE`] times the way across" changes over a metre: the root of 1 + `RISE` * `RISE`, and a little.
+const RISE_LONG: f32 = 1.157;
+/// A look meets a cell, and what fills it may lie elsewhere in it: half a metre lower, 0.71 farther across.
+const RISE_CELL: f32 = 1.0;
+/// A camera that went farther than this (metres across) since the last top level will leave the still grid before the next:
+/// that one is made for this top level alone, and its cone is the camera's.
+const ONCE: f32 = 6.0;
 /// An instance this near (metres, each axis) its place of the last top level stands still.
 const SAME_PLACE: f32 = 0.03;
 /// One that stands still may be this far from where the still grid has it.
@@ -153,7 +167,7 @@ static TX: OnceLock<Option<SyncSender<Msg>>> = OnceLock::new();
 static CAMERA: Mutex<Option<[[f32; 4]; 4]>> = Mutex::new(None);
 
 /// Counts for the log line ([`report`]).
-static C: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+static C: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 const C_BOTTOMS: usize = 0;
 const C_TRIANGLES: usize = 1;
 const C_TRIS_KEPT: usize = 2;
@@ -179,6 +193,8 @@ const C_MOVING: usize = 19;
 /// Instances found where the last top level had them, of those looked for.
 const C_FOUND: usize = 20;
 const C_LOOKED: usize = 21;
+/// Instances left out for the cone ([`CONE`]).
+const C_OUT_OF_SIGHT: usize = 22;
 
 fn sender() -> Option<&'static SyncSender<Msg>> {
     TX.get_or_init(|| {
@@ -433,6 +449,7 @@ fn worker(rx: Receiver<Msg>) {
     }
     if sky_only(dump.is_some()) {
         layers.lowest = UNSEEN;
+        layers.sky = true;
         tracing::info!(
             lowest_m = UNSEEN,
             "ray tracing proxies: only the sky over the camera is read from the grid, what lies lower is left out (LARP_RT_PROXY_BELOW=1: all is placed)"
@@ -614,11 +631,43 @@ struct Layers {
     gone: u64,
     /// What lies wholly lower in `still`'s space is not placed ([`UNSEEN`]).
     lowest: f32,
+    /// Only the sky over the camera is read: what lies outside its cone is not placed ([`CONE`]).
+    sky: bool,
+    /// `still` was made for one top level alone ([`ONCE`]).
+    once: bool,
+}
+
+/// Where something has to reach into to be met by a look at the sky ([`CONE`]).
+#[derive(Clone, Copy)]
+struct Cone {
+    /// Its tip, less what `under` says.
+    at: [f32; 3],
+    under: f32,
+}
+
+impl Cone {
+    /// For a camera at `at`.
+    fn over(at: [f32; 3]) -> Self {
+        Cone { at, under: RISE_CELL }
+    }
+
+    /// For every camera that may still go by a still grid of `lowest`: at most [`STILL_MOST`] from where it was made, and no
+    /// lower than `lowest`.
+    fn over_all(lowest: f32) -> Self {
+        let down = STILL_MOST[2].min(-lowest);
+        Cone { at: [0.0; 3], under: RISE_CELL + down + RISE * STILL_MOST[0].hypot(STILL_MOST[1]) }
+    }
+
+    /// Whether a ball of `radius` about `centre` is wholly outside. (What is not a number is not.)
+    fn misses(&self, centre: [f32; 3], radius: f32) -> bool {
+        let [x, y, z] = std::array::from_fn(|k| centre[k] - self.at[k]);
+        z - RISE * x.hypot(y) + RISE_LONG * radius < -self.under
+    }
 }
 
 impl Layers {
     fn new() -> Self {
-        Layers { still: vec![0u64; NX * NY * NZ / 64], made: None, offset: [0.0; 3], last: HashMap::new(), last_eye: [0.0; 3], gone: 0, lowest: f32::MIN }
+        Layers { still: vec![0u64; NX * NY * NZ / 64], made: None, offset: [0.0; 3], last: HashMap::new(), last_eye: [0.0; 3], gone: 0, lowest: f32::MIN, sky: false, once: false }
     }
 
     /// How far the instances' space moved since the last top level: the move most of the
@@ -656,6 +705,7 @@ impl Layers {
     fn top(&mut self, grid: &mut [u64], origin: [i32; 3], instances: &[[u32; 16]], eye: [f32; 3], bottoms: &HashMap<u64, Arc<Bottom>>) -> (u64, [f32; 3]) {
         let moved = self.moved(instances, eye);
         self.last_eye = eye;
+        let sky = self.sky && CONE.on();
         for k in 0..3 {
             self.offset[k] += moved[k];
         }
@@ -692,11 +742,13 @@ impl Layers {
                     || offset[2] < self.lowest
                     || (self.gone > 0 && age >= STILL_GONE_MS)
                     || age >= STILL_OLD_MS
+                    || self.once
             }
         };
         if anew {
             self.still.fill(0);
             self.offset = [0.0; 3];
+            self.once = sky && moved[0].hypot(moved[1]) > ONCE;
             self.made = Some(Instant::now());
             self.gone = 0;
             stands.iter_mut().for_each(|s| s.1 = None);
@@ -706,7 +758,10 @@ impl Layers {
         let pick = |still: bool| -> Vec<usize> { (0..instances.len()).filter(|&i| stands[i].0 == still && stands[i].1.is_none()).collect() };
         let (add, moving) = (pick(true), pick(false));
         let of = |which: &[usize]| -> Vec<&[u32; 16]> { which.iter().map(|&i| &instances[i]).collect() };
-        let added = fill_at(&mut self.still, origin, offset, self.lowest, &of(&add), bottoms);
+        // (What is added to the still grid later stays in it as long: the same cone.)
+        let now = sky.then(|| Cone::over(offset));
+        let kept_for = if self.once { now } else { sky.then(|| Cone::over_all(self.lowest)) };
+        let added = fill_at(&mut self.still, origin, offset, self.lowest, kept_for, &of(&add), bottoms);
         for (&i, p) in add.iter().zip(&added) {
             if *p != Placed::Missing {
                 let at = place_of(&instances[i]);
@@ -714,7 +769,7 @@ impl Layers {
             }
         }
         grid.copy_from_slice(&self.still);
-        let over = fill_at(grid, origin, offset, self.lowest, &of(&moving), bottoms);
+        let over = fill_at(grid, origin, offset, self.lowest, now, &of(&moving), bottoms);
         let count = |v: &[Placed], what: Placed| v.iter().filter(|p| **p == what).count() as u64;
         C[C_ADDED].fetch_add(count(&added, Placed::Cells), Relaxed);
         C[C_MOVING].fetch_add(count(&over, Placed::Cells), Relaxed);
@@ -733,7 +788,7 @@ impl Layers {
 enum Placed {
     /// It meets the grid.
     Cells,
-    /// It is outside the grid or under what is placed, or the title hides it.
+    /// It is outside the grid, the cone or under what is placed, or the title hides it.
     Nothing,
     /// Its bottom level is not known.
     Missing,
@@ -743,7 +798,7 @@ enum Placed {
 /// wholly under `lowest`; the instances placed.
 fn fill(grid: &mut [u64], origin: [i32; 3], lowest: f32, instances: &[[u32; 16]], bottoms: &HashMap<u64, Arc<Bottom>>) -> u64 {
     let all: Vec<&[u32; 16]> = instances.iter().collect();
-    let placed = fill_at(grid, origin, [0.0; 3], lowest, &all, bottoms);
+    let placed = fill_at(grid, origin, [0.0; 3], lowest, None, &all, bottoms);
     let count = |what: Placed| placed.iter().filter(|p| **p == what).count() as u64;
     C[C_MISSING].store(count(Placed::Missing), Relaxed);
     count(Placed::Cells)
@@ -756,11 +811,12 @@ fn fill_at(
     origin: [i32; 3],
     offset: [f32; 3],
     lowest: f32,
+    cone: Option<Cone>,
     instances: &[&[u32; 16]],
     bottoms: &HashMap<u64, Arc<Bottom>>,
 ) -> Vec<Placed> {
     if instances.len() <= FEW {
-        return instances.iter().map(|d| place(grid, origin, offset, lowest, d, bottoms)).collect();
+        return instances.iter().map(|d| place(grid, origin, offset, lowest, cone, d, bottoms)).collect();
     }
     let mut out = vec![Placed::Nothing; instances.len()];
     let of = threads();
@@ -771,7 +827,7 @@ fn fill_at(
                     lower_priority();
                     let mut own = vec![0u64; NX * NY * NZ / 64];
                     let placed: Vec<Placed> =
-                        instances.iter().skip(t).step_by(of).map(|d| place(&mut own, origin, offset, lowest, d, bottoms)).collect();
+                        instances.iter().skip(t).step_by(of).map(|d| place(&mut own, origin, offset, lowest, cone, d, bottoms)).collect();
                     (own, placed)
                 })
             })
@@ -789,12 +845,13 @@ fn fill_at(
     out
 }
 
-/// Adds one instance, moved by `offset`, to `grid`, less its triangles wholly under `lowest`.
+/// Adds one instance, moved by `offset`, to `grid`, less its triangles wholly under `lowest` and its runs outside `cone`.
 fn place(
     grid: &mut [u64],
     origin: [i32; 3],
     offset: [f32; 3],
     lowest: f32,
+    cone: Option<Cone>,
     d: &[u32; 16],
     bottoms: &HashMap<u64, Arc<Bottom>>,
 ) -> Placed {
@@ -825,8 +882,14 @@ fn place(
     if outside(at(b.centre), b.radius * scale + CELL) {
         return Placed::Nothing;
     }
+    // (By the columns too: something turned and drawn out one way is longer than its rows say.)
+    let long = (0..12).filter(|k| k % 4 != 3).map(|k| m[k] * m[k]).sum::<f32>().sqrt().max(scale);
+    if cone.is_some_and(|cone| cone.misses(at(b.centre), b.radius * long)) {
+        C[C_OUT_OF_SIGHT].fetch_add(1, Relaxed);
+        return Placed::Nothing;
+    }
     for (run, &(centre, radius)) in b.tris.chunks(RUN).zip(&b.runs) {
-        if outside(at(centre), radius * scale + CELL) {
+        if outside(at(centre), radius * scale + CELL) || cone.is_some_and(|cone| cone.misses(at(centre), radius * long)) {
             continue;
         }
         for t in run {
@@ -1136,6 +1199,7 @@ pub(crate) fn report() {
         still_grids = take(C_STILLS),
         still_added = take(C_ADDED),
         moving_placed = take(C_MOVING),
+        out_of_sight = take(C_OUT_OF_SIGHT),
         found_again = format_args!("{}%", take(C_FOUND) * 100 / take(C_LOOKED).max(1)),
         formats_skipped = take(C_SKIPPED_FORMAT),
         unreadable_vertices = take(C_UNREADABLE_VERTICES),
@@ -1345,6 +1409,60 @@ mod tests {
             least = least.min(open);
         }
         assert!(left_out > 0 && least < 1.0, "{left_out} cells left out, the sky {least} at least");
+    }
+
+    #[test]
+    fn what_no_look_at_the_sky_meets_is_left_out_and_the_sky_is_the_same() {
+        let mut layers = Layers { lowest: UNSEEN, sky: true, ..Layers::new() };
+        let mut grid = vec![0u64; NX * NY * NZ / 64];
+        let mut whole = vec![0u64; NX * NY * NZ / 64];
+        let filled = |grid: &[u64]| grid.iter().map(|w| w.count_ones()).sum::<u32>();
+        // Under the boxes: a walk of half a metre a top level, up and down, then a drive of 8 m.
+        let (mut x, mut stood, mut went) = (1010.0f32, 0, 0);
+        let (mut left_out, mut least) = ([0u32; 2], 1.0f32);
+        for step in 0..60 {
+            let fast = (30..36).contains(&step);
+            x += if fast { 8.0 } else if step < 30 { 0.5 } else { -0.5 };
+            let eye = [x, 2020.0, -6.0 + 0.5 * (step % 7) as f32];
+            let car = [x + 6.25, 2020.75, 0.25];
+            let (instances, bottoms) = scene(eye, car);
+            let (_, made) = layers.top(&mut grid, ORIGIN, &instances, eye, &bottoms);
+            stood += u32::from(!layers.once);
+            went += u32::from(layers.once);
+            let (about, bottoms) = scene(made, car);
+            whole.fill(0);
+            fill(&mut whole, ORIGIN, f32::MIN, &about, &bottoms);
+            let at: [f32; 3] = std::array::from_fn(|k| eye[k] - made[k]);
+            let open = open_above(&grid, ORIGIN, at);
+            assert_eq!(open, open_above(&whole, ORIGIN, at), "step {step}");
+            assert!(grid.iter().zip(&whole).all(|(some, all)| some & !all == 0), "step {step}");
+            left_out[usize::from(layers.once)] += filled(&whole) - filled(&grid);
+            least = least.min(open);
+        }
+        assert!(stood > 40 && went >= 5, "{stood} and {went}");
+        assert!(left_out.iter().all(|cells| *cells > 0) && least < 1.0, "{left_out:?} cells left out, the sky {least} at least");
+    }
+
+    #[test]
+    fn every_look_at_the_sky_stays_in_the_cone() {
+        // The lowest of them, its way across and up, and the cone's own numbers.
+        let up = 0.5f32 + 0.5 * 0.5 / 32.0;
+        assert!(up / (1.0 - up * up).sqrt() > RISE);
+        assert!((1.0 + RISE * RISE).sqrt() < RISE_LONG);
+        assert!(CELL + RISE * CELL * 2.0f32.sqrt() < RISE_CELL);
+        let cone = Cone::over([1.0, 2.0, 3.0]);
+        // Over the camera, beside it, far off and low, far off and high, and not a number.
+        assert!(!cone.misses([1.0, 2.0, 9.0], 0.1) && !cone.misses([2.0, 2.0, 3.0], 0.5));
+        assert!(cone.misses([21.0, 2.0, 3.0], 2.0) && !cone.misses([21.0, 2.0, 15.0], 0.5));
+        assert!(!cone.misses([f32::NAN, 2.0, 3.0], 0.1));
+        // What a camera of the still grid's may see from anywhere is in the wider one.
+        let all = Cone::over_all(UNSEEN);
+        for at in [[11.9, 11.9, -2.9], [-11.9, 0.0, 3.9], [0.0; 3]] {
+            for i in 0..4000 {
+                let p = [(i % 20) as f32 * 3.2 - 32.0, (i / 20 % 20) as f32 * 3.2 - 32.0, (i / 400) as f32 * 1.6];
+                assert!(!all.misses(p, 0.3) || Cone::over(at).misses(p, 0.3), "{p:?} from {at:?}");
+            }
+        }
     }
 
     /// The time of a drive's grids, whole and in layers: `cargo test --release -- --ignored --nocapture layers_cost`.

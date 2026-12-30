@@ -9,10 +9,13 @@
 //! Off until it is measured. (It was once, in Downtown on a GTX 1650, three rounds of twenty seconds: 3 ms less, 6 ms more and
 //! nothing. That compared nothing with nothing: the programs were looked for by the title's own names of them, which no
 //! pipeline's name holds.) `LARP_COARSE=1` turns it on for the road, `LARP_COARSE_CARS=1` for cars too; `LARP_COARSE_ROAD=0`
-//! leaves the road out, `LARP_COARSE_SQUARE=1` takes four pixels, two by two. Each can be turned with the bench's levers.
+//! leaves the road out, `LARP_COARSE_WALLS=1` takes the walls of houses too, `LARP_COARSE_SQUARE=1` takes four pixels, two by
+//! two. Each can be turned with the bench's levers. The log says what the card can and how many pipelines were bound at such a
+//! rate ([`told`]): a measurement counts only if they were.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -23,6 +26,7 @@ use crate::pipeline::host::HostPipeline;
 static ON: Live = Live::new("LARP_COARSE", false);
 static ROAD: Live = Live::new("LARP_COARSE_ROAD", true);
 static CARS: Live = Live::new("LARP_COARSE_CARS", false);
+static WALLS: Live = Live::new("LARP_COARSE_WALLS", false);
 static SQUARE: Live = Live::new("LARP_COARSE_SQUARE", false);
 
 /// What a pipeline draws, as far as this is about it.
@@ -32,6 +36,7 @@ enum Kind {
     Other = 1,
     Road,
     Car,
+    Wall,
 }
 
 /// The title's `PS_TexturedDeferred_62941270`, the road's surface: each of its forms seen, the first by far the most used.
@@ -63,12 +68,25 @@ const CAR_PROGRAMS: [&str; 14] = [
     "99bdcd7c5640452d",
 ];
 
+/// Its `PS_DeferredTextured_c5fd36bb` and `_4dbafe93`, houses and what stands about them: the forms the bench's tables of the
+/// card's time name, 2.9 ms of a frame together in some of them (v86-5-s3, GTX 1650).
+const WALL_PROGRAMS: [&str; 6] = [
+    "43e24028d4a1faef",
+    "573d1857e903fab5",
+    "7bdefdfde461f6e3",
+    "3711fdad456538a1",
+    "e5e9af2bbd2c006a",
+    "3ec62ecabb36f1d2",
+];
+
 /// By the hash of its pixel program.
 fn kind_of(pixel: &str) -> Kind {
     if ROAD_PROGRAMS.contains(&pixel) {
         Kind::Road
     } else if CAR_PROGRAMS.contains(&pixel) {
         Kind::Car
+    } else if WALL_PROGRAMS.contains(&pixel) {
+        Kind::Wall
     } else {
         Kind::Other
     }
@@ -89,6 +107,7 @@ impl Known {
             1 => Kind::Other,
             2 => Kind::Road,
             3 => Kind::Car,
+            4 => Kind::Wall,
             _ => {
                 let kind = kind_of(pixel());
                 self.0.store(kind as u8, Relaxed);
@@ -108,15 +127,41 @@ pub(crate) fn rate(p: &HostPipeline) -> D3D12_SHADING_RATE {
     if !ON.on() {
         return D3D12_SHADING_RATE_1X1;
     }
-    let taken = match p.coarse.kind(|| pixel(p)) {
+    let kind = p.coarse.kind(|| pixel(p));
+    let taken = match kind {
         Kind::Other => false,
         Kind::Road => ROAD.on(),
         Kind::Car => CARS.on(),
+        Kind::Wall => WALLS.on(),
     };
-    match taken && there() {
-        false => D3D12_SHADING_RATE_1X1,
-        true if SQUARE.on() => D3D12_SHADING_RATE_2X2,
-        true => D3D12_SHADING_RATE_2X1,
+    if !taken || !there() {
+        return D3D12_SHADING_RATE_1X1;
+    }
+    told(kind);
+    if SQUARE.on() { D3D12_SHADING_RATE_2X2 } else { D3D12_SHADING_RATE_2X1 }
+}
+
+/// How often a pipeline was bound at a coarse rate since the last line: the road's, cars', walls'.
+static BOUND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Between two lines, in seconds.
+const TOLD_EVERY_S: u64 = 10;
+
+/// A pipeline of `kind` is bound at a coarse rate: counted, and told every [`TOLD_EVERY_S`]. (Binds, not draws: one is good for
+/// all the draws up to the next.)
+fn told(kind: Kind) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    /// When the next line is due, in seconds from the first bind.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some(count) = (kind as usize).checked_sub(Kind::Road as usize).and_then(|k| BOUND.get(k)) else { return };
+    // (The clock is asked at the first and at every 64th.)
+    if !count.fetch_add(1, Relaxed).is_multiple_of(64) {
+        return;
+    }
+    let now = START.get_or_init(Instant::now).elapsed().as_secs();
+    let next = NEXT.load(Relaxed);
+    if now >= next && NEXT.compare_exchange(next, now + TOLD_EVERY_S, Relaxed, Relaxed).is_ok() {
+        let [road, cars, walls] = [0, 1, 2].map(|k| BOUND[k].swap(0, Relaxed));
+        tracing::info!(road, cars, walls, square = SQUARE.on(), "coarser shading: pipelines bound at a coarse rate since the last line");
     }
 }
 
@@ -145,7 +190,11 @@ fn there() -> bool {
             host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut options).cast(), size_of_val(&options) as u32)
         };
         let there = asked.is_ok() && options.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
-        tracing::info!("coarser shading of the dearest materials (LARP_COARSE): {}", if there { "on" } else { "the card has none" });
+        tracing::info!(
+            tier = options.VariableShadingRateTier.0,
+            "coarser shading of the dearest materials (LARP_COARSE): {}",
+            if there { "on" } else { "the card has none" }
+        );
         there
     })
 }
@@ -160,7 +209,8 @@ mod tests {
             ("d4f7cbbbf181e452", Kind::Road),
             ("939cfeb940ab3530", Kind::Road),
             ("fb93cb23cbe58dc0", Kind::Car),
-            ("43e24028d4a1faef", Kind::Other),
+            ("43e24028d4a1faef", Kind::Wall),
+            ("84fa3f0e36ec63f4", Kind::Other),
             ("", Kind::Other),
         ] {
             assert_eq!(kind_of(hash), kind, "{hash}");
@@ -172,7 +222,7 @@ mod tests {
 
     #[test]
     fn every_hash_is_one_and_there_once() {
-        let all: Vec<&str> = ROAD_PROGRAMS.into_iter().chain(CAR_PROGRAMS).collect();
+        let all: Vec<&str> = ROAD_PROGRAMS.into_iter().chain(CAR_PROGRAMS).chain(WALL_PROGRAMS).collect();
         assert!(all.iter().all(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))));
         let once: std::collections::HashSet<&&str> = all.iter().collect();
         assert_eq!(once.len(), all.len());
