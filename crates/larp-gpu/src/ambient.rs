@@ -491,6 +491,60 @@ fn env_floor(set: Option<&str>) -> f32 {
     set.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.03)
 }
 
+/// TENSOR: whether the light of the fog on the picture is held to the light around while the camera is in a room
+/// ([`room_air`]). [`Role::Air`] holds only the volume that glass and particles take: the fog on walls is a picture of its
+/// own, laid on by the program [`LAYS_FOG`], and nothing held that. `LARP_ROOM_AIR=1` (off: how rooms, and lamps in the
+/// fog of a club, look with it is not judged yet).
+static ROOM_AIR: crate::live::Live = crate::live::Live::new("LARP_ROOM_AIR", false);
+
+/// TENSOR: the program that lays the marched fog on the picture, one of ours (`shaders/replace`, the file of that name;
+/// `CS_ApplyCombinedDeferred` there).
+const LAYS_FOG: &str = "577248728544d74b";
+
+/// TENSOR: how many times the light around the fog may be as bright as (`LARP_ROOM_AIR_TIMES`; unset: 2; 0: fog gives no
+/// light in a room at all, which shows whether a veil is this fog). The probes' volume it is measured by is held to half
+/// the room's light in a room ([`by_place`]), so 2 is the room's own.
+fn room_air_times() -> f32 {
+    static TIMES: OnceLock<f32> = OnceLock::new();
+    *TIMES.get_or_init(|| room_times_from(std::env::var("LARP_ROOM_AIR_TIMES").ok().as_deref()))
+}
+
+fn room_times_from(set: Option<&str>) -> f32 {
+    set.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(2.0).min(16.0)
+}
+
+/// TENSOR: for a dispatch of the program `hash`: `None` if it is not [`LAYS_FOG`], else the two user-data dwords from
+/// [`ROOM_AIR_DWORD`] on, for the bind to put among the others (which are zeros where nobody asks here: "no room").
+/// Outdoors, without a grid that says where the camera is, and where [`Role::Alpha`] does not hold the probes' volume (it is
+/// then the sky's, not the room's), they say that nothing is held.
+pub(crate) fn room_air(hash: &str) -> Option<[u32; 2]> {
+    if hash != LAYS_FOG {
+        return None;
+    }
+    let holds = ROOM_AIR.on() && alpha() > 0.0 && matches!(set(), Set::Estimate(_)) && on(Role::Alpha);
+    let indoors = if holds { 1.0 - crate::rtproxy::outdoors().unwrap_or(1.0) } else { 0.0 };
+    let words = room_words(indoors, room_air_times());
+    if words[0] != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(times = room_air_times(), "the fog in a room is held to the light around (LARP_ROOM_AIR)"));
+    }
+    Some(words)
+}
+
+/// The first of the dwords of [`room_air`]: `ud[1].z` in the program, whose user data has eight and the title's in two (4, 5).
+pub(crate) const ROOM_AIR_DWORD: u32 = 6;
+
+/// The share of the hold in the upper 16 bits and its multiple in 256ths in the lower, then the same with every bit turned;
+/// zeros where nothing is held.
+fn room_words(indoors: f32, times: f32) -> [u32; 2] {
+    let share = (indoors.clamp(0.0, 1.0) * 65535.0).round() as u32;
+    if share == 0 {
+        return [0; 2];
+    }
+    let word = share << 16 | (times * 256.0).round().clamp(0.0, 65535.0) as u32;
+    [word, !word]
+}
+
 /// By how far `outdoors` the camera is ([`crate::rtproxy::outdoors`]; `None`: no grid, all as
 /// without it): the share of the outdoors' light the shade gets, the least light of a room, and
 /// what is left of the caps of the air and of particles (a room's air at its walls' light is a
@@ -930,7 +984,7 @@ RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
 // window the air outside may be as bright as the sky is). With AIR_ROOM
-// (`LARP_AMBIENT_AIR_ROOM=1`, [`air_room_asked`]) the near air is held to the
+// (`LARP_AMBIENT_AIR_ROOM=1`) the near air is held to the
 // lesser of the room's light and the surface's in that direction, so a room
 // mean raised by a menu, a lamp or the outdoors before cannot fill a dark
 // interior with a milky veil (old GitHub #1395).
@@ -1334,7 +1388,7 @@ const TREE: u64 = 3 * (CELLS / 16) + 3 * (CELLS / 4);
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
-/// `LARP_AMBIENT_AIR_ROOM=1` (off by default; read once, when the passes are made): the air
+/// `LARP_AMBIENT_AIR_ROOM=1` (off by default; TENSOR: a live switch): the air
 /// pass (`clear_air`, after the title's local-light inscattering volume) holds the air near the
 /// camera to the lesser of the room's light and the light of the surface seen in that direction,
 /// instead of the room's light alone. Without it, in a dark interior whose room mean is raised by a
@@ -1342,14 +1396,12 @@ const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 /// mean: a milky green veil over garages, bedrooms at night and the wardrobe and mod-shop menus with
 /// ray tracing off (old GitHub issue #1395). Towards a bright window the cap still rises with the
 /// distance to the window's light, so daylight haze and sunbeams outdoors stay. Port of
-/// a contributor's fork, where it was unconditional.
+/// a contributor's fork, where it was unconditional. It reaches glass and particles; the fog on walls is [`ROOM_AIR`]'s.
+static AIR_ROOM: crate::live::Live = crate::live::Live::new("LARP_AMBIENT_AIR_ROOM", false);
+
 /// A switch on when its variable is `1` (spaces around it ignored).
 fn switch_on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == "1")
-}
-
-fn air_room_asked() -> bool {
-    switch_on("LARP_AMBIENT_AIR_ROOM")
 }
 
 /// TENSOR: whether a picture smaller than 1600 x 900 gets fewer points, one for each 10 x 10 texels, and the gather over
@@ -1474,7 +1526,8 @@ struct Pass {
     raise: [ID3D12PipelineState; 2],
     /// What the probes reflect in a texture of colours, and in one of packed colours (`SHEEN`).
     sheen: [ID3D12PipelineState; 2],
-    air: ID3D12PipelineState,
+    /// The near air held to the room's light, and to the lesser of that and the surface's ([`AIR_ROOM`]).
+    air: [ID3D12PipelineState; 2],
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
@@ -1511,7 +1564,7 @@ fn make(device: &ID3D12Device, text: &str, buffer: impl Fn(u64) -> Option<ID3D12
     let tree = [pipeline("PLACE_TREE", s!("place_tree"))?, pipeline("GATHER_TREE", s!("gather_tree"))?];
     let raise = [pipeline("RAISE", s!("raise"))?, pipeline("RAISE\n#define RAISE_SHARED", s!("raise"))?];
     let sheen = [pipeline("SHEEN 0", s!("hold_sheen"))?, pipeline("SHEEN 1", s!("hold_sheen"))?];
-    let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
+    let air = [pipeline("AIR", s!("clear_air"))?, pipeline("AIR\n#define AIR_ROOM", s!("clear_air"))?];
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
@@ -2106,7 +2159,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if let Some(tell) = &pass.tell {
                     run(&tell.taken[usize::from(role == Role::Alpha)], 1, 1, 1);
                 }
-                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+                run(&pass.air[usize::from(AIR_ROOM.on())], views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
             }
             Role::Resolve => {
                 if constant == 0.0 {
@@ -2201,6 +2254,30 @@ mod tests {
         assert!((cap_room_near - air * r_luma).abs() < 1e-6);
         assert!((cap_room_far - air * w_luma).abs() < 1e-6);
         assert!(cap_room_near < cap_room_far);
+    }
+
+    /// The words the program that lays the fog on the picture is given, read as it reads them.
+    #[test]
+    fn a_room_holds_the_fog_and_a_street_does_not() {
+        let read = |[word, turned]: [u32; 2]| {
+            (word != 0 && turned == !word).then(|| ((word >> 16) as f32 / 65535.0, (word & 0xffff) as f32 / 256.0))
+        };
+        assert_eq!(read(room_words(1.0, 2.0)), Some((1.0, 2.0)));
+        // Nothing of the fog's light left in a room is a hold too.
+        assert_eq!(read(room_words(1.0, 0.0)), Some((1.0, 0.0)));
+        let (share, times) = read(room_words(0.25, 16.0)).unwrap();
+        assert!((share - 0.25).abs() < 1e-4 && times == 16.0);
+        for outdoors in [0.0, -1.0, f32::NAN] {
+            assert_eq!(room_words(outdoors, 2.0), [0; 2]);
+        }
+        // What nobody set.
+        assert_eq!(read([0; 2]), None);
+        assert_eq!(read([7, 7]), None);
+        for (set, times) in [(None, 2.0), (Some("0"), 0.0), (Some(" 1.5 "), 1.5), (Some("-1"), 2.0), (Some("nan"), 2.0), (Some("99"), 16.0)] {
+            assert_eq!(room_times_from(set), times, "{set:?}");
+        }
+        // Another program gets no words.
+        assert_eq!(room_air("0123456789abcdef"), None);
     }
 
     #[test]

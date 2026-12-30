@@ -9,9 +9,17 @@
 //
 // The samples with derivatives read three half-size textures at the nearest texel (a point sampler, also between
 // levels): depth, light and transmittance as the ray march writes them, one level each. They are read at level 0.
+//
+// TENSOR: in a room the light laid on can be held to the light around (`room_air`). With the console's rays gone, what
+// the fog scatters there has parts that no wall stops (the glow of the city in gather_classified.hlsli has no shadow and
+// asks for no roof). That these are the veil seen in rooms is not proven. The layer says how far the camera is in a room
+// (`LARP_ROOM_AIR`, `room_air` in larp-gpu's ambient.rs); without that word the program does what the console's does.
 #include "screen_views.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; }; // ud[1].x table 0, .y table 1
+// ud[1].x table 0, .y table 1. The layer's, not the console's: .z the share of the hold (upper 16 bits, 65535: whole) and
+// its multiple (lower, in 256ths), .w the same with every bit turned. A bind writes zeros where it has nothing to say: nothing
+// is held then.
+cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
 SamplerState linear_clamp : register(s0, space0);
 SamplerState point_clamp : register(s1, space0);
@@ -22,6 +30,31 @@ Texture2DArray<float4> tex_array(uint e) { Texture2DArray<float4> r = ResourceDe
 
 // mul_leg of four: a half-size depth of infinity has the share 0 and agrees, as on the console; inf * 0 would not.
 float4 mul_leg4(float4 a, float4 b) { return select(or(a == 0.0f, b == 0.0f), 0.0f, a * b); }
+
+// The fog's light at a pixel `far_off` away, held to what fog as thick as this can scatter in the light around: `times` x
+// that light x what the fog hides (1 - T). The light around is the volume of the probes that particles and the march take
+// (table 0, 0x9e0; its depth from the grid's 0x400 and 0x3f4, as gather_classified.hlsli has them), which ambient.rs
+// has held to the room's light near the eye and to that of the surfaces seen farther off, so the haze behind a window
+// keeps the light of the street. Past the volume, and where it holds nothing, the light stays.
+float3 room_air(float3 light, float3 through, float2 uv, float far_off, uint t0)
+{
+#ifdef ROOM_AIR_TRIAL // for LARP_SHADER_AB without the layer's word: held everywhere, to so many times the light
+    const float share = 1.0f, times = ROOM_AIR_TRIAL;
+#else
+    if (ud[1].z == 0u || ud[1].w != ~ud[1].z) return light;
+    const float share = float(ud[1].z >> 16u) / 65535.0f, times = float(ud[1].z & 0xffffu) / 256.0f;
+#endif
+    const uint e_grid = list_word(t0, 0x100u), b_grid = raw_base(e_grid);
+    const float2 g = asfloat(raw_view(e_grid).Load2(b_grid + 0x400u));
+    const uint slices = max(1u, raw_view(e_grid).Load(b_grid + 0x3f4u));
+    const float t = g.x * log2(mad(g.y, far_off, 1.0f));
+    if (!(t < 1.0f)) return light;
+    const float3 weigh = float3(0.2126f, 0.7152f, 0.0722f);
+    const float around = dot(tex3(list_word(t0, 0x9e0u)).SampleLevel(linear_clamp, float3(uv, max(0.0f, t - 1.0f / float(slices))), 0.0f).rgb, weigh);
+    const float has = dot(light, weigh), most = times * around * saturate(1.0f - dot(through, weigh));
+    if (!(around > 0.0f) || !(has > most)) return light;
+    return light * lerp(1.0f, most / has, share);
+}
 
 static const float2 NEAR[9] = { float2(-1, 1), float2(1, 1), float2(1, -1), float2(-1, -1), float2(-1, 0), float2(0, 1), float2(1, 0), float2(0, -1), float2(0, 0) };
 
@@ -150,6 +183,7 @@ void main(uint2 p : SV_DispatchThreadID)
             through = tex3(list_word(t0, 0x4c0u)).SampleLevel(point_clamp, float3(uv, slice), 0.0f).rgb;
         }
         light = exposure.y * (exposure.x * light);
+        light = room_air(light, through, uv, ref, t0);
 
         // some materials show less of the volume in front of them
         const float4 less = asfloat(frame.Load4(b_frame + 0xb80u));

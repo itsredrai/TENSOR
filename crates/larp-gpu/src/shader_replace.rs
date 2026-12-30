@@ -396,6 +396,13 @@ const HELD: &[(&str, &str)] = &[
 /// show is an estimate: a real ray's jump is one of the scene's. `LARP_JUMPS_WAIT=0`: as with real rays.
 const JUMPS_WAIT: (&str, &str) = ("71883e40620a567a.compute", "71883e40620a567b.compute");
 
+/// TENSOR: the sun's shadow programs, each with the file that takes the edge at the pixel's angle and at the opposite one
+/// (STEADY_EDGE in `shaders/replace/sun_shadows.hlsli`). Off unless `LARP_STEADY_SHADOW_EDGES=1`.
+const STEADY_EDGES: &[(&str, &str)] = &[
+    ("191ecaed66eea3b1.compute", "191ecaed66eea3b2.compute"),
+    ("ab5455fc6abb804f.compute", "ab5455fc6abb8050.compute"),
+];
+
 /// TENSOR: the light of the probes' missed rays for a run where no ray hits: it does not ask the primary cache for what a
 /// cache cannot give whose every depth is 0. That is so with the neutral gather alone ([`primary_gather_neutral_enabled`]).
 /// `LARP_MISS_PROGRAMS=0`: the translation runs (0.24 ms of a frame in place of 0.13 on a GTX 1650).
@@ -412,6 +419,8 @@ struct Returned {
     held: bool,
     /// [`JUMPS_WAIT`].
     jumps_wait: bool,
+    /// [`STEADY_EDGES`].
+    steady_edges: bool,
     /// [`PROBE_MISS`].
     misses: bool,
     /// The primary cache's gather is the neutral one.
@@ -431,6 +440,7 @@ impl Returned {
                 && crate::ambient::holds(),
             jumps_wait: on(6, "LARP_JUMPS_WAIT", "far paint believes a jump of its reflection only once it lasts")
                 && (larp_shader::soft_rt() || crate::rt::off()),
+            steady_edges: std::env::var("LARP_STEADY_SHADOW_EDGES").is_ok_and(|v| v.trim() == "1"),
             misses: on(5, "LARP_MISS_PROGRAMS", "the probes' missed rays without questions to a cache that holds nothing"),
             neutral: primary_gather_neutral_enabled(),
         }
@@ -461,6 +471,9 @@ impl Returned {
         }
         if let Some(&(own, _)) = HELD.iter().find(|&&(_, held)| belongs(name, held)) {
             return if self.held { Ok(Some(own)) } else { Err("LARP_HELD_LIGHT") };
+        }
+        if let Some(&(own, _)) = STEADY_EDGES.iter().find(|&&(_, steady)| belongs(name, steady)) {
+            return if self.steady_edges { Ok(Some(own)) } else { Err("LARP_STEADY_SHADOW_EDGES") };
         }
         if belongs(name, JUMPS_WAIT.1) {
             return if self.jumps_wait { Ok(Some(JUMPS_WAIT.0)) } else { Err("LARP_JUMPS_WAIT") };
@@ -1606,6 +1619,7 @@ mod tests {
         ground: true,
         held: true,
         jumps_wait: true,
+        steady_edges: true,
         misses: true,
         neutral: true,
     };
@@ -1709,7 +1723,15 @@ mod tests {
             assert_eq!([ALL.place(&first), ALL.place(&second)], [Ok(None), Ok(Some(own))]);
             assert_eq!([not_held.place(&first), not_held.place(&second)], [Ok(None), Err("LARP_HELD_LIGHT")]);
         }
-        for switches in [ALL, no_graphics, no_foliage, not_once, no_ground, not_held] {
+        let not_steady = Returned { steady_edges: false, ..ALL };
+        for &(own, steady) in STEADY_EDGES {
+            let [first, second] = [own, steady].map(|name| format!("{name}.dxil"));
+            assert!(first < second && !retired(&first) && !retired(&second), "{first}, {second}");
+            assert_eq!([ALL.place(&first), ALL.place(&second)], [Ok(None), Ok(Some(own))]);
+            let off = [not_steady.place(&first), not_steady.place(&second)];
+            assert_eq!(off, [Ok(None), Err("LARP_STEADY_SHADOW_EDGES")]);
+        }
+        for switches in [ALL, no_graphics, no_foliage, not_once, no_ground, not_held, not_steady] {
             assert_eq!(switches.place(other), Ok(None));
         }
     }

@@ -4425,6 +4425,14 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                // TENSOR: how far the camera is in a room, for the program that lays the fog on the picture.
+                if compute
+                    && let Some(words) = crate::ambient::room_air(&stage.shader.hash)
+                    && let Some(to) = values
+                        .get_mut(crate::ambient::ROOM_AIR_DWORD as usize..crate::ambient::ROOM_AIR_DWORD as usize + 2)
+                {
+                    to.copy_from_slice(&words);
+                }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values) };
                 // TENSOR: which textures it is drawn with, where the program picks them by number: of the road's every draw,

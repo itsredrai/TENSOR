@@ -9,8 +9,8 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated"). Some files here have a hash of no program, `adc5c689b0552cc3`, `89a622617919c92b`,
-  `2dc364df5d3278b9` and `940c2635dc1312f5`: each is a second form of the program before it
-  (`RETURNED_FOLIAGE` and `HELD` in `shader_replace.rs`).
+  `2dc364df5d3278b9`, `940c2635dc1312f5`, `191ecaed66eea3b2` and `ab5455fc6abb8050`: each is a second form of the program before it
+  (`RETURNED_FOLIAGE`, `HELD` and `STEADY_EDGES` in `shader_replace.rs`).
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
 - `<mesh hash>-<pixel hash>.mesh.hlsl` and `….pixel.hlsl`: a pair, the code of the two programs in the pipelines that
