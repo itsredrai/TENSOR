@@ -493,9 +493,9 @@ fn env_floor(set: Option<&str>) -> f32 {
 
 /// TENSOR: whether the light of the fog on the picture is held to the light around while the camera is in a room
 /// ([`room_air`]). [`Role::Air`] holds only the volume that glass and particles take: the fog on walls is a picture of its
-/// own, laid on by the program [`LAYS_FOG`], and nothing held that. `LARP_ROOM_AIR=1` (off: how rooms, and lamps in the
-/// fog of a club, look with it is not judged yet).
-static ROOM_AIR: crate::live::Live = crate::live::Live::new("LARP_ROOM_AIR", false);
+/// own, laid on by the program [`LAYS_FOG`], and nothing held that. `LARP_ROOM_AIR=0` turns it off. (On since
+/// 1.8.8, before anybody judged in the game how rooms, and lamps in the fog of a club, look with it.)
+static ROOM_AIR: crate::live::Live = crate::live::Live::new("LARP_ROOM_AIR", true);
 
 /// TENSOR: the program that lays the marched fog on the picture, one of ours (`shaders/replace`, the file of that name;
 /// `CS_ApplyCombinedDeferred` there).
