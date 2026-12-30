@@ -1149,6 +1149,7 @@ impl Runner {
                 let trimmed = lower.trim_start();
                 if trimmed.starts_with("larp: unhandled exception ")
                     || trimmed.starts_with("larp: host gpu failure:")
+                    || trimmed.starts_with("larp: the graphics card cannot run this game:")
                     || trimmed.starts_with("larp: windows commit limit reached")
                     || trimmed.starts_with("llvm error: out of memory")
                 {
@@ -1379,7 +1380,12 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
         }
         0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
         78 => {
-            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
+            // TENSOR: rays are not asked for (a GTX 1650 has none); the engine says itself what the card lacks.
+            let why = crash_tail
+                .lines()
+                .find_map(|line| line.split_once("the graphics card cannot run this game:"))
+                .map_or("it lacks what the engine draws with", |(_, why)| why.trim());
+            format!("This graphics card cannot run the game: {why}. It needs a GTX 16, RTX 20 or RX 6000 series card or newer.")
         }
         101 if kind == Kind::Shaders => format!("Preparing the shaders broke off. {AGAIN}"),
         _ => format!("{}{BARE_CODE}{raw} ({hex:#010x})", kind.label()),
@@ -1542,6 +1548,16 @@ mod tests {
                 assert!(text.starts_with(&format!("GPU failure (0x{code:08X})")), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_refused_card_is_told_why() {
+        let tail = "the graphics card cannot run this game: it has no mesh shaders";
+        for tail in [tail.to_owned(), format!("larp: {tail}\n")] {
+            let text = diagnose_run(Kind::Play, Some(78), None, &tail);
+            assert!(text.starts_with("This graphics card cannot run the game: it has no mesh shaders. "), "{text}");
+        }
+        assert!(diagnose_run(Kind::Play, Some(78), None, "").contains("it lacks what the engine draws with"));
     }
 
     #[test]
